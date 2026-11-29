@@ -63,7 +63,7 @@ def test_raw_defaults_follow_selected_files_without_resolving_secrets(tmp_path: 
     "overrides, expected",
     [
         ([], ["imap"]),
-        (["arbiter/account=smtp/default"], ["smtp"]),
+        (["arbiter/account=smtp"], ["smtp"]),
         (["~arbiter/account"], []),
         (
             ["+arbiter/account/smtp@arbiter.account.smtp.default=schema"],
@@ -74,9 +74,11 @@ def test_raw_defaults_follow_selected_files_without_resolving_secrets(tmp_path: 
 def test_raw_group_overrides_are_applied_before_import(
     tmp_path: Path, overrides: list[str], expected: list[str]
 ):
-    _write(tmp_path, "config", "defaults:\n  - arbiter/account: imap/default\n")
-    _write(tmp_path, "arbiter/account/imap/default", "{}\n")
-    _write(tmp_path, "arbiter/account/smtp/default", "{}\n")
+    # Flat choices keep this override test independent of Hydra's normalization
+    # of slash-containing options into nested config groups.
+    _write(tmp_path, "config", "defaults:\n  - arbiter/account: imap\n")
+    _write(tmp_path, "arbiter/account/imap", "{}\n")
+    _write(tmp_path, "arbiter/account/smtp", "{}\n")
     assert _select(tmp_path, overrides) == expected
 
 
@@ -233,15 +235,15 @@ def test_nested_default_override_does_not_import_replaced_plugin(
     _write(
         tmp_path,
         "config",
-        "defaults:\n  - choice: first\n  - override arbiter/account: smtp/default\n",
+        "defaults:\n  - choice: first\n  - override arbiter/account: smtp\n",
     )
     _write(
         tmp_path,
         "choice/first",
-        "# @package _global_\ndefaults:\n  - /arbiter/account: imap/default\n",
+        "# @package _global_\ndefaults:\n  - /arbiter/account: imap\n",
     )
-    _write(tmp_path, "arbiter/account/imap/default", "{}\n")
-    _write(tmp_path, "arbiter/account/smtp/default", "{}\n")
+    _write(tmp_path, "arbiter/account/imap", "{}\n")
+    _write(tmp_path, "arbiter/account/smtp", "{}\n")
     assert _select(tmp_path) == ["smtp"]
     assert loaded == ["smtp"]
 
