@@ -9,6 +9,7 @@ from typing import get_type_hints
 
 from omegaconf import OmegaConf
 from omegaconf.errors import OmegaConfBaseException
+from omegaconf.experimental import from_input
 
 from .version import arbiter_server_version, compatibility_line, server_api_version
 from .errors import OperationError, OperationValidationError, log_unexpected
@@ -878,9 +879,7 @@ def _validate_dataclass_operation_arguments(
         )
 
     try:
-        argument_values = {key: value for key, value in arguments.items()}
-        merged = OmegaConf.merge(OmegaConf.structured(schema_type), argument_values)
-        operation_input = OmegaConf.to_object(merged)
+        operation_input = from_input(schema_type, dict(arguments))
     except (OmegaConfBaseException, ValueError) as exc:
         full_key = exc.full_key if isinstance(exc, OmegaConfBaseException) else None
         validation_fields = (
