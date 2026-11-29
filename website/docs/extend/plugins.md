@@ -207,6 +207,10 @@ Keep operation input schemas simple. Supported field types are `str`, `int`,
 defaults or `default_factory` for default values. The supported field metadata
 keys are `description`, `minimum`, and `maximum`.
 
+Caller strings remain literal, including `${...}` expressions and `???`.
+Do not use active interpolation in operation input defaults. Server
+configuration retains its normal interpolation behavior.
+
 ```python
 from dataclasses import dataclass, field
 
