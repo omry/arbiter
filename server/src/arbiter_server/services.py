@@ -787,7 +787,14 @@ def _is_dataclass_schema_type(value: object) -> bool:
     return isinstance(value, type) and is_dataclass(value)
 
 
-def _dataclass_input_schema(schema_type: type[object]) -> dict[str, object]:
+def _dataclass_input_schema(
+    schema_type: type[object], ancestors: tuple[type[object], ...] = ()
+) -> dict[str, object]:
+    if schema_type in ancestors or len(ancestors) >= 8:
+        raise TypeError(
+            "operation input schemas must be acyclic and at most 8 objects deep"
+        )
+    ancestors = (*ancestors, schema_type)
     type_hints = get_type_hints(schema_type)
     properties: dict[str, object] = {}
     required: list[str] = []
@@ -796,6 +803,7 @@ def _dataclass_input_schema(schema_type: type[object]) -> dict[str, object]:
         field_schema = _field_input_schema(
             type_hints.get(field_name, object),
             schema_field,
+            ancestors,
         )
         properties[field_name] = field_schema
         if _field_is_required(schema_field):
@@ -811,8 +819,9 @@ def _dataclass_input_schema(schema_type: type[object]) -> dict[str, object]:
 def _field_input_schema(
     annotation: object,
     schema_field: Field[object],
+    ancestors: tuple[type[object], ...] = (),
 ) -> dict[str, object]:
-    field_schema = _type_input_schema(annotation)
+    field_schema = _type_input_schema(annotation, ancestors)
     description = schema_field.metadata.get("description")
     if isinstance(description, str):
         field_schema["description"] = description
@@ -826,10 +835,18 @@ def _field_input_schema(
     return field_schema
 
 
-def _type_input_schema(annotation: object) -> dict[str, object]:
+def _type_input_schema(
+    annotation: object, ancestors: tuple[type[object], ...] = ()
+) -> dict[str, object]:
     optional_type = _optional_inner_type(annotation)
     if optional_type is not None:
-        return _type_input_schema(optional_type)
+        nested = _type_input_schema(optional_type, ancestors)
+        if _is_dataclass_schema_type(optional_type):
+            return {"anyOf": [nested, {"type": "null"}]}
+        return nested
+
+    if _is_dataclass_schema_type(annotation):
+        return _dataclass_input_schema(cast(type[object], annotation), ancestors)
 
     origin = get_origin(annotation)
     args = get_args(annotation)
@@ -837,7 +854,7 @@ def _type_input_schema(annotation: object) -> dict[str, object]:
         item_type = args[0] if args else object
         return {
             "type": "array",
-            "items": _type_input_schema(item_type),
+            "items": _type_input_schema(item_type, ancestors),
         }
     if annotation is str:
         return {"type": "string"}
@@ -890,6 +907,7 @@ def _validate_dataclass_operation_arguments(
     schema_type: type[object],
     arguments: Mapping[str, Any],
 ) -> dict[str, Any]:
+    _dataclass_input_schema(schema_type)
     schema_fields = {
         schema_field.name: schema_field
         for schema_field in fields(cast(Any, schema_type))
