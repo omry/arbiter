@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from collections.abc import Sequence
 from email import policy
 from email.message import EmailMessage
@@ -23,8 +23,17 @@ from .config import (
     validate_imap_limits,
 )
 from .errors import IMAPAuthenticationError, imap_operation_error
-from .fetch import body_parts, envelope_message, fetch_attributes, text
+from .fetch import (
+    BodyPart,
+    Value,
+    body_parts,
+    envelope_message,
+    fetch_attributes,
+    fetch_attributes_by_uid,
+    text,
+)
 from .wire import quote_imap_string, validate_imap_string
+from .search import latest_search_uids, partial_search_available
 from .transport import (
     BoundedIMAP4,
     BoundedIMAP4SSL,
@@ -71,6 +80,13 @@ class FetchedIMAPMessage:
     html_body: str | None
     snippet: str
     attachments: list[IMAPAttachment] = field(default_factory=list)
+
+
+@dataclass
+class _SummaryPreview:
+    message: FetchedIMAPMessage
+    candidates: list[BodyPart]
+    remaining: int
 
 
 class IMAPOperationError(OperationError, RuntimeError):
@@ -124,9 +140,8 @@ class IMAPClient:
         validate_imap_string(folder, argument="folder")
         with self._session() as server:
             self._select_folder(server, folder, readonly=True)
-            uids = self._search_uids(server, "ALL")
-            selected_uids = list(reversed(uids))[:limit]
-            return [self._fetch_summary(server, uid) for uid in selected_uids]
+            selected_uids = self._latest_uids(server, limit, "ALL")
+            return self._fetch_summaries(server, selected_uids)
 
     def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
         validate_imap_string(folder, argument="folder")
@@ -160,9 +175,8 @@ class IMAPClient:
         quoted_query = self._quote_search_text(query)
         with self._session() as server:
             self._select_folder(server, folder, readonly=True)
-            uids = self._search_uids(server, "TEXT", quoted_query)
-            selected_uids = list(reversed(uids))[:limit]
-            return [self._fetch_summary(server, uid) for uid in selected_uids]
+            selected_uids = self._latest_uids(server, limit, "TEXT", quoted_query)
+            return self._fetch_summaries(server, selected_uids)
 
     def move_message(
         self, *, source_folder: str, uid: str, destination_folder: str
@@ -355,6 +369,17 @@ class IMAPClient:
                     pass
                 raise IMAPAuthenticationError("IMAP authentication failed") from None
 
+        if self._config.username:
+            # Search extensions are commonly advertised only after authentication.
+            try:
+                imap_client._get_capabilities()
+            except Exception:
+                try:
+                    imap_client.shutdown()
+                except Exception:
+                    pass
+                raise
+
         return imap_client
 
     def _build_ssl_context(self) -> ssl.SSLContext:
@@ -381,6 +406,21 @@ class IMAPClient:
             f"open folder for {access_mode} access: {folder}",
         )
 
+    def _latest_uids(
+        self,
+        server: imaplib.IMAP4 | imaplib.IMAP4_SSL,
+        limit: int,
+        *criteria: str,
+    ) -> list[str]:
+        if partial_search_available(server):
+            try:
+                return latest_search_uids(server, criteria, limit, self._expect_ok)
+            except ValueError as exc:
+                raise IMAPOperationError(
+                    "Invalid IMAP partial search response"
+                ) from exc
+        return list(reversed(self._search_uids(server, *criteria)))[:limit]
+
     def _search_uids(
         self,
         server: imaplib.IMAP4 | imaplib.IMAP4_SSL,
@@ -397,27 +437,88 @@ class IMAPClient:
             return raw_uids.split()
         return []
 
-    def _fetch_summary(
+    def _fetch_summaries(
         self,
         server: imaplib.IMAP4 | imaplib.IMAP4_SSL,
-        uid: str,
-    ) -> FetchedIMAPMessage:
-        self._validate_uid(uid)
+        uids: Sequence[str],
+    ) -> list[FetchedIMAPMessage]:
+        if not uids:
+            return []
+        for uid in uids:
+            self._validate_uid(uid)
         with metadata_literal_guard(server):
-            status, data = server.uid("FETCH", uid, "(ENVELOPE FLAGS BODYSTRUCTURE)")
+            status, data = server.uid(
+                "FETCH", ",".join(uids), "(ENVELOPE FLAGS BODYSTRUCTURE)"
+            )
         self._expect_ok(status, data, "fetch message metadata")
         try:
-            attributes = fetch_attributes(
-                data, uid, required_attribute=b"BODYSTRUCTURE"
+            metadata = fetch_attributes_by_uid(
+                data, uids, required_attribute=b"BODYSTRUCTURE"
             )
-            message = envelope_message(attributes.get(b"ENVELOPE"))
-            parts = list(body_parts(attributes.get(b"BODYSTRUCTURE")))
-            flags = attributes.get(b"FLAGS")
-            if not isinstance(flags, list):
-                raise ValueError("Missing message flags")
-            decoded_flags = [text(flag) for flag in flags]
+            previews = [self._summary_metadata(uid, metadata[uid]) for uid in uids]
         except (ValueError, TypeError, OverflowError) as exc:
             raise IMAPOperationError("Invalid IMAP message metadata") from exc
+
+        # One request per section/budget group, with at most plain + HTML rounds.
+        while True:
+            groups: dict[tuple[str, int], list[tuple[_SummaryPreview, BodyPart]]] = {}
+            for preview in previews:
+                if (
+                    not preview.message.snippet
+                    and preview.remaining
+                    and preview.candidates
+                ):
+                    part = preview.candidates.pop(0)
+                    groups.setdefault((part.section, preview.remaining), []).append(
+                        (preview, part)
+                    )
+            if not groups:
+                break
+            for (section, maximum), group in groups.items():
+                group_uids = [preview.message.uid for preview, _ in group]
+                with message_literal_guard(server, maximum, count=len(group)):
+                    try:
+                        status, data = server.uid(
+                            "FETCH",
+                            ",".join(group_uids),
+                            f"(BODY.PEEK[{section}]<0.{maximum}>)",
+                        )
+                    except OperationError as exc:
+                        if (
+                            exc.plugin == "imap"
+                            and exc.domain_code == "message_too_large"
+                        ):
+                            raise IMAPOperationError(
+                                "IMAP preview exceeded the requested byte budget"
+                            ) from None
+                        raise
+                self._expect_ok(status, data, "fetch message preview")
+                try:
+                    body_attribute = f"BODY[{section}]<0>".encode()
+                    bodies = fetch_attributes_by_uid(
+                        data, group_uids, required_attribute=body_attribute
+                    )
+                    for preview, part in group:
+                        content = bodies[preview.message.uid].get(body_attribute)
+                        if not isinstance(content, bytes) or len(content) > maximum:
+                            raise ValueError("Invalid bounded preview")
+                        preview.remaining -= len(content)
+                        preview.message = replace(
+                            preview.message, snippet=self._decode_preview(part, content)
+                        )
+                except (ValueError, binascii.Error) as exc:
+                    raise IMAPOperationError("Invalid IMAP preview response") from exc
+        return [preview.message for preview in previews]
+
+    def _summary_metadata(
+        self, uid: str, attributes: dict[bytes, Value]
+    ) -> _SummaryPreview:
+        message = envelope_message(attributes.get(b"ENVELOPE"))
+        parts = list(body_parts(attributes.get(b"BODYSTRUCTURE")))
+        flags = attributes.get(b"FLAGS")
+        if not isinstance(flags, list):
+            raise ValueError("Missing message flags")
+        decoded_flags = [text(flag) for flag in flags]
         attachments = []
         for index, part in enumerate(parts, start=1):
             headers = part.headers
@@ -453,50 +554,7 @@ class IMAPClient:
             )
             if candidate is not None:
                 candidates.append(candidate)
-        remaining = self._config.limits.max_preview_bytes
-        snippet = ""
-        for part in candidates:
-            if not remaining:
-                break
-            with message_literal_guard(server, remaining):
-                try:
-                    status, data = server.uid(
-                        "FETCH", uid, f"(BODY.PEEK[{part.section}]<0.{remaining}>)"
-                    )
-                except OperationError as exc:
-                    if exc.plugin == "imap" and exc.domain_code == "message_too_large":
-                        raise IMAPOperationError(
-                            "IMAP preview exceeded the requested byte budget"
-                        ) from None
-                    raise
-            self._expect_ok(status, data, "fetch message preview")
-            try:
-                body_attribute = f"BODY[{part.section}]<0>".encode()
-                attributes = fetch_attributes(
-                    data, uid, required_attribute=body_attribute
-                )
-                content = attributes.get(body_attribute)
-                if not isinstance(content, bytes) or len(content) > remaining:
-                    raise ValueError("Invalid bounded preview")
-                remaining -= len(content)
-                if part.encoding.upper() == "BASE64":
-                    # A bounded prefix may end inside a transfer-encoding
-                    # quantum. Decode complete groups; do not fetch the tail.
-                    encoded = b"".join(content.split())
-                    content = base64.b64decode(encoded[: len(encoded) // 4 * 4])
-                elif part.encoding.upper() == "QUOTED-PRINTABLE":
-                    content = quopri.decodestring(content)
-                charset = part.headers.get_content_charset() or "utf-8"
-                try:
-                    preview = content.decode(charset, errors="replace")
-                except LookupError:
-                    preview = content.decode("utf-8", errors="replace")
-                snippet = self._snippet_from_body(preview)
-            except (ValueError, binascii.Error) as exc:
-                raise IMAPOperationError("Invalid IMAP preview response") from exc
-            if snippet:
-                break
-        return FetchedIMAPMessage(
+        result = FetchedIMAPMessage(
             uid=uid,
             subject=message.get("Subject", ""),
             from_addr=self._first_address(message, "From"),
@@ -507,9 +565,26 @@ class IMAPClient:
             rfc822_message_id=message.get("Message-ID"),
             text_body=None,
             html_body=None,
-            snippet=snippet,
+            snippet="",
             attachments=attachments,
         )
+        return _SummaryPreview(
+            result, candidates, self._config.limits.max_preview_bytes
+        )
+
+    def _decode_preview(self, part: BodyPart, content: bytes) -> str:
+        if part.encoding.upper() == "BASE64":
+            # Decode only complete transfer-encoding groups from the bounded prefix.
+            encoded = b"".join(content.split())
+            content = base64.b64decode(encoded[: len(encoded) // 4 * 4])
+        elif part.encoding.upper() == "QUOTED-PRINTABLE":
+            content = quopri.decodestring(content)
+        charset = part.headers.get_content_charset() or "utf-8"
+        try:
+            preview = content.decode(charset, errors="replace")
+        except LookupError:
+            preview = content.decode("utf-8", errors="replace")
+        return self._snippet_from_body(preview)
 
     def _fetch_message(
         self,
