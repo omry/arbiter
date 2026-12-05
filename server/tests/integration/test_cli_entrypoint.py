@@ -81,6 +81,7 @@ def _run_client_command(
         check=False,
         env=env,
         text=True,
+        encoding="utf-8",
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
