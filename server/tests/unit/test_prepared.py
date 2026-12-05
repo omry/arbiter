@@ -1,6 +1,7 @@
 """Prepared results stay bounded, approval-bound and uncommitted."""
 
 import asyncio
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import hashlib
 import sqlite3
@@ -105,7 +106,7 @@ def test_prepare_and_ready_never_activate(
             # Even a valid ready proof has no activation table, accepted key or
             # grant write. The complete durable authority database is identical.
             assert path.read_bytes() == before
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 assert db.execute("SELECT COUNT(*) FROM credentials").fetchone() == (3,)
                 assert (
                     db.execute(
@@ -302,7 +303,7 @@ def test_portable_prepare_rechecks_exact_trust(
     claim = approval.request.advertisement.portable_identity
     assert claim is not None and approval.portable_issuer is not None
     if failure in {"unknown", "inactive", "re-added"}:
-        with sqlite3.connect(database(root)) as db:
+        with closing(sqlite3.connect(database(root))) as db, db:
             if failure == "unknown":
                 db.execute(
                     "DELETE FROM owner_issuers WHERE issuer_sha256=?",
@@ -347,7 +348,7 @@ def test_portable_prepare_rechecks_exact_trust(
 
         monkeypatch.setattr(prepared, "datetime", Clock)
     if failure == "binding":
-        with sqlite3.connect(database(root)) as db:
+        with closing(sqlite3.connect(database(root))) as db, db:
             db.execute(
                 "INSERT INTO agent_enrollments VALUES (?, ?)",
                 (claim.agent_id, "occupied"),

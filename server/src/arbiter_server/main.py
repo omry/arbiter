@@ -3011,7 +3011,6 @@ def compose_config(
         load_env_file(env_file)
     register_configs()
     with initialize_config_dir(
-        version_base=None,
         config_dir=str(config_dir_path),
         job_name="arbiter-server",
     ):
@@ -3130,7 +3129,6 @@ def _compose_config_for_env_command(
     )
     register_configs()
     with initialize_config_dir(
-        version_base=None,
         config_dir=str(config_dir_path),
         job_name="arbiter-server-env",
     ):

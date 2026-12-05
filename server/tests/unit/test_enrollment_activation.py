@@ -714,7 +714,7 @@ def test_portable_atomic_activation(tmp_path, private_windows_test_parent, failu
     if failure in {"removed", "re-added", "rollback"}:
         with pytest.raises(ValueError):
             activate(root, approval, raw, set, check, now)
-        with sqlite3.connect(database(root)) as db:
+        with closing(sqlite3.connect(database(root))) as db, db:
             assert db.execute("SELECT COUNT(*) FROM agent_enrollments").fetchone() == (
                 0,
             )
@@ -722,7 +722,7 @@ def test_portable_atomic_activation(tmp_path, private_windows_test_parent, failu
     assert activate(root, approval, raw, set, check, now) == raw
     assert activate(root, approval, raw, set, check, now) == raw
     if failure in {"active", "denied", "inactive"}:
-        with sqlite3.connect(database(root)) as db:
+        with closing(sqlite3.connect(database(root))) as db, db:
             if failure == "denied":
                 db.execute("UPDATE enrollments SET denied=1")
             if failure == "inactive":
@@ -744,7 +744,7 @@ def test_portable_atomic_activation(tmp_path, private_windows_test_parent, failu
             )
             == raw
         )
-    with sqlite3.connect(database(root)) as db:
+    with closing(sqlite3.connect(database(root))) as db, db:
         assert db.execute("SELECT COUNT(*) FROM enrollments").fetchone() == (1,)
         assert db.execute("SELECT COUNT(*) FROM agent_enrollments").fetchone() == (1,)
 
@@ -782,7 +782,7 @@ def test_portable_expiry_during_accounts_rolls_back(
     else:
         assert activate(root, approval, raw, accounts, lambda: None, now) == raw
     assert evaluated
-    with sqlite3.connect(database(root)) as db:
+    with closing(sqlite3.connect(database(root))) as db, db:
         assert db.execute("SELECT COUNT(*) FROM agent_enrollments").fetchone() == (
             0 if expired else 1,
         )

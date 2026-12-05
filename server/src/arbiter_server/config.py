@@ -201,7 +201,7 @@ def _register_resolvers() -> None:
     if _RESOLVERS_REGISTERED:
         return
     if not OmegaConf.has_resolver("secret_file"):
-        OmegaConf.register_new_resolver(
+        OmegaConf.register_resolver(
             "secret_file",
             _read_secret_file,
             use_cache=False,
