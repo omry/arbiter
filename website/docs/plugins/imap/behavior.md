@@ -33,6 +33,30 @@ results include `name`, `description`, `kind`, `default`, and effective
 operation policy. Folder list and search results also include `limit` and
 `truncated`.
 
+## Search and List Performance
+
+Message search sends an IMAP `TEXT` query to the server, allowing it to use its
+own search index. Results remain ordered by descending UID.
+
+On servers advertising `ESEARCH`, `SEARCHRES`, and `CONTEXT=SEARCH`, Arbiter
+counts and saves the matches, then requests only the newest UID window needed
+for `limit`. This uses positive result offsets supported by Dovecot 2.3 and
+does not require newer negative-offset partial search. Servers without these
+extensions retain standard UID search; their complete matching UID list must
+fit the transport response limits even when `limit` is small.
+
+If concurrent expunges shrink a saved result between requests, Arbiter recounts
+that same result and retries its newest window once. It does not repeat the text
+query. If the result keeps shrinking, the operation fails instead of returning
+an incomplete window.
+
+List and search batch metadata for the selected UIDs. Preview requests group
+messages with the same text section and remaining byte budget. Twenty messages
+with a plain-text body in the same section need one metadata FETCH and one
+preview FETCH. Different MIME sections or HTML fallbacks can require more
+requests. Batching preserves each message's preview limit and uses `BODY.PEEK`
+in a read-only mailbox session.
+
 ## Message Ids
 
 Operations that target messages use a folder-scoped `message_id`. This is an
@@ -89,8 +113,11 @@ generic `upstream_protocol_error` with IMAP `response_too_large`, configured
 that changes the mailbox may already have taken effect before its response
 exceeds the limit; do not automatically replay it. The message and preview
 limits remain independent: full-message and preview FETCHes share their
-respective literal budget across all literals in that FETCH. Multiple matching
-full-body responses are rejected rather than returning an arbitrary body.
+respective literal budgets. Batched preview FETCHes cap each literal at one
+message's remaining preview budget and cap aggregate literals at the sum of
+the requested budgets; each message's returned body is also checked separately.
+Multiple matching full-body responses are rejected rather than returning an
+arbitrary body.
 
 These are transport byte budgets, not process-memory limits or a guarantee of
 containment for hostile IMAP servers. Configured IMAP servers remain trusted;

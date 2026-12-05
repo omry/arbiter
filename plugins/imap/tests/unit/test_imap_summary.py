@@ -368,3 +368,130 @@ def test_oversized_fake_preview_is_a_protocol_error_not_silently_truncated(monke
             folder="INBOX", limit=1
         )
     assert caught.value.code == "upstream_protocol_error"
+
+
+class BatchSummaryServer(SummaryServer):
+    def __init__(self, messages: dict[str, tuple[bytes, dict[str, bytes]]]):
+        super().__init__()
+        self.messages = messages
+
+    def uid(self, command, *args):
+        self.calls.append((command, args))
+        if command == "SEARCH":
+            return "OK", [" ".join(sorted(self.messages, key=int)).encode()]
+        result = []
+        for uid in sorted(str(args[0]).split(","), key=int):
+            structure, bodies = self.messages[uid]
+            if args[1] == "(ENVELOPE FLAGS BODYSTRUCTURE)":
+                result.append(
+                    f"1 (UID {uid} ENVELOPE ".encode()
+                    + ENVELOPE
+                    + b" FLAGS (\\Seen) BODYSTRUCTURE "
+                    + structure
+                    + b")"
+                )
+            else:
+                section = args[1].split("[", 1)[1].split("]", 1)[0]
+                maximum = int(args[1].split("<0.", 1)[1].split(">", 1)[0])
+                content = bodies[section][:maximum]
+                result.extend(
+                    [
+                        (f"1 (BODY[{section}]<0> {{{len(content)}}}".encode(), content),
+                        f" UID {uid})".encode(),
+                    ]
+                )
+        return "OK", result
+
+
+@pytest.mark.parametrize("operation", ["list_messages", "search_messages"])
+def test_twenty_summaries_use_two_fetches_and_preserve_uid_order(
+    monkeypatch, operation
+):
+    server = BatchSummaryServer(
+        {str(uid): (PLAIN, {"1": str(uid).encode()}) for uid in range(1, 21)}
+    )
+    kwargs = {"folder": "INBOX", "limit": 20}
+    if operation == "search_messages":
+        kwargs["query"] = "invoice"
+    messages = getattr(make_client(monkeypatch, server), operation)(**kwargs)
+    assert [message.uid for message in messages] == [
+        str(uid) for uid in range(20, 0, -1)
+    ]
+    assert [message.snippet for message in messages] == [
+        str(uid) for uid in range(20, 0, -1)
+    ]
+    fetches = [args for command, args in server.calls if command == "FETCH"]
+    assert len(fetches) == 2
+    assert fetches[0][1] == "(ENVELOPE FLAGS BODYSTRUCTURE)"
+    assert fetches[1][1] == "(BODY.PEEK[1]<0.16384>)"
+    assert server.selected == [True]
+
+
+def test_batch_groups_different_body_sections_without_fetching_attachments(monkeypatch):
+    server = BatchSummaryServer(
+        {
+            "1": (PLAIN, {"1": b"single"}),
+            "2": (b"(" + ATTACHMENT + b" " + PLAIN + b' "MIXED")', {"2": b"second"}),
+            "3": (ATTACHMENT, {}),
+        }
+    )
+    messages = make_client(monkeypatch, server).list_messages(folder="INBOX", limit=3)
+    assert [message.snippet for message in messages] == ["", "second", "single"]
+    assert [args for command, args in server.calls if command == "FETCH"][1:] == [
+        ("2", "(BODY.PEEK[2]<0.16384>)"),
+        ("1", "(BODY.PEEK[1]<0.16384>)"),
+    ]
+
+
+def test_batch_html_fallback_keeps_each_messages_remaining_budget(monkeypatch):
+    structure = b"(" + PLAIN + b" " + HTML + b' "ALTERNATIVE")'
+    server = BatchSummaryServer(
+        {
+            "1": (structure, {"1": b"  ", "2": b"html fallback"}),
+            "2": (structure, {"1": b"plain", "2": b"must not fetch"}),
+        }
+    )
+    messages = make_client(monkeypatch, server, preview=8).list_messages(
+        folder="INBOX", limit=2
+    )
+    assert [message.snippet for message in messages] == ["plain", "html f"]
+    assert server.calls[-1] == ("FETCH", ("1", "(BODY.PEEK[2]<0.6>)"))
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_batch_rejects_missing_or_duplicate_requested_metadata(monkeypatch, duplicate):
+    server = BatchSummaryServer({"1": (PLAIN, {"1": b"a"}), "2": (PLAIN, {"1": b"b"})})
+    original = server.uid
+
+    def response(command, *args):
+        status, data = original(command, *args)
+        if command == "FETCH" and args[1] == "(ENVELOPE FLAGS BODYSTRUCTURE)":
+            data = [*data, data[0]] if duplicate else data[:1]
+        return status, data
+
+    monkeypatch.setattr(server, "uid", response)
+    with pytest.raises(IMAPOperationError, match="metadata"):
+        make_client(monkeypatch, server).list_messages(folder="INBOX", limit=2)
+
+
+@pytest.mark.parametrize("cls", [BoundedIMAP4, BoundedIMAP4SSL])
+def test_batch_preview_transport_keeps_individual_and_total_limits(monkeypatch, cls):
+    server = cls.__new__(cls)
+    server._max_literal_bytes = 128
+    closed = []
+    monkeypatch.setattr(server, "shutdown", lambda: closed.append(True))
+    server._file = io.BytesIO(b"x" * 32)
+    with server.message_literal_guard(8, count=2):
+        assert server.read(8) == b"x" * 8
+        assert server.read(8) == b"x" * 8
+        with pytest.raises(OperationError):
+            server.read(1)
+    assert server._file.tell() == 16 and closed == [True]
+    assert server._max_literal_bytes == 128 and server._literal_bytes_remaining is None
+    server._response_limit_exceeded = False
+    server._response_bytes_remaining = None
+    server._file = io.BytesIO(b"x" * 32)
+    with server.message_literal_guard(8, count=2):
+        with pytest.raises(OperationError):
+            server.read(9)
+    assert server._file.tell() == 0
