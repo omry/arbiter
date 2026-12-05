@@ -37,6 +37,7 @@ class ArtifactHTTPState:
 
 
 class RunningArbiterServer(Protocol):
+    config_dir: Path
     url: str
 
     def run_client(
@@ -695,17 +696,19 @@ def test_arbiter_console_script_bootstrap_plugin_policy(
 
 def test_arbiter_console_script_config_show_and_check(
     tmp_path: Path,
+    private_windows_test_parent: None,
 ) -> None:
+    config_dir = tmp_path / "conf"
     bootstrap = _run_arbiter_server(
         "--config-dir",
-        str(tmp_path),
+        str(config_dir),
         "bootstrap",
         "--server",
     )
     assert bootstrap.returncode == 0
     account = _run_arbiter_server(
         "--config-dir",
-        str(tmp_path),
+        str(config_dir),
         "bootstrap",
         "--plugin",
         "smtp",
@@ -715,7 +718,7 @@ def test_arbiter_console_script_config_show_and_check(
     assert account.returncode == 0
     activate = _run_arbiter_server(
         "--config-dir",
-        str(tmp_path),
+        str(config_dir),
         "config",
         "activate",
         "--plugin",
@@ -725,12 +728,12 @@ def test_arbiter_console_script_config_show_and_check(
     )
     assert activate.returncode == 0
     env_bootstrap = _run_arbiter_server(
-        "--config-dir", str(tmp_path), "env", "bootstrap"
+        "--config-dir", str(config_dir), "env", "bootstrap"
     )
     assert env_bootstrap.returncode == 0
 
-    show = _run_arbiter_server("--config-dir", str(tmp_path), "config", "show")
-    check = _run_arbiter_server("--config-dir", str(tmp_path), "config", "check")
+    show = _run_arbiter_server("--config-dir", str(config_dir), "config", "show")
+    check = _run_arbiter_server("--config-dir", str(config_dir), "config", "check")
 
     assert show.returncode == 0
     assert "arbiter:" in show.stdout
@@ -900,6 +903,7 @@ def test_local_arbiter_server_fixture_serves_info(
     local_arbiter_server_factory: LocalArbiterServerFactory,
 ) -> None:
     server = local_arbiter_server_factory.start()
+    assert (server.config_dir.parent / "server" / "authority").is_dir()
 
     result = server.run_client(
         "info",

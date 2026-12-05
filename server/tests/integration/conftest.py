@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from server.tests.unit.conftest import private_windows_test_parent
+from server.tests.unit.conftest import private_windows_test_parent, tmp_path
 
 
 _MAX_START_ATTEMPTS = 3
@@ -162,6 +162,8 @@ class LocalArbiterServerFactory:
                     "serve",
                     "arbiter.server.bind.host=127.0.0.1",
                     f"arbiter.server.bind.port={port}",
+                    f"arbiter.storage.server_data_dir={config_dir.parent / 'server'}",
+                    f"arbiter.storage.plugin_data_dir={config_dir.parent / 'plugins'}",
                     *overrides,
                 ],
                 env=server_env,
