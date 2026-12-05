@@ -47,6 +47,7 @@ class _BoundedLiteralMixin:
     _response_limit_exceeded = False
     _message_literal_guard_active = False
     _literal_bytes_remaining: int | None = None
+    _literal_bytes_limit: int | None = None
     _metadata_guard_active = False
     _metadata_bytes_limit: int | None = None
     shutdown: Callable[[], None]
@@ -125,11 +126,12 @@ class _BoundedLiteralMixin:
 
     @contextmanager
     def message_literal_guard(
-        self, maximum: int | None = None, *, metadata: bool = False
+        self, maximum: int | None = None, *, metadata: bool = False, count: int = 1
     ) -> Iterator[None]:
         previous = self._message_literal_guard_active
         previous_maximum = self._max_literal_bytes
         previous_remaining = self._literal_bytes_remaining
+        previous_limit = self._literal_bytes_limit
         previous_metadata = self._metadata_guard_active
         previous_metadata_limit = self._metadata_bytes_limit
         self._message_literal_guard_active = True
@@ -138,7 +140,8 @@ class _BoundedLiteralMixin:
         self._max_literal_bytes = (
             self._max_literal_bytes if maximum is None else maximum
         )
-        self._literal_bytes_remaining = self._max_literal_bytes
+        self._literal_bytes_limit = self._max_literal_bytes * count
+        self._literal_bytes_remaining = self._literal_bytes_limit
         try:
             yield
         finally:
@@ -147,6 +150,7 @@ class _BoundedLiteralMixin:
             self._metadata_bytes_limit = previous_metadata_limit
             self._max_literal_bytes = previous_maximum
             self._literal_bytes_remaining = previous_remaining
+            self._literal_bytes_limit = previous_limit
 
     @contextmanager
     def metadata_literal_guard(self) -> Iterator[None]:
@@ -191,7 +195,7 @@ class _BoundedLiteralMixin:
         maximum = (
             self._max_literal_bytes
             if self._literal_bytes_remaining is None
-            else self._literal_bytes_remaining
+            else min(self._max_literal_bytes, self._literal_bytes_remaining)
         )
         if self._message_literal_guard_active and size > maximum:
             # A rejected literal remains unread. Close rather than attempting
@@ -199,11 +203,10 @@ class _BoundedLiteralMixin:
             try:
                 if self._metadata_guard_active:
                     self._check_metadata_overflow(size)
-                check_message_size(
-                    self._max_literal_bytes - maximum + size,
-                    self._max_literal_bytes,
-                    replay="unknown",
-                )
+                check_message_size(size, self._max_literal_bytes, replay="unknown")
+                limit = self._literal_bytes_limit or self._max_literal_bytes
+                remaining = self._literal_bytes_remaining or 0
+                check_message_size(limit - remaining + size, limit, replay="unknown")
             except OperationError as error:
                 self._close_for_limit(error)
         if (
@@ -227,9 +230,11 @@ class _BoundedLiteralMixin:
 
 
 @contextmanager
-def message_literal_guard(server: object, maximum: int | None = None) -> Iterator[None]:
+def message_literal_guard(
+    server: object, maximum: int | None = None, *, count: int = 1
+) -> Iterator[None]:
     if isinstance(server, _BoundedLiteralMixin):
-        with server.message_literal_guard(maximum):
+        with server.message_literal_guard(maximum, count=count):
             yield
         return
     # Unit-level fakes do not need transport-level allocation protection.

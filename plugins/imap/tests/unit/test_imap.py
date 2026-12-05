@@ -393,6 +393,12 @@ class FakeIMAPServer:
         self.raise_on_move = False
         self.move_response: tuple[str, list[Any]] | None = None
 
+    def _get_capabilities(self) -> None:
+        self.capabilities = tuple(self.capability()[1][0].decode().upper().split())
+
+    def capability(self) -> tuple[str, list[bytes]]:
+        return "OK", [b"IMAP4rev1"]
+
     def select(self, mailbox: str, readonly: bool = False) -> tuple[str, list[bytes]]:
         self.selected.append({"mailbox": mailbox, "readonly": readonly})
         return "OK", [b"3"]
@@ -407,14 +413,17 @@ class FakeIMAPServer:
             return "OK", [b"40 41 42"]
         if command == "FETCH" and args[1] == "(ENVELOPE FLAGS BODYSTRUCTURE)":
             return "OK", [
-                f'42 (UID {args[0]} ENVELOPE ("Tue, 03 Mar 2026 12:00:00 +0000" "Status update" (("Sender" NIL "sender" "example.com")) NIL NIL (("Bot" NIL "bot" "example.com")) (("Watcher" NIL "watcher" "example.com")) NIL NIL "<message-42@example.com>") FLAGS (\\Seen bot.followed_up) BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 17 1))'.encode()
+                f'42 (UID {uid} ENVELOPE ("Tue, 03 Mar 2026 12:00:00 +0000" "Status update" (("Sender" NIL "sender" "example.com")) NIL NIL (("Bot" NIL "bot" "example.com")) (("Watcher" NIL "watcher" "example.com")) NIL NIL "<message-42@example.com>") FLAGS (\\Seen bot.followed_up) BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 17 1))'.encode()
+                for uid in str(args[0]).split(",")
             ]
         if command == "FETCH" and str(args[1]).startswith("(BODY.PEEK[1]"):
             body = b"Plain text body\r\n"
-            return "OK", [
-                (f"42 (UID {args[0]} BODY[1]<0> {{{len(body)}}}".encode(), body),
-                b")",
-            ]
+            data: list[Any] = []
+            for uid in str(args[0]).split(","):
+                data.extend(
+                    [(f"42 (UID {uid} BODY[1]<0> {{{len(body)}}}".encode(), body), b")"]
+                )
+            return "OK", data
         if command == "FETCH" and args[1] == "(FLAGS)":
             return "OK", [b"42 (UID 42 FLAGS (\\Seen bot.followed_up))"]
         if command == "FETCH" and args[1] == "(RFC822.SIZE)":
@@ -1923,3 +1932,21 @@ def test_move_copy_success_is_reported_when_cleanup_fails():
     }
     assert caught.value.replay == "unsafe"
     assert "secret" not in str(caught.value.to_dict())
+
+
+def test_post_login_capability_failure_closes_the_connection(monkeypatch):
+    server = FakeIMAPServer()
+    closed = []
+
+    def fail():
+        raise imaplib.IMAP4.error("capability rejected")
+
+    monkeypatch.setattr(server, "_get_capabilities", fail)
+    monkeypatch.setattr(server, "shutdown", lambda: closed.append(True), raising=False)
+    monkeypatch.setattr(
+        "arbiter_imap.client.BoundedIMAP4SSL", lambda *args, **kwargs: server
+    )
+    with pytest.raises(imaplib.IMAP4.error, match="capability rejected"):
+        IMAPClient(IMAPConfig(username="user", password="secret"))._connect()
+    assert closed == [True]
+    assert not server.logged_out

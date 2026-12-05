@@ -32,6 +32,19 @@ def fetch_attributes(
     Only response framing is tokenized; literal contents remain opaque values.
     An iterative stack avoids recursion on untrusted nested metadata.
     """
+    return fetch_attributes_by_uid(data, [uid], required_attribute=required_attribute)[
+        uid
+    ]
+
+
+def fetch_attributes_by_uid(
+    data: Sequence[Any],
+    uids: Sequence[str],
+    *,
+    required_attribute: bytes | tuple[bytes, ...] | None = None,
+) -> dict[str, dict[bytes, Value]]:
+    """Parse a batch once, requiring exactly one requested response per UID."""
+    requested = {uid.lstrip("0"): uid for uid in uids}
     root: list[Value] = []
     wanted = (
         (required_attribute,)
@@ -83,7 +96,7 @@ def fetch_attributes(
             stack[-1].append(literal)
     if len(stack) != 1 or len(root) % 2:
         raise ValueError("Incomplete FETCH response")
-    matches: list[dict[bytes, Value]] = []
+    matches: dict[str, dict[bytes, Value]] = {}
     for index in range(0, len(root), 2):
         sequence, attributes = root[index : index + 2]
         if not isinstance(sequence, bytes) or not sequence.isdigit():
@@ -98,14 +111,16 @@ def fetch_attributes(
             decoded[name.upper()] = value
         response_uid = decoded.get(b"UID")
         if isinstance(response_uid, bytes) and response_uid.isdigit():
-            if response_uid.lstrip(b"0") == uid.encode().lstrip(b"0"):
-                # Unsolicited FLAGS updates for the requested UID are separate
-                # responses, not duplicate requested metadata or body data.
+            uid = requested.get(response_uid.decode("ascii").lstrip("0"))
+            if uid is not None:
+                # Unsolicited FLAGS updates are not requested metadata/body data.
                 if wanted is None or any(name in decoded for name in wanted):
-                    matches.append(decoded)
-    if len(matches) != 1:
-        raise ValueError("FETCH did not return exactly one matching UID")
-    return matches[0]
+                    if uid in matches:
+                        raise ValueError("FETCH returned duplicate requested data")
+                    matches[uid] = decoded
+    if matches.keys() != set(uids):
+        raise ValueError("FETCH did not return exactly one response per requested UID")
+    return matches
 
 
 def text(value: Value) -> str:

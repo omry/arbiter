@@ -149,6 +149,7 @@ class _LocalIMAPServerRunner:
         login_ok: bool = True,
         search_ok: bool = True,
         support_move: bool = True,
+        support_partial_search: bool = False,
         non_message_literal: bool = False,
         selectable_mailboxes: set[str] | None = None,
         search_uids: tuple[str, ...] = ("40", "41", "42"),
@@ -161,6 +162,8 @@ class _LocalIMAPServerRunner:
         self.login_ok = login_ok
         self.search_ok = search_ok
         self.support_move = support_move
+        self.support_partial_search = support_partial_search
+        self.logged_in = False
         self.non_message_literal = non_message_literal
         self.selectable_mailboxes = selectable_mailboxes or {"INBOX", "Archive"}
         self.search_uids = search_uids
@@ -237,8 +240,14 @@ class _LocalIMAPServerRunner:
         if command == "LOGIN":
             if not self.login_ok:
                 return f"{tag} NO LOGIN failed\r\n".encode()
+            self.logged_in = True
             return f"{tag} OK LOGIN completed\r\n".encode()
         if command == "CAPABILITY":
+            if self.support_partial_search and self.logged_in:
+                return (
+                    b"* CAPABILITY IMAP4rev1 ESEARCH SEARCHRES CONTEXT=SEARCH\r\n"
+                    + f"{tag} OK CAPABILITY completed\r\n".encode()
+                )
             return (
                 b"* CAPABILITY IMAP4rev1 UIDPLUS MOVE\r\n"
                 + f"{tag} OK CAPABILITY completed\r\n".encode()
@@ -261,8 +270,8 @@ class _LocalIMAPServerRunner:
                 return f"{tag} NO no such mailbox\r\n".encode()
             state = "READ-ONLY" if command == "EXAMINE" else "READ-WRITE"
             return (
-                b"* 3 EXISTS\r\n"
-                b"* OK [UIDVALIDITY 1] UIDs valid\r\n"
+                f"* {len(self.search_uids)} EXISTS\r\n".encode()
+                + b"* OK [UIDVALIDITY 1] UIDs valid\r\n"
                 + f"{tag} OK [{state}] {command} completed\r\n".encode()
             )
         if command == "UID":
@@ -279,10 +288,34 @@ class _LocalIMAPServerRunner:
         if subcommand == "SEARCH":
             if not self.search_ok:
                 return f"{tag} NO SEARCH failed\r\n".encode()
+            if args.startswith("RETURN (SAVE COUNT)"):
+                return (
+                    f'* ESEARCH (TAG "{tag}") UID COUNT {len(self.search_uids)}\r\n'
+                    f"{tag} OK SEARCH completed\r\n"
+                ).encode()
+            partial = re.fullmatch(r"RETURN \(PARTIAL ([0-9]+):([0-9]+)\) UID \$", args)
+            if partial:
+                uids = self.search_uids[int(partial[1]) - 1 : int(partial[2])]
+                uid_list = ",".join(uids) or "NIL"
+                return (
+                    f'* ESEARCH (TAG "{tag}") UID PARTIAL ({partial[1]}:{partial[2]} {uid_list})\r\n'
+                    f"{tag} OK SEARCH completed\r\n"
+                ).encode()
             uid_list = " ".join(self.search_uids)
             return f"* SEARCH {uid_list}\r\n{tag} OK SEARCH completed\r\n".encode()
         if subcommand == "FETCH":
             uid, _, fetch_items = args.partition(" ")
+            if "," in uid:
+                complete = f"{tag} OK FETCH completed\r\n".encode()
+                return (
+                    b"".join(
+                        self._uid_response(tag, f"FETCH {item} {fetch_items}")[
+                            : -len(complete)
+                        ]
+                        for item in sorted(uid.split(","), key=int)
+                    )
+                    + complete
+                )
             if fetch_items == "(FLAGS)":
                 return (
                     f"* {uid} FETCH (UID {uid} FLAGS (\\Seen bot.followed_up))\r\n"
@@ -354,6 +387,7 @@ def imap_server_factory(
         login_ok: bool = True,
         search_ok: bool = True,
         support_move: bool = True,
+        support_partial_search: bool = False,
         non_message_literal: bool = False,
         selectable_mailboxes: set[str] | None = None,
         search_uids: tuple[str, ...] = ("40", "41", "42"),
@@ -364,6 +398,7 @@ def imap_server_factory(
             login_ok=login_ok,
             search_ok=search_ok,
             support_move=support_move,
+            support_partial_search=support_partial_search,
             non_message_literal=non_message_literal,
             selectable_mailboxes=selectable_mailboxes,
             search_uids=search_uids,
@@ -948,3 +983,40 @@ def test_imap_client_surfaces_search_failure(
 
     with pytest.raises(IMAPOperationError, match="search messages"):
         _client(imap_server).search_messages(folder="INBOX", query="invoice", limit=1)
+
+
+@pytest.mark.parametrize("operation", ["list_messages", "search_messages"])
+def test_large_search_uses_post_login_partial_results_and_batched_fetches(
+    imap_server_factory, operation
+):
+    # A legacy SEARCH line for this result would exceed imaplib's 1 MB ceiling.
+    server = imap_server_factory(
+        support_partial_search=True,
+        search_uids=tuple(str(uid) for uid in range(1, 170001)),
+    )
+    kwargs = {"folder": "INBOX", "limit": 20}
+    if operation == "search_messages":
+        kwargs["query"] = "invoice"
+    messages = getattr(_client(server), operation)(**kwargs)
+    assert [message.uid for message in messages] == [
+        str(uid) for uid in range(170000, 169980, -1)
+    ]
+    assert all(
+        message.snippet == f"Plain text body for {message.uid}" for message in messages
+    )
+    searches = [command for command in server.commands if "UID SEARCH" in command]
+    assert len(searches) == 2
+    assert "RETURN (SAVE COUNT)" in searches[0]
+    assert searches[1].endswith("UID SEARCH RETURN (PARTIAL 169981:170000) UID $")
+    assert len([command for command in server.commands if "UID FETCH" in command]) == 2
+    assert any(command.endswith('EXAMINE "INBOX"') for command in server.commands)
+
+
+def test_empty_partial_search_does_not_fetch_messages(imap_server_factory):
+    server = imap_server_factory(support_partial_search=True, search_uids=())
+    assert (
+        _client(server).search_messages(folder="INBOX", query="no-match", limit=20)
+        == []
+    )
+    assert len([command for command in server.commands if "UID SEARCH" in command]) == 1
+    assert not any("UID FETCH" in command for command in server.commands)

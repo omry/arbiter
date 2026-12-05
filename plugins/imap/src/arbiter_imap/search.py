@@ -1,0 +1,83 @@
+"""Bound UID results with Dovecot's RFC 5267 partial-search extension."""
+
+from __future__ import annotations
+
+import imaplib
+import re
+from collections.abc import Callable
+from typing import Any, cast
+
+
+_PARTIAL_CAPABILITIES = {"ESEARCH", "SEARCHRES", "CONTEXT=SEARCH"}
+
+
+def partial_search_available(server: imaplib.IMAP4) -> bool:
+    return _PARTIAL_CAPABILITIES.issubset(getattr(server, "capabilities", ()))
+
+
+def latest_search_uids(
+    server: imaplib.IMAP4,
+    criteria: tuple[str, ...],
+    limit: int,
+    expect_ok: Callable[[str, Any, str], None],
+) -> list[str]:
+    """Count/save matches, then retrieve only the newest requested UID window.
+
+    RFC 5267 supports positive result offsets, including on Dovecot 2.3.
+    SEARCHRES avoids repeating the text query and keeps the same saved result.
+    """
+    count_result = _esearch(server, "(SAVE COUNT)", criteria, expect_ok)
+    match = re.fullmatch(rb"COUNT ([0-9]{1,10})", count_result)
+    if match is None:
+        raise ValueError("Invalid ESEARCH count")
+    count = int(match[1])
+    if count > 4294967295:
+        raise ValueError("Invalid ESEARCH count")
+    if not count:
+        return []
+    start = max(1, count - limit + 1)
+    result_range = f"{start}:{count}"
+    partial = _esearch(server, f"(PARTIAL {result_range})", ("UID", "$"), expect_ok)
+    match = re.fullmatch(
+        rb"PARTIAL \(" + result_range.encode() + rb" (NIL|[0-9:,]+)\)", partial
+    )
+    if match is None:
+        raise ValueError("Invalid ESEARCH partial result")
+    if match[1] == b"NIL":
+        return []
+    uids: set[int] = set()
+    for item in match[1].split(b","):
+        ends = item.split(b":")
+        if len(ends) not in (1, 2) or any(not end or len(end) > 10 for end in ends):
+            raise ValueError("Invalid ESEARCH UID range")
+        first, last = sorted((int(ends[0]), int(ends[-1])))
+        if not 1 <= first <= last <= 4294967295 or last - first + 1 > min(
+            limit, count
+        ) - len(uids):
+            raise ValueError("ESEARCH UID range exceeds the requested window")
+        for uid in range(first, last + 1):
+            if uid in uids:
+                raise ValueError("Duplicate ESEARCH UID")
+            uids.add(uid)
+    return [str(uid) for uid in sorted(uids, reverse=True)]
+
+
+def _esearch(
+    server: imaplib.IMAP4,
+    options: str,
+    criteria: tuple[str, ...],
+    expect_ok: Callable[[str, Any, str], None],
+) -> bytes:
+    # Consume only this command's correlated result. imaplib retains ESEARCH
+    # separately from the SEARCH response returned by uid().
+    server.response("ESEARCH")
+    tag = cast(bytes, getattr(server, "tagpre")) + str(server.tagnum).encode()
+    status, data = server.uid("SEARCH", "RETURN", options, *criteria)
+    expect_ok(status, data, "search messages")
+    _, results = server.response("ESEARCH")
+    if len(results) != 1 or not isinstance(results[0], bytes):
+        raise ValueError("Missing or ambiguous ESEARCH response")
+    prefix = b'(TAG "' + tag + b'") UID '
+    if not results[0].startswith(prefix):
+        raise ValueError("Uncorrelated ESEARCH response")
+    return results[0][len(prefix) :]
