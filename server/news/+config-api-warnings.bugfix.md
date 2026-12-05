@@ -1,0 +1,1 @@
+Keep configuration and environment commands free of dependency deprecation warnings by using the current OmegaConf resolver API and Hydra initialization defaults. Require Hydra 1.4.0rc3 or newer for matching initialization defaults.

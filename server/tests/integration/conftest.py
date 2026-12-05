@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from server.tests.unit.conftest import private_windows_test_parent
+
 
 _MAX_START_ATTEMPTS = 3
 _MAX_LOG_CHARS = 20_000
@@ -52,10 +54,16 @@ class RunningArbiterServer:
         if env is not None:
             client_env.update(env)
         return subprocess.run(
-            [str(command), *args],
+            [
+                str(command),
+                "--config-dir",
+                str(self.config_dir.parent / "client"),
+                *args,
+            ],
             check=False,
             env=client_env,
             text=True,
+            encoding="utf-8",
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout,
@@ -214,7 +222,9 @@ class LocalArbiterServerFactory:
 
 
 @pytest.fixture
-def local_arbiter_server_factory(tmp_path: Path) -> Iterator[LocalArbiterServerFactory]:
+def local_arbiter_server_factory(
+    tmp_path: Path, private_windows_test_parent: None
+) -> Iterator[LocalArbiterServerFactory]:
     factory = LocalArbiterServerFactory(tmp_path)
     try:
         yield factory
