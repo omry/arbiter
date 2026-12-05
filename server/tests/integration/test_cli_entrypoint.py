@@ -811,12 +811,19 @@ def test_arbiter_console_script_plugins_list() -> None:
 def test_arbiter_console_script_serve_reports_unrunnable_config(
     tmp_path: Path,
 ) -> None:
-    result = _run_arbiter_server("--config-dir", str(tmp_path), "bootstrap", "--server")
+    config_dir = tmp_path / "conf"
+    result = _run_arbiter_server(
+        "--config-dir", str(config_dir), "bootstrap", "--server"
+    )
     assert result.returncode == 0
+    env_bootstrap = _run_arbiter_server(
+        "--config-dir", str(config_dir), "env", "bootstrap"
+    )
+    assert env_bootstrap.returncode == 0
 
     serve = _run_arbiter_server(
         "--config-dir",
-        str(tmp_path),
+        str(config_dir),
         "--unsafe-skip-runtime-permission-checks",
         "serve",
     )
