@@ -23,7 +23,8 @@
           "plugins/whatsapp/tests/unit/test_credentials.py",
           "plugins/whatsapp/tests/unit/test_transport.py",
           "website/docs/plugins/whatsapp/configure.md",
-          ".github/workflows/ci.yml"
+          ".github/workflows/ci.yml",
+          "server/src/arbiter_server/config.py"
         ],
         "dependencies": [],
         "acceptance": [
