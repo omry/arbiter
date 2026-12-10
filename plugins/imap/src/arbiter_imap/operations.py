@@ -16,7 +16,7 @@ class ListFoldersInput:
         default=None,
         metadata={
             "description": (
-                "Optional configured folder prefix to browse or search beneath. "
+                "Exact server folder name to browse or search beneath. "
                 "Omit to start at the account root."
             ),
         },
@@ -24,7 +24,7 @@ class ListFoldersInput:
     recursive: bool = field(
         default=False,
         metadata={
-            "description": "Whether to include all configured descendants under root."
+            "description": "Whether to include all server-delimited descendants under root."
         },
     )
     limit: int = field(
@@ -56,7 +56,7 @@ class ListMessagesInput:
     limit: int = field(
         default=20,
         metadata={
-            "description": "Maximum number of messages to return.",
+            "description": "Maximum messages to return (at most 100). Results include matched_count and truncated; pagination is unavailable.",
             "minimum": 1,
             "maximum": 100,
         },
@@ -121,7 +121,7 @@ class SearchMessagesInput:
     limit: int = field(
         default=20,
         metadata={
-            "description": "Maximum number of messages to return.",
+            "description": "Maximum messages to return (at most 100). Results include matched_count and truncated; pagination is unavailable.",
             "minimum": 1,
             "maximum": 100,
         },
@@ -275,7 +275,7 @@ class SearchFoldersInput:
         default=None,
         metadata={
             "description": (
-                "Optional configured folder prefix to browse or search beneath. "
+                "Exact server folder name to browse or search beneath. "
                 "Omit to start at the account root."
             ),
         },
@@ -283,7 +283,7 @@ class SearchFoldersInput:
     recursive: bool = field(
         default=True,
         metadata={
-            "description": "Whether to include all configured descendants under root."
+            "description": "Whether to include all server-delimited descendants under root."
         },
     )
     limit: int = field(

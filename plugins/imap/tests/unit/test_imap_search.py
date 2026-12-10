@@ -44,7 +44,7 @@ def test_partial_search_downloads_only_latest_window_for_large_match_count():
     server = PartialSearchServer()
     result = latest_search_uids(
         server, ("TEXT", '"invoice"'), 20, IMAPClient(IMAPConfig())._expect_ok
-    )
+    ).uids
     assert result == [str(uid) for uid in range(170000, 169980, -1)]
     assert server.calls == [
         ("SEARCH", ("RETURN", "(SAVE COUNT)", "TEXT", '"invoice"')),
@@ -66,7 +66,7 @@ def test_partial_search_handles_empty_small_and_expunged_results(
 ):
     server = PartialSearchServer(count, window)
     client = IMAPClient(IMAPConfig())
-    assert client._latest_uids(server, 20, "ALL") == expected
+    assert client._latest_uids(server, 20, "ALL").uids == expected
     assert len(server.calls) == (1 if count == 0 else 2)
     if count:
         assert server.calls[1][1][1] == "(PARTIAL 1:2)"
@@ -93,9 +93,9 @@ def test_partial_search_recounts_saved_results_after_expunges(
     first_window, updated_count, start
 ):
     server = ExpungingSearchServer(first_window, updated_count)
-    assert IMAPClient(IMAPConfig())._latest_uids(server, 20, "TEXT", '"invoice"') == [
-        str(uid) for uid in range(100, 80, -1)
-    ]
+    assert IMAPClient(IMAPConfig())._latest_uids(
+        server, 20, "TEXT", '"invoice"'
+    ).uids == [str(uid) for uid in range(100, 80, -1)]
     assert server.calls == [
         ("SEARCH", ("RETURN", "(SAVE COUNT)", "TEXT", '"invoice"')),
         ("SEARCH", ("RETURN", "(PARTIAL 81:100)", "UID", "$")),
@@ -106,7 +106,7 @@ def test_partial_search_recounts_saved_results_after_expunges(
 
 def test_partial_search_returns_empty_after_all_saved_matches_are_expunged():
     server = ExpungingSearchServer(b"NIL", 0)
-    assert IMAPClient(IMAPConfig())._latest_uids(server, 20, "ALL") == []
+    assert IMAPClient(IMAPConfig())._latest_uids(server, 20, "ALL").uids == []
     assert len(server.calls) == 3
 
 
@@ -116,7 +116,7 @@ def test_partial_search_bounds_recovery_when_saved_results_keep_shrinking(
 ):
     server = ExpungingSearchServer(b"NIL", 79, second_window)
     with pytest.raises(IMAPOperationError, match="partial search"):
-        IMAPClient(IMAPConfig())._latest_uids(server, 20, "ALL")
+        IMAPClient(IMAPConfig())._latest_uids(server, 20, "ALL").uids
     assert len(server.calls) == 4
 
 
@@ -140,7 +140,7 @@ def test_partial_search_bounds_recovery_when_saved_results_keep_shrinking(
 def test_partial_search_rejects_invalid_or_unbounded_uid_sets(uids):
     server = PartialSearchServer(uids=uids)
     with pytest.raises(IMAPOperationError, match="partial search"):
-        IMAPClient(IMAPConfig())._latest_uids(server, 20, "ALL")
+        IMAPClient(IMAPConfig())._latest_uids(server, 20, "ALL").uids
 
 
 @pytest.mark.parametrize(
@@ -156,7 +156,7 @@ def test_partial_search_requires_valid_correlated_uid_response(replacement):
     server = PartialSearchServer()
     server.transform = lambda response: replacement
     with pytest.raises(IMAPOperationError):
-        IMAPClient(IMAPConfig())._latest_uids(server, 20, "ALL")
+        IMAPClient(IMAPConfig())._latest_uids(server, 20, "ALL").uids
 
 
 def test_partial_search_requires_all_advertised_extensions():

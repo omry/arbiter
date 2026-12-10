@@ -159,6 +159,8 @@ class _LocalIMAPServerRunner:
         self.close_host = close_host or host
         self.port = port
         self.commands: list[str] = []
+        self.search_literals: list[bytes] = []
+        self.charset_rejection: str | None = None
         self.login_ok = login_ok
         self.search_ok = search_ok
         self.support_move = support_move
@@ -224,6 +226,17 @@ class _LocalIMAPServerRunner:
                 continue
             self.commands.append(line)
             tag, command, rest = self._split_command(line)
+            literal = re.search(r" \{([0-9]+)\}$", rest)
+            if command == "UID" and rest.startswith("SEARCH") and literal:
+                if self.charset_rejection is not None:
+                    connection.sendall(
+                        f"{tag} {self.charset_rejection} [BADCHARSET (US-ASCII)] unsupported charset private-query\r\n".encode()
+                    )
+                    continue
+                connection.sendall(b"+ send literal\r\n")
+                content = reader.read(int(literal[1]))
+                assert reader.readline() == b"\r\n"
+                self.search_literals.append(content)
             response = self._response(tag, command, rest)
             connection.sendall(response)
             if command == "LOGOUT":
@@ -483,7 +496,7 @@ def test_upstream_limit_closes_real_connection_without_logout(
     client = _client(imap_server)
     client._config.limits.upstream_server.max_response_bytes = 320
     with pytest.raises(OperationError) as caught:
-        getattr(client, operation)(**arguments)
+        getattr(client, operation)(**arguments).messages
     assert caught.value.code == "upstream_protocol_error"
     assert caught.value.domain_code == "response_too_large"
     assert caught.value.details == {"max_response_bytes": 320}
@@ -526,7 +539,7 @@ def test_imap_rejects_an_oversized_literal_when_server_lies_about_size(
         arguments["attachment_id"] = "part-1"
 
     with pytest.raises(OperationError) as caught:
-        getattr(client, operation)(**arguments)
+        getattr(client, operation)(**arguments).messages
 
     assert caught.value.domain_code == "message_too_large"
     assert any(
@@ -595,7 +608,7 @@ def test_imap_summary_wire_fetches_skip_attachments_and_keep_large_mail_visible(
     arguments = {"folder": "INBOX", "limit": 1}
     if operation == "search_messages":
         arguments["query"] = "multipart"
-    messages = getattr(client, operation)(**arguments)
+    messages = getattr(client, operation)(**arguments).messages
     assert messages[0].subject == "Multipart update 42"
     assert messages[0].snippet == "Plain multip"
     assert messages[0].text_body is None and messages[0].html_body is None
@@ -645,7 +658,7 @@ def test_imap_normal_inline_body_keeps_a_bounded_snippet_on_wire(
     if operation == "search_messages":
         arguments["query"] = "inline"
 
-    result = getattr(IMAPClient(config), operation)(**arguments)
+    result = getattr(IMAPClient(config), operation)(**arguments).messages
 
     assert result[0].snippet == "Ordinary"
     assert any(
@@ -679,7 +692,7 @@ def test_imap_preview_literal_larger_than_budget_is_rejected_before_read(
     )
     config.limits.max_preview_bytes = 8
     with pytest.raises(IMAPOperationError) as caught:
-        IMAPClient(config).list_messages(folder="INBOX", limit=1)
+        IMAPClient(config).list_messages(folder="INBOX", limit=1).messages
     assert caught.value.code == "upstream_protocol_error"
     assert not any(" STORE " in command for command in server.commands)
 
@@ -702,9 +715,11 @@ def test_imap_metadata_literal_and_uid_after_it_are_supported_on_wire(
         return result
 
     monkeypatch.setattr(runner, "_uid_response", response)
-    message = _client(server, max_message_bytes=8).list_messages(
-        folder="INBOX", limit=1
-    )[0]
+    message = (
+        _client(server, max_message_bytes=8)
+        .list_messages(folder="INBOX", limit=1)
+        .messages[0]
+    )
     assert message.uid == "42" and message.subject == "Status update 42"
     assert message.snippet == "Plain text body for 42"
 
@@ -723,7 +738,7 @@ def test_imap_unsolicited_same_uid_flags_do_not_replace_requested_data(
         return result
 
     monkeypatch.setattr(runner, "_uid_response", response)
-    result = _client(server).list_messages(folder="INBOX", limit=1)
+    result = _client(server).list_messages(folder="INBOX", limit=1).messages
     assert result[0].snippet == "Plain text body for 42"
 
 
@@ -798,8 +813,10 @@ def test_imap_client_reads_and_searches_against_local_server(
 ) -> None:
     client = _client(imap_server)
 
-    messages = client.list_messages(folder="INBOX", limit=2)
-    search_results = client.search_messages(folder="INBOX", query="invoice", limit=1)
+    messages = client.list_messages(folder="INBOX", limit=2).messages
+    search_results = client.search_messages(
+        folder="INBOX", query="invoice", limit=1
+    ).messages
     message = client.get_message(folder="INBOX", uid="42")
 
     assert [message.uid for message in messages] == ["42", "41"]
@@ -895,7 +912,9 @@ def test_imap_client_quotes_text_search_query(
 ) -> None:
     client = _client(imap_server)
 
-    client.search_messages(folder="INBOX", query='invoice "special" \\path', limit=1)
+    client.search_messages(
+        folder="INBOX", query='invoice "special" \\path', limit=1
+    ).messages
 
     assert any(
         command.endswith(r'UID SEARCH TEXT "invoice \"special\" \\path"')
@@ -958,7 +977,7 @@ def test_imap_client_surfaces_login_failure(
     with pytest.raises(
         IMAPAuthenticationError, match="IMAP authentication failed"
     ) as caught:
-        _client(imap_server).list_messages(folder="INBOX", limit=1)
+        _client(imap_server).list_messages(folder="INBOX", limit=1).messages
     error = imap_operation_error(caught.value, replay="safe")
     assert error.code == "upstream_auth_failed"
     assert error.domain_code == "authentication_failed"
@@ -971,7 +990,7 @@ def test_imap_client_surfaces_folder_selection_failure(
 
     with pytest.raises(
         IMAPOperationError,
-        match="open folder for read-only access: Missing",
+        match="select folder: NO",
     ):
         _client(imap_server).get_message(folder="Missing", uid="42")
 
@@ -982,7 +1001,9 @@ def test_imap_client_surfaces_search_failure(
     imap_server = imap_server_factory(search_ok=False)
 
     with pytest.raises(IMAPOperationError, match="search messages"):
-        _client(imap_server).search_messages(folder="INBOX", query="invoice", limit=1)
+        _client(imap_server).search_messages(
+            folder="INBOX", query="invoice", limit=1
+        ).messages
 
 
 @pytest.mark.parametrize("operation", ["list_messages", "search_messages"])
@@ -997,7 +1018,7 @@ def test_large_search_uses_post_login_partial_results_and_batched_fetches(
     kwargs = {"folder": "INBOX", "limit": 20}
     if operation == "search_messages":
         kwargs["query"] = "invoice"
-    messages = getattr(_client(server), operation)(**kwargs)
+    messages = getattr(_client(server), operation)(**kwargs).messages
     assert [message.uid for message in messages] == [
         str(uid) for uid in range(170000, 169980, -1)
     ]
@@ -1015,8 +1036,122 @@ def test_large_search_uses_post_login_partial_results_and_batched_fetches(
 def test_empty_partial_search_does_not_fetch_messages(imap_server_factory):
     server = imap_server_factory(support_partial_search=True, search_uids=())
     assert (
-        _client(server).search_messages(folder="INBOX", query="no-match", limit=20)
+        _client(server)
+        .search_messages(folder="INBOX", query="no-match", limit=20)
+        .messages
         == []
     )
     assert len([command for command in server.commands if "UID SEARCH" in command]) == 1
     assert not any("UID FETCH" in command for command in server.commands)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_unicode_search_uses_real_utf8_literal_continuation(
+    imap_server_factory, partial
+):
+    server = imap_server_factory(support_partial_search=partial, search_uids=("42",))
+    page = _client(server).search_messages(folder="INBOX", query='מסך "\\end', limit=1)
+    assert [message.uid for message in page.messages] == ["42"]
+    assert page.matched_count == 1
+    assert server.stop.search_literals == ['מסך "\\end'.encode("utf-8")]
+    searches = [command for command in server.commands if "UID SEARCH" in command]
+    assert "CHARSET UTF-8 TEXT {" in searches[0]
+    assert len(searches) == (2 if partial else 1)
+    assert any(command.endswith('EXAMINE "INBOX"') for command in server.commands)
+    assert not any(
+        "BODY[]" in command or "BODY[" in command for command in server.commands
+    )
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("status", ["NO", "BAD"])
+def test_unicode_charset_rejection_is_safe_and_not_retried(
+    imap_server_factory, partial, status
+):
+    server = imap_server_factory(support_partial_search=partial)
+    server.stop.charset_rejection = status
+    with pytest.raises(IMAPOperationError) as caught:
+        _client(server).search_messages(folder="INBOX", query="מסך", limit=1)
+    error = caught.value.to_dict()["error"]
+    assert error["domain_code"] == "unsupported_charset"
+    assert error["details"] == {
+        "stage": "search_messages",
+        "imap_status": status,
+        "imap_response_code": "BADCHARSET",
+    }
+    assert "private-query" not in str(caught.value) + str(error)
+    assert server.stop.search_literals == []
+    assert len([command for command in server.commands if "UID SEARCH" in command]) == 1
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("count", [0, 99, 100, 101])
+@pytest.mark.parametrize("operation", ["list_messages", "search_messages"])
+def test_message_page_counts_exact_and_capped_results_without_extra_fetches(
+    imap_server_factory, partial, count, operation
+):
+    from arbiter_imap import IMAPRuntime
+    from arbiter_imap.config import (
+        IMAPAccessPolicyConfig,
+        IMAPFolderAccessConfig,
+        IMAPFolderAccessRuleConfig,
+    )
+
+    server = imap_server_factory(
+        support_partial_search=partial,
+        search_uids=tuple(str(uid) for uid in range(1, count + 1)),
+    )
+    client = _client(server)
+    runtime = IMAPRuntime(
+        accounts={"primary": IMAPConfig()},
+        policies={
+            "bot": IMAPAccessPolicyConfig(
+                folder_access=IMAPFolderAccessConfig(
+                    rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+                )
+            )
+        },
+        imap_client_factory=lambda _: client,
+    )
+    kwargs = {"account": "primary", "folder": "INBOX", "limit": 100}
+    if operation == "search_messages":
+        kwargs["query"] = "invoice"
+    result = getattr(runtime, operation)(**kwargs)
+    assert result["matched_count"] == count
+    assert result["truncated"] is (count > 100)
+    assert result["limit"] == 100
+    assert len(result["messages"]) == min(count, 100)
+    fetched = [command for command in server.commands if "UID FETCH" in command]
+    assert len(fetched) == (2 if count else 0)
+    if count:
+        metadata = next(command for command in fetched if "ENVELOPE" in command)
+        requested = metadata.split("UID FETCH ")[1].split(" ")[0].split(",")
+        assert len(requested) == min(count, 100)
+        assert "1" not in requested if count > 100 else "1" in requested
+
+
+def test_list_folders_preserves_stdlib_split_literals_and_flags(
+    imap_server_factory, monkeypatch
+):
+    from arbiter_imap.mailbox import IMAPMailbox
+
+    server = imap_server_factory()
+    original = server.stop._response
+
+    def response(tag, command, rest):
+        if command == "LIST":
+            return (
+                b'* LIST (\\Noselect \\HasChildren) "." "Archives"\r\n'
+                b'* LIST () "." {0014}\r\nArchives.2026 \r\n'
+                b'* LIST () NIL "literal.dot/slash"\r\n'
+                b'* LIST () "/" a}b\r\n' + f"{tag} OK LIST complete\r\n".encode()
+            )
+        return original(tag, command, rest)
+
+    monkeypatch.setattr(server.stop, "_response", response)
+    assert _client(server).list_folders() == [
+        IMAPMailbox("Archives", ".", ("\\Noselect", "\\HasChildren")),
+        IMAPMailbox("Archives.2026 ", "."),
+        IMAPMailbox("a}b", "/"),
+        IMAPMailbox("literal.dot/slash", None),
+    ]

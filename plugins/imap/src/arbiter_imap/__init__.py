@@ -56,7 +56,13 @@ from .runtime_policy import (
     permanent_delete_fallback_warning,
 )
 
-from .client import FetchedIMAPMessage, IMAPAttachmentContent, IMAPOperationError
+from .client import (
+    FetchedIMAPMessage,
+    IMAPAttachmentContent,
+    IMAPOperationError,
+    IMAPMessagePage,
+)
+from .mailbox import IMAPMailbox
 from .operations import IMAP_OPERATION_DESCRIPTORS
 
 SERVER_API_VERSION = "0.9"
@@ -78,9 +84,9 @@ _IMAP_READ_OPERATIONS = frozenset(
 class IMAPClientProtocol(Protocol):
     def test_connection(self, *, folders: Sequence[str]) -> None: ...
 
-    def list_folders(self) -> list[str]: ...
+    def list_folders(self) -> list[IMAPMailbox]: ...
 
-    def list_messages(self, *, folder: str, limit: int) -> list[FetchedIMAPMessage]: ...
+    def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage: ...
 
     def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage: ...
 
@@ -98,7 +104,7 @@ class IMAPClientProtocol(Protocol):
         folder: str,
         query: str,
         limit: int,
-    ) -> list[FetchedIMAPMessage]: ...
+    ) -> IMAPMessagePage: ...
 
     def move_message(
         self,
@@ -325,7 +331,10 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 continue
             client = self._make_client(imap_config)
             try:
-                server_folders = client.list_folders()
+                server_mailboxes = client.list_folders()
+                server_folders = [
+                    mailbox.name for mailbox in server_mailboxes if mailbox.selectable
+                ]
                 folders = self._test_folders(account_name, imap_config, server_folders)
                 client.test_connection(folders=folders)
                 (
@@ -412,18 +421,21 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         )
 
         normalized_limit = self._normalize_limit(limit)
-        messages = self._make_client(imap_config).list_messages(
+        page = self._make_client(imap_config).list_messages(
             folder=folder_resolution.name,
             limit=normalized_limit,
         )
         return {
             "account": account,
             "folder": folder_resolution.name,
+            "limit": normalized_limit,
+            "matched_count": page.matched_count,
+            "truncated": page.matched_count > normalized_limit,
             "messages": [
                 self._message_to_dict(
                     message, folder_resolution.policy, include_body=False
                 )
-                for message in messages
+                for message in page.messages
             ],
         }
 
@@ -608,7 +620,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             )
 
         normalized_limit = self._normalize_limit(limit)
-        messages = self._make_client(imap_config).search_messages(
+        page = self._make_client(imap_config).search_messages(
             folder=folder_resolution.name,
             query=normalized_query,
             limit=normalized_limit,
@@ -617,11 +629,14 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             "account": account,
             "folder": folder_resolution.name,
             "query": normalized_query,
+            "limit": normalized_limit,
+            "matched_count": page.matched_count,
+            "truncated": page.matched_count > normalized_limit,
             "messages": [
                 self._message_to_dict(
                     message, folder_resolution.policy, include_body=False
                 )
-                for message in messages
+                for message in page.messages
             ],
         }
 
@@ -1049,7 +1064,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
     ) -> IMAPFolderResolution:
         if folder is not None:
             validate_imap_string(folder, argument="folder")
-        folder_name = folder.strip() if folder else imap_config.default_folder
+        folder_name = imap_config.default_folder if folder is None else folder
         if not folder_name:
             raise PluginValidationError(
                 "imap",
@@ -1067,7 +1082,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         folder: str,
     ) -> IMAPFolderResolution:
         validate_imap_string(folder, argument="folder")
-        folder_name = folder.strip()
+        folder_name = folder
         if not folder_name:
             raise PluginValidationError(
                 "imap", f"{tool_name} requires a non-empty folder"
@@ -1196,7 +1211,11 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         resolver = self._resolver(imap_config)
         trash_folders = _accessible_trash_folders(
             resolver,
-            self._make_client(imap_config).list_folders(),
+            [
+                mailbox.name
+                for mailbox in self._make_client(imap_config).list_folders()
+                if mailbox.selectable
+            ],
         )
         if not trash_folders:
             return None
@@ -1268,8 +1287,8 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
     def _normalize_folder_root(self, root: str | None) -> str | None:
         if root is None:
             return None
-        normalized = root.strip().strip("/")
-        return normalized or None
+        validate_imap_string(root, argument="root")
+        return root or None
 
     def _folder_items(
         self,
@@ -1283,8 +1302,9 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         query: str | None = None,
     ) -> _FolderItems:
         items: list[dict[str, object]] = []
-        for folder_name in self._make_client(imap_config).list_folders():
-            if not self._folder_matches_root(folder_name, root, recursive=recursive):
+        for mailbox in self._make_client(imap_config).list_folders():
+            folder_name = mailbox.name
+            if not self._folder_matches_root(mailbox, root, recursive=recursive):
                 continue
             folder_resolution = resolver.resolve_folder(folder_name)
             if not folder_resolution.access.allowed:
@@ -1292,6 +1312,9 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             item = self._folder_to_dict(
                 folder_resolution,
                 default_folder=imap_config.default_folder,
+            )
+            item.update(
+                {"delimiter": mailbox.delimiter, "selectable": mailbox.selectable}
             )
             if query is not None and not self._folder_matches_query(item, query):
                 continue
@@ -1302,22 +1325,23 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
 
     def _folder_matches_root(
         self,
-        folder_name: str,
+        mailbox: IMAPMailbox,
         root: str | None,
         *,
         recursive: bool,
     ) -> bool:
+        folder_name, delimiter = mailbox.name, mailbox.delimiter
         if root is None:
             relative = folder_name
         elif folder_name == root:
             return False
-        elif folder_name.startswith(f"{root}/"):
-            relative = folder_name[len(root) + 1 :]
+        elif delimiter is not None and folder_name.startswith(root + delimiter):
+            relative = folder_name[len(root) + len(delimiter) :]
         else:
             return False
         if recursive:
             return True
-        return "/" not in relative
+        return delimiter is None or delimiter not in relative
 
     def _folder_to_dict(
         self,
@@ -1821,7 +1845,7 @@ class IMAPServicePlugin:
             raise
         except OperationError:
             raise
-        except (imaplib.IMAP4.error, OSError) as exc:
+        except (imaplib.IMAP4.error, OSError, UnicodeError) as exc:
             replay = "safe" if operation in _IMAP_READ_OPERATIONS else "unknown"
             raise imap_operation_error(exc, replay=replay) from None
 

@@ -29,14 +29,32 @@ not grant access by themselves.
 
 `imap:list_folders` and `imap:search_folders` query the upstream server, overlay
 matching account folder metadata, and hide folders denied by policy. Folder
-results include `name`, `description`, `kind`, `default`, and effective
-operation policy. Folder list and search results also include `limit` and
+results include `name`, `description`, `kind`, `default`, effective
+operation policy, the server hierarchy `delimiter` (null for a flat namespace),
+and `selectable`. Root and recursive browsing use each mailbox's advertised
+delimiter. A nonselectable container remains visible when policy allows it,
+so callers can browse its children. Selecting a known nonselectable container
+returns `folder_not_selectable`. Folder names, including leading and trailing
+spaces, are preserved for selection and policy decisions. Pass the exact
+returned name as `folder`, `destination_folder`, or `root`. Folder list and search results also include `limit` and
 `truncated`.
 
 ## Search and List Performance
 
 Message search sends an IMAP `TEXT` query to the server, allowing it to use its
-own search index. Results remain ordered by descending UID.
+own search index. Results remain ordered by descending UID. Non-ASCII TEXT
+queries use a UTF-8 literal and `CHARSET UTF-8`; if UTF8=ACCEPT is already
+enabled on the session, Arbiter uses a UTF-8 quoted string without CHARSET,
+as required by IMAP. A server
+charset rejection returns `unsupported_charset` rather than an encoding error.
+
+Message list and search responses include `limit`, `matched_count`, and
+`truncated`. The count comes from the successful UID search (or its last
+recount), not a second search or an extra message FETCH. Exactly `limit`
+matches has `truncated: false`; more matches has `truncated: true`. Counts
+reflect that search result, not a durable mailbox snapshot. The maximum
+response remains 100 messages. These fields make the cap visible; they do not
+provide pagination or guarantee exhaustive historical retrieval.
 
 On servers advertising `ESEARCH`, `SEARCHRES`, and `CONTEXT=SEARCH`, Arbiter
 counts and saves the matches, then requests only the newest UID window needed
@@ -56,6 +74,15 @@ with a plain-text body in the same section need one metadata FETCH and one
 preview FETCH. Different MIME sections or HTML fallbacks can require more
 requests. Batching preserves each message's preview limit and uses `BODY.PEEK`
 in a read-only mailbox session.
+
+## Safe Error Context
+
+Classified command failures include a safe `stage`, tagged `imap_status` when
+available, and an allowlisted `imap_response_code` when recognized. Metadata
+and preview parsing errors identify their stage and fail the operation; messages
+are not silently skipped. Raw server response text, queries, mailbox names,
+headers, and bodies are not included in this diagnostic context. These fields
+help locate a failure; they do not diagnose a specific incident without evidence.
 
 ## Message Ids
 

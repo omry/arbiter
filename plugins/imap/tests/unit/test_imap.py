@@ -15,7 +15,9 @@ from arbiter_imap import (
     IMAPRuntime,
     IMAPServicePlugin,
 )
+from arbiter_imap.mailbox import IMAPMailbox
 from arbiter_imap.client import (
+    IMAPMessagePage,
     FetchedIMAPMessage,
     IMAPAttachment,
     IMAPAttachmentContent,
@@ -487,7 +489,7 @@ def test_list_messages_uses_ssl_login_and_parses_recent_messages(
         )
     )
 
-    messages = client.list_messages(folder="INBOX", limit=2)
+    messages = client.list_messages(folder="INBOX", limit=2).messages
 
     assert fake_server.login_args == ("user", "secret")
     assert fake_server.selected == [{"mailbox": '"INBOX"', "readonly": True}]
@@ -604,10 +606,10 @@ class LiveCheckRecordingIMAPClient:
     def test_connection(self, *, folders: Sequence[str]) -> None:
         self.tested_folders = list(folders)
 
-    def list_folders(self) -> list[str]:
-        return list(self._folders)
+    def list_folders(self) -> list[IMAPMailbox]:
+        return [IMAPMailbox(name, "/") for name in list(self._folders)]
 
-    def list_messages(self, *, folder: str, limit: int) -> list[FetchedIMAPMessage]:
+    def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage:
         raise AssertionError("list_messages should not be called")
 
     def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
@@ -628,7 +630,7 @@ class LiveCheckRecordingIMAPClient:
         folder: str,
         query: str,
         limit: int,
-    ) -> list[FetchedIMAPMessage]:
+    ) -> IMAPMessagePage:
         raise AssertionError("search_messages should not be called")
 
     def move_message(
@@ -677,10 +679,10 @@ def test_runtime_tests_configured_folders_read_only() -> None:
         def test_connection(self, *, folders: Sequence[str]) -> None:
             self.tested_folders = list(folders)
 
-        def list_folders(self) -> list[str]:
-            return ["Archive", "INBOX"]
+        def list_folders(self) -> list[IMAPMailbox]:
+            return [IMAPMailbox(name, "/") for name in ["Archive", "INBOX"]]
 
-        def list_messages(self, *, folder: str, limit: int) -> list[FetchedIMAPMessage]:
+        def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage:
             raise AssertionError("list_messages should not be called")
 
         def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
@@ -701,7 +703,7 @@ def test_runtime_tests_configured_folders_read_only() -> None:
             folder: str,
             query: str,
             limit: int,
-        ) -> list[FetchedIMAPMessage]:
+        ) -> IMAPMessagePage:
             raise AssertionError("search_messages should not be called")
 
         def move_message(
@@ -959,14 +961,17 @@ def test_runtime_live_check_scopes_probe_to_metadata_patterns() -> None:
         def test_connection(self, *, folders: Sequence[str]) -> None:
             self.tested_folders = list(folders)
 
-        def list_folders(self) -> list[str]:
+        def list_folders(self) -> list[IMAPMailbox]:
             return [
-                "Archives.2026",
-                "Archives._Misc.firestats.Various payments",
-                "INBOX",
+                IMAPMailbox(name, "/")
+                for name in [
+                    "Archives.2026",
+                    "Archives._Misc.firestats.Various payments",
+                    "INBOX",
+                ]
             ]
 
-        def list_messages(self, *, folder: str, limit: int) -> list[FetchedIMAPMessage]:
+        def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage:
             raise AssertionError("list_messages should not be called")
 
         def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
@@ -987,7 +992,7 @@ def test_runtime_live_check_scopes_probe_to_metadata_patterns() -> None:
             folder: str,
             query: str,
             limit: int,
-        ) -> list[FetchedIMAPMessage]:
+        ) -> IMAPMessagePage:
             raise AssertionError("search_messages should not be called")
 
         def move_message(
@@ -1066,10 +1071,10 @@ def test_runtime_skips_folder_probe_when_no_folders_are_configured() -> None:
         def test_connection(self, *, folders: Sequence[str]) -> None:
             assert folders == []
 
-        def list_folders(self) -> list[str]:
-            return []
+        def list_folders(self) -> list[IMAPMailbox]:
+            return [IMAPMailbox(name, "/") for name in []]
 
-        def list_messages(self, *, folder: str, limit: int) -> list[FetchedIMAPMessage]:
+        def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage:
             raise AssertionError("list_messages should not be called")
 
         def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
@@ -1090,7 +1095,7 @@ def test_runtime_skips_folder_probe_when_no_folders_are_configured() -> None:
             folder: str,
             query: str,
             limit: int,
-        ) -> list[FetchedIMAPMessage]:
+        ) -> IMAPMessagePage:
             raise AssertionError("search_messages should not be called")
 
         def move_message(
@@ -1151,10 +1156,10 @@ def test_runtime_sanitizes_byte_authentication_failures() -> None:
         def test_connection(self, *, folders: Sequence[str]) -> None:
             raise AssertionError("test_connection should not be called")
 
-        def list_folders(self) -> list[str]:
+        def list_folders(self) -> list[IMAPMailbox]:
             raise imaplib.IMAP4.error(b"[AUTHENTICATIONFAILED] Authentication failed.")
 
-        def list_messages(self, *, folder: str, limit: int) -> list[FetchedIMAPMessage]:
+        def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage:
             raise AssertionError("list_messages should not be called")
 
         def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
@@ -1175,7 +1180,7 @@ def test_runtime_sanitizes_byte_authentication_failures() -> None:
             folder: str,
             query: str,
             limit: int,
-        ) -> list[FetchedIMAPMessage]:
+        ) -> IMAPMessagePage:
             raise AssertionError("search_messages should not be called")
 
         def move_message(
@@ -1229,7 +1234,7 @@ def test_runtime_sanitizes_byte_authentication_failures() -> None:
 def test_runtime_sanitizes_classified_upstream_diagnostics(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail_list_folders(_client: IMAPClient) -> list[str]:
+    def fail_list_folders(_client: IMAPClient) -> list[IMAPMailbox]:
         raise IMAPOperationError("server replied password=secret")
 
     monkeypatch.setattr(IMAPClient, "list_folders", fail_list_folders)
@@ -1478,9 +1483,7 @@ def test_move_non_fallback_status_raises_without_copying(
 
     client = IMAPClient(IMAPConfig())
 
-    with pytest.raises(
-        IMAPOperationError, match="destination mailbox does not exist"
-    ) as exc_info:
+    with pytest.raises(IMAPOperationError, match="move message: NO") as exc_info:
         client.move_message(
             source_folder="INBOX",
             uid="42",
@@ -1660,7 +1663,7 @@ def test_imap_plugin_classifies_client_protocol_read_failure_as_replay_safe(
             "message": "IMAP operation failed.",
             "plugin": "imap",
             "domain_code": "command_rejected",
-            "details": {"imap_status": "NO"},
+            "details": {"imap_status": "NO", "stage": "search_messages"},
             "retry": {"transient": "unknown", "replay": "safe"},
         }
     }
@@ -1719,7 +1722,7 @@ def test_imap_plugin_preserves_client_protocol_write_failure_as_unknown(
             "message": "IMAP operation failed.",
             "plugin": "imap",
             "domain_code": "command_rejected",
-            "details": {"imap_status": "NO"},
+            "details": {"imap_status": "NO", "stage": "move_message"},
             "retry": {"transient": "unknown", "replay": "unknown"},
         }
     }
