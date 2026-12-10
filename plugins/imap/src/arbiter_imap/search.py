@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import imaplib
 import re
 from collections.abc import Callable
@@ -11,16 +12,22 @@ from typing import Any, cast
 _PARTIAL_CAPABILITIES = {"ESEARCH", "SEARCHRES", "CONTEXT=SEARCH"}
 
 
+@dataclass(frozen=True)
+class SearchWindow:
+    uids: list[str]
+    count: int
+
+
 def partial_search_available(server: imaplib.IMAP4) -> bool:
     return _PARTIAL_CAPABILITIES.issubset(getattr(server, "capabilities", ()))
 
 
 def latest_search_uids(
     server: imaplib.IMAP4,
-    criteria: tuple[str, ...],
+    criteria: tuple[str | bytes, ...],
     limit: int,
     expect_ok: Callable[[str, Any, str], None],
-) -> list[str]:
+) -> SearchWindow:
     """Count/save matches, then retrieve only the newest requested UID window.
 
     RFC 5267 supports positive result offsets, including on Dovecot 2.3.
@@ -39,14 +46,14 @@ def latest_search_uids(
         if count > 4294967295:
             raise ValueError("Invalid ESEARCH count")
         if not count:
-            return []
+            return SearchWindow([], 0)
         start = max(1, count - limit + 1)
         result_range = f"{start}:{count}"
         partial = _esearch(server, f"(PARTIAL {result_range})", ("UID", "$"), expect_ok)
         expected = min(limit, count)
         uids = _partial_uids(partial, result_range, expected)
         if len(uids) == expected:
-            return uids
+            return SearchWindow(uids, count)
     raise ValueError("IMAP search results changed repeatedly while fetching the window")
 
 
@@ -78,15 +85,14 @@ def _partial_uids(partial: bytes, result_range: str, maximum: int) -> list[str]:
 def _esearch(
     server: imaplib.IMAP4,
     options: str,
-    criteria: tuple[str, ...],
+    criteria: tuple[str | bytes, ...],
     expect_ok: Callable[[str, Any, str], None],
 ) -> bytes:
     # Consume only this command's correlated result. imaplib retains ESEARCH
     # separately from the SEARCH response returned by uid().
     server.response("ESEARCH")
     tag = cast(bytes, getattr(server, "tagpre")) + str(server.tagnum).encode()
-    status, data = server.uid("SEARCH", "RETURN", options, *criteria)
-    expect_ok(status, data, "search messages")
+    search_command(server, ("RETURN", options, *criteria), expect_ok)
     _, results = server.response("ESEARCH")
     if len(results) != 1 or not isinstance(results[0], bytes):
         raise ValueError("Missing or ambiguous ESEARCH response")
@@ -94,3 +100,22 @@ def _esearch(
     if not results[0].startswith(prefix):
         raise ValueError("Uncorrelated ESEARCH response")
     return results[0][len(prefix) :]
+
+
+def search_command(
+    server: imaplib.IMAP4,
+    arguments: tuple[str | bytes | None, ...],
+    expect_ok: Callable[[str, Any, str], None],
+) -> Any:
+    """Classify tagged BAD, which stdlib raises rather than returning."""
+    try:
+        status, data = server.uid("SEARCH", *arguments)  # type: ignore[arg-type]
+    except imaplib.IMAP4.abort:
+        raise
+    except imaplib.IMAP4.error:
+        # stdlib retains the response code separately from attacker-controlled
+        # text. Only the allowlisted charset code is needed on this path.
+        _, charset = server.response("BADCHARSET")
+        status, data = "BAD", ([b"[BADCHARSET]"] if charset != [None] else [])
+    expect_ok(status, data, "search messages")
+    return data

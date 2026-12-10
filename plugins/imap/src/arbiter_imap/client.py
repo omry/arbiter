@@ -32,8 +32,14 @@ from .fetch import (
     fetch_attributes_by_uid,
     text,
 )
+from .mailbox import IMAPMailbox, parse_list_mailboxes
 from .wire import quote_imap_string, validate_imap_string
-from .search import latest_search_uids, partial_search_available
+from .search import (
+    SearchWindow,
+    latest_search_uids,
+    partial_search_available,
+    search_command,
+)
 from .transport import (
     BoundedIMAP4,
     BoundedIMAP4SSL,
@@ -82,6 +88,12 @@ class FetchedIMAPMessage:
     attachments: list[IMAPAttachment] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class IMAPMessagePage:
+    messages: list[FetchedIMAPMessage]
+    matched_count: int
+
+
 @dataclass
 class _SummaryPreview:
     message: FetchedIMAPMessage
@@ -126,22 +138,25 @@ class IMAPClient:
             for folder in folders:
                 self._select_folder(server, folder, readonly=True)
 
-    def list_folders(self) -> list[str]:
+    def list_folders(self) -> list[IMAPMailbox]:
         with self._session() as server:
             status, data = server.list()
             self._expect_ok(status, data, "list folders")
-        return sorted(
-            folder_name
-            for item in data
-            if (folder_name := self._parse_list_folder_name(item)) is not None
-        )
+        try:
+            return parse_list_mailboxes(data)
+        except (ValueError, UnicodeError) as exc:
+            raise IMAPOperationError(
+                "Invalid IMAP LIST response", details={"stage": "list_folders"}
+            ) from exc
 
-    def list_messages(self, *, folder: str, limit: int) -> list[FetchedIMAPMessage]:
+    def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage:
         validate_imap_string(folder, argument="folder")
         with self._session() as server:
             self._select_folder(server, folder, readonly=True)
-            selected_uids = self._latest_uids(server, limit, "ALL")
-            return self._fetch_summaries(server, selected_uids)
+            window = self._latest_uids(server, limit, "ALL")
+            return IMAPMessagePage(
+                self._fetch_summaries(server, window.uids), window.count
+            )
 
     def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
         validate_imap_string(folder, argument="folder")
@@ -170,13 +185,26 @@ class IMAPClient:
 
     def search_messages(
         self, *, folder: str, query: str, limit: int
-    ) -> list[FetchedIMAPMessage]:
+    ) -> IMAPMessagePage:
         validate_imap_string(folder, argument="folder")
         quoted_query = self._quote_search_text(query)
         with self._session() as server:
             self._select_folder(server, folder, readonly=True)
-            selected_uids = self._latest_uids(server, limit, "TEXT", quoted_query)
-            return self._fetch_summaries(server, selected_uids)
+            # imaplib appends a synchronizing literal after the last argument.
+            # UTF8=ACCEPT forbids CHARSET; we do not enable it ourselves.
+            criteria: tuple[str | bytes, ...] = ("TEXT", quoted_query)
+            if not query.isascii():
+                if getattr(server, "utf8_enabled", False):
+                    # stdlib wraps literals in APPEND-only UTF8 syntax in this
+                    # mode; UTF8=ACCEPT permits a UTF-8 quoted search string.
+                    criteria = ("TEXT", quoted_query.encode("utf-8"))
+                else:
+                    setattr(server, "literal", query.encode("utf-8"))
+                    criteria = ("CHARSET", "UTF-8", "TEXT")
+            window = self._latest_uids(server, limit, *criteria)
+            return IMAPMessagePage(
+                self._fetch_summaries(server, window.uids), window.count
+            )
 
     def move_message(
         self, *, source_folder: str, uid: str, destination_folder: str
@@ -399,43 +427,72 @@ class IMAPClient:
         readonly: bool,
     ) -> None:
         status, data = server.select(self._quote_mailbox(folder), readonly=readonly)
-        access_mode = "read-only" if readonly else "read-write"
-        self._expect_ok(
-            status,
-            data,
-            f"open folder for {access_mode} access: {folder}",
-        )
+        if status.upper() == "NO":
+            # Diagnose only a rejected selection, with an exact-name comparison.
+            # LIST patterns may match other names; never expose those names.
+            try:
+                list_status, rows = server.list('""', self._quote_mailbox(folder))
+                if list_status.upper() == "OK" and any(
+                    mailbox.name == folder and not mailbox.selectable
+                    for mailbox in parse_list_mailboxes(rows)
+                ):
+                    raise IMAPOperationError(
+                        "IMAP folder is a nonselectable container",
+                        code="upstream_rejected",
+                        domain_code="folder_not_selectable",
+                        details={"stage": "select_folder", "imap_status": "NO"},
+                        transient="no",
+                        replay="safe",
+                    )
+            except IMAPOperationError:
+                raise
+            except (imaplib.IMAP4.error, OSError, ValueError, AttributeError):
+                pass  # Keep the original SELECT rejection if diagnosis fails.
+        self._expect_ok(status, data, "select folder")
 
     def _latest_uids(
         self,
         server: imaplib.IMAP4 | imaplib.IMAP4_SSL,
         limit: int,
-        *criteria: str,
-    ) -> list[str]:
+        *criteria: str | bytes,
+    ) -> SearchWindow:
         if partial_search_available(server):
             try:
                 return latest_search_uids(server, criteria, limit, self._expect_ok)
             except ValueError as exc:
                 raise IMAPOperationError(
-                    "Invalid IMAP partial search response"
+                    "Invalid IMAP partial search response",
+                    details={"stage": "search_messages"},
                 ) from exc
-        return list(reversed(self._search_uids(server, *criteria)))[:limit]
+        uids = self._search_uids(server, *criteria)
+        return SearchWindow(list(reversed(uids))[:limit], len(uids))
 
     def _search_uids(
         self,
         server: imaplib.IMAP4 | imaplib.IMAP4_SSL,
-        *criteria: str,
+        *criteria: str | bytes,
     ) -> list[str]:
-        status, data = server.uid("SEARCH", None, *criteria)  # type: ignore[arg-type]
-        self._expect_ok(status, data, "search messages")
-        if not data:
+        data = search_command(server, (None, *criteria), self._expect_ok)
+        if data == [None] or not data:
             return []
-        raw_uids = data[0]
-        if isinstance(raw_uids, bytes):
-            return [uid.decode("ascii") for uid in raw_uids.split()]
-        if isinstance(raw_uids, str):
-            return raw_uids.split()
-        return []
+        if len(data) != 1 or not isinstance(data[0], bytes):
+            raise IMAPOperationError(
+                "Invalid IMAP SEARCH response", details={"stage": "search_messages"}
+            )
+        raw_uids = data[0].split()
+        if any(
+            not re.fullmatch(rb"[1-9][0-9]{0,9}", uid) or int(uid) > 4294967295
+            for uid in raw_uids
+        ):
+            raise IMAPOperationError(
+                "Invalid IMAP SEARCH UID", details={"stage": "search_messages"}
+            )
+        uids = [uid.decode("ascii") for uid in raw_uids]
+        if len(set(uids)) != len(uids):
+            raise IMAPOperationError(
+                "Duplicate IMAP SEARCH UID", details={"stage": "search_messages"}
+            )
+        return sorted(uids, key=int)
 
     def _fetch_summaries(
         self,
@@ -457,7 +514,10 @@ class IMAPClient:
             )
             previews = [self._summary_metadata(uid, metadata[uid]) for uid in uids]
         except (ValueError, TypeError, OverflowError) as exc:
-            raise IMAPOperationError("Invalid IMAP message metadata") from exc
+            raise IMAPOperationError(
+                "Invalid IMAP message metadata",
+                details={"stage": "fetch_message_metadata"},
+            ) from exc
 
         # One request per section/budget group, with at most plain + HTML rounds.
         while True:
@@ -489,7 +549,8 @@ class IMAPClient:
                             and exc.domain_code == "message_too_large"
                         ):
                             raise IMAPOperationError(
-                                "IMAP preview exceeded the requested byte budget"
+                                "IMAP preview exceeded the requested byte budget",
+                                details={"stage": "fetch_message_preview"},
                             ) from None
                         raise
                 self._expect_ok(status, data, "fetch message preview")
@@ -507,7 +568,10 @@ class IMAPClient:
                             preview.message, snippet=self._decode_preview(part, content)
                         )
                 except (ValueError, binascii.Error) as exc:
-                    raise IMAPOperationError("Invalid IMAP preview response") from exc
+                    raise IMAPOperationError(
+                        "Invalid IMAP preview response",
+                        details={"stage": "fetch_message_preview"},
+                    ) from exc
         return [preview.message for preview in previews]
 
     def _summary_metadata(
@@ -775,40 +839,37 @@ class IMAPClient:
 
     def _expect_ok(self, status: str, data: list[Any], action: str) -> None:
         if status.upper() != "OK":
+            # All action names are internal constants; upstream text is private.
+            details: dict[str, object] = {"stage": action.replace(" ", "_")}
+            if status.upper() in {"NO", "BAD"}:
+                details["imap_status"] = status.upper()
+            allowlisted = {
+                b"BADCHARSET",
+                b"NONEXISTENT",
+                b"NOPERM",
+                b"CANNOT",
+                b"UNAVAILABLE",
+                b"SERVERBUG",
+                b"CLIENTBUG",
+                b"LIMIT",
+            }
+            for item in data:
+                if isinstance(item, bytes):
+                    match = re.match(rb"\[([A-Za-z]+)(?:[ \]])", item)
+                    if match and match[1].upper() in allowlisted:
+                        details["imap_response_code"] = match[1].upper().decode("ascii")
+                        break
+            rejected = status.upper() in {"NO", "BAD"}
             raise IMAPOperationError(
-                f"IMAP failed to {action}: {status} {self._format_response_data(data)}",
-                code=(
-                    "upstream_rejected"
-                    if status.upper() in {"NO", "BAD"}
-                    else "upstream_protocol_error"
-                ),
+                f"IMAP failed to {action}: {status}",
+                code="upstream_rejected" if rejected else "upstream_protocol_error",
                 domain_code=(
-                    "command_rejected"
-                    if status.upper() in {"NO", "BAD"}
-                    else "invalid_response"
+                    "unsupported_charset"
+                    if details.get("imap_response_code") == "BADCHARSET"
+                    else "command_rejected" if rejected else "invalid_response"
                 ),
-                details=(
-                    {"imap_status": status.upper()}
-                    if status.upper() in {"NO", "BAD"}
-                    else None
-                ),
+                details=details,
             )
-
-    def _format_response_data(self, data: list[Any]) -> str:
-        return "[" + ", ".join(self._format_response_item(item) for item in data) + "]"
-
-    def _format_response_item(self, item: object) -> str:
-        if isinstance(item, bytes):
-            return item.decode("utf-8", errors="replace")
-        if isinstance(item, tuple):
-            return (
-                "("
-                + ", ".join(self._format_response_item(value) for value in item)
-                + ")"
-            )
-        if isinstance(item, list):
-            return self._format_response_data(item)
-        return str(item)
 
     def _format_flag_list(self, flags: Sequence[str]) -> str:
         for flag in flags:
@@ -824,20 +885,6 @@ class IMAPClient:
     def _validate_uid(self, uid: str) -> None:
         if not uid.isascii() or not uid.isdigit():
             raise PluginValidationError("imap", "IMAP message_id must be an IMAP UID")
-
-    def _parse_list_folder_name(self, item: object) -> str | None:
-        if item is None:
-            return None
-        raw = (
-            item.decode("utf-8", errors="replace")
-            if isinstance(item, bytes)
-            else str(item)
-        )
-        match = re.search(r'\s(?:"((?:[^"\\]|\\.)*)"|([^ ]+))$', raw)
-        if match is None:
-            return None
-        folder_name = match.group(1) if match.group(1) is not None else match.group(2)
-        return folder_name.replace(r"\"", '"').replace(r"\\", "\\")
 
     def _move_status_supports_fallback(self, status: str, data: list[Any]) -> bool:
         normalized_status = status.upper()

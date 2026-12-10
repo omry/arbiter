@@ -243,3 +243,14 @@ def test_move_fallback_uses_the_same_safe_mailbox_encoding(monkeypatch):
         b"A4 UID EXPUNGE 42\r\n",
         b"A5 LOGOUT\r\n",
     ]
+
+
+def test_unicode_search_omits_charset_when_utf8_accept_is_already_enabled(monkeypatch):
+    client, server = wire_client(monkeypatch)
+    server.utf8_enabled = True
+    client.search_messages(folder="INBOX", query="מסך", limit=1)
+    assert server.wire == [
+        b'A0 EXAMINE "INBOX"\r\n',
+        b'A1 UID SEARCH TEXT "' + "מסך".encode("utf-8") + b'"\r\n',
+        b"A2 LOGOUT\r\n",
+    ]
