@@ -2,4 +2,4 @@
 
 package cli
 
-const serverVersion = "0.9.4.dev1"
+const serverVersion = "0.9.4.dev2"
