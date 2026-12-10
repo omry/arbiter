@@ -1155,3 +1155,72 @@ def test_list_folders_preserves_stdlib_split_literals_and_flags(
         IMAPMailbox("a}b", "/"),
         IMAPMailbox("literal.dot/slash", None),
     ]
+
+
+@pytest.mark.parametrize("operation", ["list_messages", "search_messages"])
+@pytest.mark.parametrize("uids", [("42",), ("40", "41", "42")])
+@pytest.mark.parametrize("partial", [False, True])
+def test_summary_preserves_quoted_envelope_address_on_real_imap_wire(
+    imap_server_factory, monkeypatch, operation, uids, partial
+):
+    server = imap_server_factory(search_uids=uids, support_partial_search=partial)
+    runner = server.stop
+    original = runner._uid_response
+    # ENVELOPE carries the unquoted local-part component, unlike an RFC5322
+    # string header. Keep the fixture wire value independent of header parsing.
+    address = b'((NIL NIL "Undisclosed-Recipient:;" "example.net"))'
+    envelope = (
+        b'(NIL "Synthetic summary" '
+        + address
+        + b" NIL NIL "
+        + address
+        + b" "
+        + address
+        + b' NIL NIL "<quoted-42@example.net>")'
+    )
+    metadata = (
+        b"* 42 FETCH (UID 42 FLAGS (\\Seen bot.followed_up) ENVELOPE "
+        + envelope
+        + b" BODYSTRUCTURE "
+        + _imap_value(
+            _body_structure(
+                BytesParser(policy=policy.default).parsebytes(_message_bytes("42"))
+            )
+        )
+        + b")\r\n"
+    )
+
+    def response(tag, rest):
+        data = original(tag, rest)
+        if rest.startswith("FETCH ") and rest.endswith(
+            "(ENVELOPE FLAGS BODYSTRUCTURE)"
+        ):
+            data = re.sub(rb"\* 42 FETCH [^\r\n]*\r\n", lambda _: metadata, data)
+        return data
+
+    monkeypatch.setattr(runner, "_uid_response", response)
+    kwargs = {"folder": "INBOX", "limit": len(uids)}
+    if operation == "search_messages":
+        kwargs["query"] = "synthetic"
+
+    page = getattr(_client(server), operation)(**kwargs)
+
+    assert [message.uid for message in page.messages] == sorted(
+        uids, key=int, reverse=True
+    )
+    affected = page.messages[0]
+    expected = '"Undisclosed-Recipient:;"@example.net'
+    assert affected.subject == "Synthetic summary"
+    assert affected.from_addr == expected
+    assert affected.to == [expected]
+    assert affected.cc == [expected]
+    assert affected.snippet == "Plain text body for 42"
+    assert page.matched_count == len(uids)
+    fetched = [command for command in server.commands if "UID FETCH" in command]
+    assert len(fetched) == 2
+    assert fetched[0].endswith("(ENVELOPE FLAGS BODYSTRUCTURE)")
+    assert fetched[1].endswith("(BODY.PEEK[1]<0.16384>)")
+    assert any(command.endswith('EXAMINE "INBOX"') for command in server.commands)
+    assert not any(
+        "BODY.PEEK[]" in command or " STORE " in command for command in server.commands
+    )
