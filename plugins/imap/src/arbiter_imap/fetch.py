@@ -5,11 +5,11 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from email import policy
+from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import (
     collapse_rfc2231_value,
     decode_params,
-    formataddr,
     quote,
     unquote,
 )
@@ -144,7 +144,7 @@ def envelope_message(value: Value) -> EmailMessage:
             continue
         if not isinstance(addresses, list):
             raise ValueError("Invalid envelope address list")
-        formatted: list[str] = []
+        formatted: list[Address] = []
         for address in addresses:
             if not isinstance(address, list) or len(address) != 4:
                 raise ValueError("Invalid envelope address")
@@ -152,10 +152,14 @@ def envelope_message(value: Value) -> EmailMessage:
             # Group delimiters have NIL hosts; group members remain addresses.
             if host is not None and mailbox is not None:
                 formatted.append(
-                    formataddr((text(personal), f"{text(mailbox)}@{text(host)}"))
+                    Address(
+                        display_name=text(personal),
+                        username=text(mailbox),
+                        domain=text(host),
+                    )
                 )
         if formatted:
-            message[name] = ", ".join(formatted)
+            message[name] = formatted
     return message
 
 
