@@ -6,7 +6,7 @@ import pytest
 
 from arbiter_imap.client import IMAPClient, IMAPOperationError
 from arbiter_imap.config import IMAPConfig, IMAPLimitsConfig
-from arbiter_imap.fetch import body_parts, fetch_attributes
+from arbiter_imap.fetch import Value, body_parts, envelope_message, fetch_attributes
 import arbiter_imap.transport as transport
 from arbiter_imap.transport import (
     BoundedIMAP4,
@@ -511,3 +511,52 @@ def test_batch_preview_transport_keeps_individual_and_total_limits(monkeypatch, 
         with pytest.raises(OperationError):
             server.read(9)
     assert server._file.tell() == 0
+
+
+@pytest.mark.parametrize("header,index", [("From", 2), ("To", 5), ("Cc", 6)])
+@pytest.mark.parametrize("personal", [None, 'שם, "quoted"'])
+def test_envelope_addresses_preserve_components_and_required_local_part_quotes(
+    header, index, personal
+):
+    envelope: list[Value] = [None] * 10
+    envelope[index] = [
+        [None, None, b"group", None],
+        [
+            personal.encode() if personal is not None else None,
+            None,
+            b"Undisclosed-Recipient:;",
+            b"example.net",
+        ],
+        [None, None, None, None],
+        [b"Other", None, b"other", b"example.net"],
+    ]
+
+    message = envelope_message(envelope)
+
+    addresses = message[header].addresses
+    assert len(addresses) == 2
+    assert addresses[0].display_name == (personal or "")
+    assert addresses[0].username == "Undisclosed-Recipient:;"
+    assert addresses[0].domain == "example.net"
+    assert addresses[0].addr_spec == '"Undisclosed-Recipient:;"@example.net'
+    assert addresses[1].addr_spec == "other@example.net"
+    assert '"Undisclosed-Recipient:;"@example.net' in str(message[header])
+    assert set(message.keys()) == {header}
+
+
+@pytest.mark.parametrize("index", [2, 5, 6])
+@pytest.mark.parametrize("field", [0, 2, 3])
+def test_envelope_addresses_reject_header_line_injection(index, field):
+    envelope: list[Value] = [None] * 10
+    address = [b"Sender", None, b"sender", b"example.net"]
+    address[field] = b"value\r\nBcc: injected@example.net"
+    envelope[index] = [address]
+
+    with pytest.raises(ValueError):
+        envelope_message(envelope)
+
+
+def test_envelope_nil_and_group_only_addresses_remain_absent():
+    envelope: list[Value] = [None] * 10
+    envelope[5] = [[None, None, b"group", None], [None, None, None, None]]
+    assert list(envelope_message(envelope).keys()) == []
