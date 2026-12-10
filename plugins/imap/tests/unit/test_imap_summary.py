@@ -79,7 +79,7 @@ def test_summaries_keep_oversized_messages_visible_and_do_not_fetch_attachments(
     kwargs = {"folder": "INBOX", "limit": 1}
     if operation == "search_messages":
         kwargs["query"] = "invoice"
-    messages = getattr(client, operation)(**kwargs)
+    messages = getattr(client, operation)(**kwargs).messages
     assert len(messages) == 1
     assert messages[0].subject == "café"
     assert messages[0].from_addr == "Sender <sender@example.com>"
@@ -100,8 +100,10 @@ def test_preview_budget_is_shared_across_plain_and_html_fallback(monkeypatch):
         b"(" + PLAIN + b" " + HTML + b' "ALTERNATIVE")',
         {"1": b"  ", "2": b"html text with a long tail"},
     )
-    result = make_client(monkeypatch, server, preview=8).list_messages(
-        folder="INBOX", limit=1
+    result = (
+        make_client(monkeypatch, server, preview=8)
+        .list_messages(folder="INBOX", limit=1)
+        .messages
     )
     assert result[0].snippet == "html t"
     assert [args[1] for command, args in server.calls if command == "FETCH"][1:] == [
@@ -112,7 +114,9 @@ def test_preview_budget_is_shared_across_plain_and_html_fallback(monkeypatch):
 
 def test_attachment_only_message_never_fetches_a_preview(monkeypatch):
     server = SummaryServer(ATTACHMENT)
-    result = make_client(monkeypatch, server).list_messages(folder="INBOX", limit=1)
+    result = (
+        make_client(monkeypatch, server).list_messages(folder="INBOX", limit=1).messages
+    )
     assert result[0].snippet == ""
     assert len(result[0].attachments) == 1
     assert len([call for call in server.calls if call[0] == "FETCH"]) == 1
@@ -136,7 +140,7 @@ def test_normal_inline_text_bodies_keep_bounded_previews(
     if operation == "search_messages":
         arguments["query"] = "preview"
 
-    result = getattr(client, operation)(**arguments)
+    result = getattr(client, operation)(**arguments).messages
 
     assert result[0].snippet == "message"
     assert server.calls[-1][1][1] == "(BODY.PEEK[1]<0.8>)"
@@ -152,7 +156,9 @@ def test_normal_inline_text_bodies_keep_bounded_previews(
 def test_inline_text_attachments_still_do_not_fetch_previews(monkeypatch, structure):
     server = SummaryServer(structure)
 
-    result = make_client(monkeypatch, server).list_messages(folder="INBOX", limit=1)
+    result = (
+        make_client(monkeypatch, server).list_messages(folder="INBOX", limit=1).messages
+    )
 
     assert result[0].snippet == ""
     assert len(result[0].attachments) == 1
@@ -170,7 +176,9 @@ def test_summary_ignores_independent_same_uid_flags_in_both_fetch_phases(monkeyp
         return status, data
 
     monkeypatch.setattr(server, "uid", response)
-    result = make_client(monkeypatch, server).list_messages(folder="INBOX", limit=1)
+    result = (
+        make_client(monkeypatch, server).list_messages(folder="INBOX", limit=1).messages
+    )
     assert result[0].snippet == "message preview"
     assert result[0].flags == ["\\Seen"]
 
@@ -187,7 +195,7 @@ def test_preview_still_rejects_two_requested_body_responses(monkeypatch):
 
     monkeypatch.setattr(server, "uid", response)
     with pytest.raises(IMAPOperationError):
-        make_client(monkeypatch, server).list_messages(folder="INBOX", limit=1)
+        make_client(monkeypatch, server).list_messages(folder="INBOX", limit=1).messages
 
 
 @pytest.mark.parametrize(
@@ -203,8 +211,10 @@ def test_previews_decode_only_a_bounded_transfer_encoded_prefix(
     server = SummaryServer(
         PLAIN.replace(b'"7BIT"', b'"' + encoding + b'"'), {"1": payload}
     )
-    result = make_client(monkeypatch, server, preview=12).list_messages(
-        folder="INBOX", limit=1
+    result = (
+        make_client(monkeypatch, server, preview=12)
+        .list_messages(folder="INBOX", limit=1)
+        .messages
     )
     assert result[0].snippet == expected
 
@@ -241,7 +251,9 @@ def test_nested_attachment_text_is_excluded_and_part_ids_keep_leaf_order(monkeyp
     server = SummaryServer(
         b"(" + nested + b" " + PLAIN + b' "MIXED")', {"2": b"visible body"}
     )
-    result = make_client(monkeypatch, server).list_messages(folder="INBOX", limit=1)
+    result = (
+        make_client(monkeypatch, server).list_messages(folder="INBOX", limit=1).messages
+    )
     assert result[0].snippet == "visible body"
     assert server.calls[-1][1][1] == "(BODY.PEEK[2]<0.16384>)"
 
@@ -366,7 +378,7 @@ def test_oversized_fake_preview_is_a_protocol_error_not_silently_truncated(monke
     with pytest.raises(IMAPOperationError) as caught:
         make_client(monkeypatch, server, preview=8).list_messages(
             folder="INBOX", limit=1
-        )
+        ).messages
     assert caught.value.code == "upstream_protocol_error"
 
 
@@ -413,7 +425,7 @@ def test_twenty_summaries_use_two_fetches_and_preserve_uid_order(
     kwargs = {"folder": "INBOX", "limit": 20}
     if operation == "search_messages":
         kwargs["query"] = "invoice"
-    messages = getattr(make_client(monkeypatch, server), operation)(**kwargs)
+    messages = getattr(make_client(monkeypatch, server), operation)(**kwargs).messages
     assert [message.uid for message in messages] == [
         str(uid) for uid in range(20, 0, -1)
     ]
@@ -435,7 +447,9 @@ def test_batch_groups_different_body_sections_without_fetching_attachments(monke
             "3": (ATTACHMENT, {}),
         }
     )
-    messages = make_client(monkeypatch, server).list_messages(folder="INBOX", limit=3)
+    messages = (
+        make_client(monkeypatch, server).list_messages(folder="INBOX", limit=3).messages
+    )
     assert [message.snippet for message in messages] == ["", "second", "single"]
     assert [args for command, args in server.calls if command == "FETCH"][1:] == [
         ("2", "(BODY.PEEK[2]<0.16384>)"),
@@ -451,8 +465,10 @@ def test_batch_html_fallback_keeps_each_messages_remaining_budget(monkeypatch):
             "2": (structure, {"1": b"plain", "2": b"must not fetch"}),
         }
     )
-    messages = make_client(monkeypatch, server, preview=8).list_messages(
-        folder="INBOX", limit=2
+    messages = (
+        make_client(monkeypatch, server, preview=8)
+        .list_messages(folder="INBOX", limit=2)
+        .messages
     )
     assert [message.snippet for message in messages] == ["plain", "html f"]
     assert server.calls[-1] == ("FETCH", ("1", "(BODY.PEEK[2]<0.6>)"))
@@ -471,7 +487,7 @@ def test_batch_rejects_missing_or_duplicate_requested_metadata(monkeypatch, dupl
 
     monkeypatch.setattr(server, "uid", response)
     with pytest.raises(IMAPOperationError, match="metadata"):
-        make_client(monkeypatch, server).list_messages(folder="INBOX", limit=2)
+        make_client(monkeypatch, server).list_messages(folder="INBOX", limit=2).messages
 
 
 @pytest.mark.parametrize("cls", [BoundedIMAP4, BoundedIMAP4SSL])

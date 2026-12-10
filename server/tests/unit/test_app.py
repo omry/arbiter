@@ -31,7 +31,9 @@ from arbiter_smtp.config import (
 )
 from arbiter_server.services import RuntimeRegistry, ServicePluginContext
 from arbiter_imap import IMAP_OPERATION_DESCRIPTORS, IMAPRuntime, IMAPServicePlugin
+from arbiter_imap.mailbox import IMAPMailbox
 from arbiter_imap.client import (
+    IMAPMessagePage,
     FetchedIMAPMessage,
     IMAPAttachment,
     IMAPAttachmentContent,
@@ -153,12 +155,15 @@ class FakeIMAPClient:
             )
         ]
 
-    def list_messages(self, *, folder: str, limit: int) -> list[FetchedIMAPMessage]:
+    def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage:
         self.list_calls.append({"folder": folder, "limit": limit})
-        return self.messages[:limit]
+        return IMAPMessagePage(self.messages[:limit], len(self.messages))
 
-    def list_folders(self) -> list[str]:
-        return ["Archive", "Archive/2024", "INBOX", "Sent", "Trash"]
+    def list_folders(self) -> list[IMAPMailbox]:
+        return [
+            IMAPMailbox(name, "/")
+            for name in ["Archive", "Archive/2024", "INBOX", "Sent", "Trash"]
+        ]
 
     def test_connection(self, *, folders: Sequence[str]) -> None:
         return None
@@ -188,9 +193,9 @@ class FakeIMAPClient:
 
     def search_messages(
         self, *, folder: str, query: str, limit: int
-    ) -> list[FetchedIMAPMessage]:
+    ) -> IMAPMessagePage:
         self.search_calls.append({"folder": folder, "query": query, "limit": limit})
-        return self.messages[:limit]
+        return IMAPMessagePage(self.messages[:limit], len(self.messages))
 
     def move_message(
         self, *, source_folder: str, uid: str, destination_folder: str
@@ -1062,6 +1067,8 @@ def test_list_folders_browses_configured_folders_without_imap_client() -> None:
                 "kind": "ARCHIVE",
                 "default": False,
                 "operations": _expected_imap_operations(),
+                "delimiter": "/",
+                "selectable": True,
             },
             {
                 "name": "INBOX",
@@ -1069,6 +1076,8 @@ def test_list_folders_browses_configured_folders_without_imap_client() -> None:
                 "kind": None,
                 "default": True,
                 "operations": _expected_imap_operations(),
+                "delimiter": "/",
+                "selectable": True,
             },
         ],
     }
@@ -1085,6 +1094,8 @@ def test_list_folders_browses_configured_folders_without_imap_client() -> None:
                 "kind": "ARCHIVE",
                 "default": False,
                 "operations": _expected_imap_operations(),
+                "delimiter": "/",
+                "selectable": True,
             },
         ],
     }
@@ -1104,6 +1115,8 @@ def test_search_folders_matches_name_description_and_kind() -> None:
         "folders": [
             {
                 "name": "Sent",
+                "delimiter": "/",
+                "selectable": True,
                 "description": "Sent mail",
                 "kind": "SENT",
                 "default": False,
@@ -1135,6 +1148,8 @@ def test_search_folders_matches_name_description_and_kind() -> None:
                 "kind": "ARCHIVE",
                 "default": False,
                 "operations": _expected_imap_operations(),
+                "delimiter": "/",
+                "selectable": True,
             },
         ],
     }
