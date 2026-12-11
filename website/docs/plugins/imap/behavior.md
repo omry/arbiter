@@ -125,6 +125,50 @@ Responses include `offset`, `limit`, `matched_count`, `truncated`, and
 `pagination_supported`. `truncated` means more matches follow the requested
 window; increase `offset` by `limit` to continue until it is false.
 
+### Search several folders
+
+Use `imap:search_messages_in_folders` for one account and an explicit list of
+1–10 distinct exact folder names. It accepts the same search filters, with
+`limit_per_folder` (1–100, default 20):
+
+```json
+{"account": "personal", "folders": ["INBOX", "Sent"], "from_text": "store@example.com", "body": "invoice", "limit_per_folder": 20}
+```
+
+Use `imap:search_account` to search the entire account explicitly. It accepts
+the same native search filters and `limit_per_folder`, without a folder list:
+
+```json
+{"account": "personal", "from_text": "store@example.com", "body": "invoice", "limit_per_folder": 20}
+```
+
+This discovers all accessible, selectable server folders, including nested
+folders, with no folder-count cap. Inaccessible folders and nonselectable
+containers are excluded. Discovery runs afresh for every call; if it fails,
+the operation fails rather than reporting an empty account. Search permission
+denials and search failures remain separate per-folder errors. Whole-account
+policy preview also performs read-only folder discovery, but runs no searches.
+Large accounts take longer and produce larger responses because searches are
+sequential. The per-folder message limit and native pagination rules still
+apply: searching every folder does not download every matching message.
+
+The response is `{"account": "personal", "results": [...]}` in requested or
+discovered folder order. Each entry is an ordinary single-folder search page, or an object with
+`account`, `folder`, and the standard structured `error`. A failed or denied
+folder does not prevent the remaining searches. Check every entry for errors;
+an error is not an empty search result. Invalid shared inputs reject the whole
+call before searching. Each folder uses its existing access and search policy.
+
+Arbiter runs the searches sequentially, including on servers without native
+`MULTISEARCH`. This saves client round trips; it does not reduce upstream
+searches. Results keep their account/folder/UID identity, without merging or
+Message-ID deduplication. Each page retains its own count, truncation, and
+pagination capability. Continue a truncated folder with `search_messages` and
+the same filters, `folder`, `limit`, and next `offset`. There is no batch cursor
+or shared snapshot across folders.
+
+### Upstream pagination
+
 Pagination reflects upstream capabilities. On servers advertising `ESEARCH`,
 `SEARCHRES`, and `CONTEXT=SEARCH`, Arbiter counts and saves the matches within
 that call's connection, then requests the native IMAP `PARTIAL` result window.

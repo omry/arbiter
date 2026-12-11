@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 import imaplib
-from typing import Callable, Protocol, cast
+from typing import Callable, Protocol, TypeVar, cast
 
 from hydra.core.config_store import ConfigStore
 
@@ -48,7 +48,7 @@ from .policy import (
 )
 from .errors import imap_operation_error
 from .wire import validate_imap_string
-from .criteria import normalize_search
+from .criteria import SEARCH_FIELDS, normalize_search
 from .discovery import public_account_config, public_policy_config
 
 from .runtime_policy import (
@@ -77,6 +77,8 @@ _IMAP_READ_OPERATIONS = frozenset(
         "get_raw_message",
         "get_attachment",
         "search_messages",
+        "search_messages_in_folders",
+        "search_account",
         "search_folders",
         "get_message_flags",
     }
@@ -250,19 +252,18 @@ IMAP_OPERATION_ARGUMENTS: Mapping[str, tuple[_OperationArgumentSpec, ...]] = {
     "get_attachment": ("account", "message_id", "attachment_id", "folder"),
     "search_messages": (
         "account",
-        ("query", None),
         "folder",
         ("limit", 20),
         ("offset", 0),
-        ("from_text", None),
-        ("to_text", None),
-        ("cc_text", None),
-        ("subject", None),
-        ("body", None),
-        ("since", None),
-        ("before", None),
-        ("gmail_query", None),
+        *SEARCH_FIELDS,
     ),
+    "search_messages_in_folders": (
+        "account",
+        "folders",
+        ("limit_per_folder", 20),
+        *SEARCH_FIELDS,
+    ),
+    "search_account": ("account", ("limit_per_folder", 20), *SEARCH_FIELDS),
     "search_folders": ("account", "query", "root", ("recursive", True)),
     "move_message": ("account", "message_id", "destination_folder", "folder"),
     "mark_message_read": ("account", "message_id", "folder", ("read", True)),
@@ -300,6 +301,32 @@ def _operation_arguments(
         argument_name, default = spec if isinstance(spec, tuple) else (spec, None)
         runtime_arguments[argument_name] = arguments.get(argument_name, default)
     return runtime_arguments
+
+
+_Result = TypeVar("_Result")
+_MAX_SEARCH_FOLDERS = 10
+
+
+def _invoke_imap_operation(operation: str, invoke: Callable[[], _Result]) -> _Result:
+    try:
+        return invoke()
+    except IMAPOperationError as exc:
+        if operation in _IMAP_READ_OPERATIONS:
+            raise OperationError(
+                exc.code,
+                exc.message,
+                plugin=exc.plugin,
+                domain_code=exc.domain_code,
+                details=exc.details,
+                transient="no" if exc.code == "not_found" else exc.transient,
+                replay="safe",
+            ) from None
+        raise
+    except OperationError:
+        raise
+    except (imaplib.IMAP4.error, OSError, UnicodeError) as exc:
+        replay = "safe" if operation in _IMAP_READ_OPERATIONS else "unknown"
+        raise imap_operation_error(exc, replay=replay) from None
 
 
 class IMAPRuntime(_IMAPRuntimePolicyMixin):
@@ -703,6 +730,58 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             ],
         }
 
+    def search_messages_in_folders(
+        self,
+        account: str,
+        folders: list[str],
+        limit_per_folder: int = 20,
+        **criteria: str | None,
+    ) -> dict[str, object]:
+        return self._search_messages_in_folders(
+            account, self._normalize_search_folders(folders), limit_per_folder, criteria
+        )
+
+    def search_account(
+        self,
+        account: str,
+        limit_per_folder: int = 20,
+        **criteria: str | None,
+    ) -> dict[str, object]:
+        return self._search_messages_in_folders(
+            account, None, limit_per_folder, criteria
+        )
+
+    def _search_messages_in_folders(
+        self,
+        account: str,
+        folders: tuple[str, ...] | None,
+        limit_per_folder: int,
+        criteria: Mapping[str, str | None],
+    ) -> dict[str, object]:
+        self._resolve_account_config("search_messages_in_folders", account)
+        values = normalize_search(criteria)
+        limit = self._normalize_limit(limit_per_folder)
+        names = self._account_search_folders(account) if folders is None else folders
+        results: list[dict[str, object]] = []
+        for folder in names:
+            result: dict[str, object]
+            try:
+                result = _invoke_imap_operation(
+                    "search_messages",
+                    lambda: self.search_messages(
+                        account=account, folder=folder, limit=limit, offset=0, **values
+                    ),
+                )
+            except Exception as exc:
+                error = (
+                    exc
+                    if isinstance(exc, OperationError)
+                    else imap_operation_error(exc, replay="safe")
+                )
+                result = {"account": account, "folder": folder, **error.to_dict()}
+            results.append(result)
+        return {"account": account, "results": results}
+
     def search_folders(
         self,
         account: str,
@@ -866,6 +945,51 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         operation_id = f"imap:{operation}"
         account = cast(str, arguments.get("account"))
         try:
+            if operation in {"search_messages_in_folders", "search_account"}:
+                self._resolve_account_config(operation, account)
+                self._normalize_limit(cast(int, arguments.get("limit_per_folder", 20)))
+                values = normalize_search(
+                    {
+                        name: cast(str | None, arguments.get(name))
+                        for name in SEARCH_FIELDS
+                    }
+                )
+                try:
+                    folders = (
+                        self._account_search_folders(account)
+                        if operation == "search_account"
+                        else self._normalize_search_folders(
+                            cast(list[str], arguments.get("folders"))
+                        )
+                    )
+                except OperationError as exc:
+                    return {
+                        "operation": operation_id,
+                        "allowed": False,
+                        "why_not": exc.message,
+                        **exc.to_dict(),
+                    }
+                checks = [
+                    (
+                        folder,
+                        self.check_operation(
+                            "search_messages",
+                            {"account": account, "folder": folder, **values},
+                        ),
+                    )
+                    for folder in folders
+                ]
+                allowed = all(check["allowed"] is True for _, check in checks)
+                return {
+                    "operation": operation_id,
+                    "allowed": allowed,
+                    "why_not": (
+                        None if allowed else "One or more folders is not allowed."
+                    ),
+                    "folders": [
+                        {"folder": folder, "check": check} for folder, check in checks
+                    ],
+                }
             if operation == "move_message":
                 return self._check_move_message(operation_id, account, arguments)
             if operation == "mark_message_read":
@@ -1345,6 +1469,45 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 "imap", "IMAP result offset must be an integer from 0 to 4294967295"
             )
         return offset
+
+    def _account_search_folders(self, account: str) -> tuple[str, ...]:
+        try:
+            listing = _invoke_imap_operation(
+                "list_folders",
+                lambda: self.list_folders(account=account, recursive=True),
+            )
+        except OperationError:
+            raise
+        except Exception as exc:
+            raise imap_operation_error(exc, replay="safe") from None
+        discovered = cast(list[dict[str, object]], listing["folders"])
+        return tuple(
+            cast(str, item["name"]) for item in discovered if item["selectable"]
+        )
+
+    def _normalize_search_folders(self, folders: list[str]) -> tuple[str, ...]:
+        if (
+            not isinstance(folders, list)
+            or not 1 <= len(folders) <= _MAX_SEARCH_FOLDERS
+        ):
+            raise PluginValidationError(
+                "imap", "Search batch requires one to ten folders"
+            )
+        for folder in folders:
+            if not isinstance(folder, str) or not folder:
+                raise PluginValidationError(
+                    "imap", "Search folder names must be nonempty strings"
+                )
+            validate_imap_string(folder, argument="folder")
+            try:
+                folder.encode("utf-8")
+            except UnicodeError:
+                raise PluginValidationError(
+                    "imap", "Search folder names must be valid UTF-8"
+                ) from None
+        if len(set(folders)) != len(folders):
+            raise PluginValidationError("imap", "Search folder names must be distinct")
+        return tuple(folders)
 
     def _normalize_folder_root(self, root: str | None) -> str | None:
         if root is None:
@@ -1888,25 +2051,9 @@ class IMAPServicePlugin:
         runtime = context.runtimes.require(self.name, IMAPRuntime)
         runtime_arguments = _operation_arguments(operation, arguments)
         runtime_method = getattr(runtime, operation)
-        try:
-            return runtime_method(**runtime_arguments)
-        except IMAPOperationError as exc:
-            if operation in _IMAP_READ_OPERATIONS:
-                raise OperationError(
-                    exc.code,
-                    exc.message,
-                    plugin=exc.plugin,
-                    domain_code=exc.domain_code,
-                    details=exc.details,
-                    transient="no" if exc.code == "not_found" else exc.transient,
-                    replay="safe",
-                ) from None
-            raise
-        except OperationError:
-            raise
-        except (imaplib.IMAP4.error, OSError, UnicodeError) as exc:
-            replay = "safe" if operation in _IMAP_READ_OPERATIONS else "unknown"
-            raise imap_operation_error(exc, replay=replay) from None
+        return _invoke_imap_operation(
+            operation, lambda: runtime_method(**runtime_arguments)
+        )
 
     def check_operation(
         self,
