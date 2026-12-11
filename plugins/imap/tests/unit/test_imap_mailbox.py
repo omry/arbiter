@@ -141,7 +141,7 @@ def test_folder_hierarchy_and_containers_use_server_delimiter(monkeypatch, delim
     ] == [grandchild]
 
 
-def test_mixed_namespaces_and_policy_hidden_names_do_not_change_cap(monkeypatch):
+def test_mixed_namespaces_hide_policy_denied_folders(monkeypatch):
     rows = [
         IMAPMailbox("Dot", "."),
         IMAPMailbox("Dot.2026", "."),
@@ -150,11 +150,9 @@ def test_mixed_namespaces_and_policy_hidden_names_do_not_change_cap(monkeypatch)
         IMAPMailbox("private", None),
     ]
     runtime, _, _ = make_runtime(monkeypatch, rows, denied=("private",))
-    result = runtime.list_folders(account="test", recursive=True, limit=4)
-    assert result["truncated"] is False
+    result = runtime.list_folders(account="test", recursive=True)
     assert "private" not in str(result)
     assert len(cast(list[dict[str, Any]], result["folders"])) == 4
-    assert runtime.list_folders(account="test", limit=1)["truncated"] is True
 
 
 def test_trailing_space_is_preserved_through_read_write_and_policy(monkeypatch):

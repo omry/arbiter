@@ -480,6 +480,7 @@ def test_imap_non_message_literal_can_exceed_message_limit(
     "target,operation,arguments",
     [
         ("NOOP", "test_connection", {"folders": []}),
+        ("LIST", "list_folders", {}),
         ("EXAMINE", "test_connection", {"folders": ["INBOX"]}),
         ("SEARCH", "list_messages", {"folder": "INBOX", "limit": 1}),
         ("FLAGS", "get_message", {"folder": "INBOX", "uid": "42"}),
@@ -1222,6 +1223,56 @@ def test_message_page_counts_exact_and_capped_results_without_extra_fetches(
         requested = metadata.split("UID FETCH ")[1].split(" ")[0].split(",")
         assert len(requested) == min(count, 100)
         assert "1" not in requested if count > 100 else "1" in requested
+
+
+@pytest.mark.parametrize("operation", ["list_folders", "search_folders"])
+def test_folder_discovery_returns_all_matches_over_real_socket(
+    imap_server_factory, monkeypatch, operation
+):
+    from arbiter_imap import IMAPRuntime
+    from arbiter_imap.config import (
+        IMAPAccessPolicyConfig,
+        IMAPFolderAccessConfig,
+        IMAPFolderAccessRuleConfig,
+    )
+
+    server = imap_server_factory()
+    original = server.stop._response
+    names = [f"Folder{index:03} " for index in range(250)]
+
+    def response(tag, command, rest):
+        if command == "LIST":
+            return (
+                b"".join(
+                    f'* LIST () "/" "{name}"\r\n'.encode()
+                    for name in ["private Folder", *reversed(names)]
+                )
+                + f"{tag} OK LIST complete\r\n".encode()
+            )
+        return original(tag, command, rest)
+
+    monkeypatch.setattr(server.stop, "_response", response)
+    runtime = IMAPRuntime(
+        accounts={"primary": IMAPConfig()},
+        policies={
+            "bot": IMAPAccessPolicyConfig(
+                folder_access=IMAPFolderAccessConfig(
+                    rules=[
+                        IMAPFolderAccessRuleConfig(allow_glob="*"),
+                        IMAPFolderAccessRuleConfig(deny_exact="private Folder"),
+                    ]
+                )
+            )
+        },
+        imap_client_factory=lambda _: _client(server),
+    )
+    arguments = {"account": "primary"}
+    if operation == "search_folders":
+        arguments["query"] = "folder"
+    result = getattr(runtime, operation)(**arguments)
+    assert [folder["name"] for folder in result["folders"]] == names
+    assert "private Folder" not in str(result)
+    assert "limit" not in result and "truncated" not in result
 
 
 def test_list_folders_preserves_stdlib_split_literals_and_flags(

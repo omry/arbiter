@@ -27,17 +27,6 @@ class ListFoldersInput:
             "description": "Whether to include all server-delimited descendants under root."
         },
     )
-    limit: int = field(
-        default=50,
-        metadata={
-            "description": (
-                "Maximum number of folders to return. Results include truncated=true "
-                "when more folders match."
-            ),
-            "minimum": 1,
-            "maximum": 100,
-        },
-    )
 
 
 @dataclass(frozen=True)
@@ -354,17 +343,6 @@ class SearchFoldersInput:
             "description": "Whether to include all server-delimited descendants under root."
         },
     )
-    limit: int = field(
-        default=20,
-        metadata={
-            "description": (
-                "Maximum number of folders to return. Results include truncated=true "
-                "when more folders match."
-            ),
-            "minimum": 1,
-            "maximum": 100,
-        },
-    )
 
 
 @dataclass(frozen=True)
@@ -397,8 +375,8 @@ IMAP_OPERATION_DESCRIPTORS = (
     OperationDescriptor(
         name="list_folders",
         description=(
-            "List configured IMAP folders for the selected account, optionally "
-            "beneath a folder prefix."
+            "List all accessible server folders under an optional exact root, "
+            "using server hierarchy delimiters and configured metadata."
         ),
         input_schema=ListFoldersInput,
     ),
@@ -484,8 +462,8 @@ IMAP_OPERATION_DESCRIPTORS = (
     OperationDescriptor(
         name="search_folders",
         description=(
-            "Search configured IMAP folders for the selected account by folder "
-            "name, description, or kind."
+            "Return all accessible server folders matching the folder name, "
+            "configured description, or kind."
         ),
         input_schema=SearchFoldersInput,
     ),

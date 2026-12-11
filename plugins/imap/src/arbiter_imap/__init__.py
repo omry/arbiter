@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from datetime import datetime, timezone
 import imaplib
 from typing import Callable, Protocol, cast
@@ -244,7 +243,7 @@ _OperationArgumentSpec = str | tuple[str, object]
 
 IMAP_OPERATION_ARGUMENTS: Mapping[str, tuple[_OperationArgumentSpec, ...]] = {
     "list_messages": ("account", "folder", ("limit", 20), ("offset", 0)),
-    "list_folders": ("account", "root", ("recursive", False), ("limit", 50)),
+    "list_folders": ("account", "root", ("recursive", False)),
     "get_message": ("account", "message_id", "folder"),
     "get_raw_message": ("account", "message_id", "folder"),
     "get_attachment": ("account", "message_id", "attachment_id", "folder"),
@@ -262,7 +261,7 @@ IMAP_OPERATION_ARGUMENTS: Mapping[str, tuple[_OperationArgumentSpec, ...]] = {
         ("since", None),
         ("before", None),
     ),
-    "search_folders": ("account", "query", "root", ("recursive", True), ("limit", 20)),
+    "search_folders": ("account", "query", "root", ("recursive", True)),
     "move_message": ("account", "message_id", "destination_folder", "folder"),
     "mark_message_read": ("account", "message_id", "folder", ("read", True)),
     "get_message_flags": ("account", "message_id", "folder"),
@@ -299,12 +298,6 @@ def _operation_arguments(
         argument_name, default = spec if isinstance(spec, tuple) else (spec, None)
         runtime_arguments[argument_name] = arguments.get(argument_name, default)
     return runtime_arguments
-
-
-@dataclass(frozen=True)
-class _FolderItems:
-    items: list[dict[str, object]]
-    truncated: bool
 
 
 class IMAPRuntime(_IMAPRuntimePolicyMixin):
@@ -478,27 +471,22 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         account: str,
         root: str | None = None,
         recursive: bool = False,
-        limit: int = 50,
     ) -> dict[str, object]:
         imap_config = self._resolve_account_config("list_folders", account)
         resolver = self._resolver(imap_config)
         normalized_root = self._normalize_folder_root(root)
-        normalized_limit = self._normalize_folder_limit(limit)
         folder_items = self._folder_items(
             account,
             imap_config,
             resolver,
             root=normalized_root,
             recursive=recursive,
-            limit=normalized_limit,
         )
         return {
             "account": account,
             "root": normalized_root,
             "recursive": recursive,
-            "limit": normalized_limit,
-            "truncated": folder_items.truncated,
-            "folders": folder_items.items,
+            "folders": folder_items,
         }
 
     def get_message(
@@ -712,7 +700,6 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         query: str,
         root: str | None = None,
         recursive: bool = True,
-        limit: int = 20,
     ) -> dict[str, object]:
         imap_config = self._resolve_account_config("search_folders", account)
         resolver = self._resolver(imap_config)
@@ -722,7 +709,6 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 "imap", "search_folders requires a non-empty query"
             )
         normalized_root = self._normalize_folder_root(root)
-        normalized_limit = self._normalize_folder_limit(limit)
         query_text = normalized_query.casefold()
         folder_items = self._folder_items(
             account,
@@ -730,7 +716,6 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             resolver,
             root=normalized_root,
             recursive=recursive,
-            limit=normalized_limit,
             query=query_text,
         )
         return {
@@ -738,9 +723,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             "query": normalized_query,
             "root": normalized_root,
             "recursive": recursive,
-            "limit": normalized_limit,
-            "truncated": folder_items.truncated,
-            "folders": folder_items.items,
+            "folders": folder_items,
         }
 
     def _require_decision(self, decision: DecisionResult) -> None:
@@ -1354,13 +1337,6 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             )
         return offset
 
-    def _normalize_folder_limit(self, limit: int) -> int:
-        if limit < 1:
-            raise PluginValidationError("imap", "IMAP folder limit must be at least 1")
-        if limit > 100:
-            raise PluginValidationError("imap", "IMAP folder limit must be at most 100")
-        return limit
-
     def _normalize_folder_root(self, root: str | None) -> str | None:
         if root is None:
             return None
@@ -1375,9 +1351,8 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         *,
         root: str | None,
         recursive: bool,
-        limit: int,
         query: str | None = None,
-    ) -> _FolderItems:
+    ) -> list[dict[str, object]]:
         items: list[dict[str, object]] = []
         for mailbox in self._make_client(imap_config).list_folders():
             folder_name = mailbox.name
@@ -1396,9 +1371,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             if query is not None and not self._folder_matches_query(item, query):
                 continue
             items.append(item)
-            if len(items) > limit:
-                return _FolderItems(items=items[:limit], truncated=True)
-        return _FolderItems(items=items, truncated=False)
+        return items
 
     def _folder_matches_root(
         self,
