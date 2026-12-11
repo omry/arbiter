@@ -172,6 +172,9 @@ class FakeIMAPClient:
         self.get_calls.append({"folder": folder, "uid": uid})
         return self.messages[0]
 
+    def get_raw_message(self, *, folder: str, uid: str) -> bytes:
+        return b"From: sender@example.com\r\n\r\nOriginal body\r\n"
+
     def get_attachment(
         self,
         *,
@@ -499,6 +502,16 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
             {"account": "personal", "message_id": "42"},
             {
                 "operation": "get_message",
+                "account": "personal",
+                "message_id": "42",
+                "folder": None,
+            },
+        ),
+        (
+            "get_raw_message",
+            {"account": "personal", "message_id": "42"},
+            {
+                "operation": "get_raw_message",
                 "account": "personal",
                 "message_id": "42",
                 "folder": None,

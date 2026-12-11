@@ -75,6 +75,30 @@ preview FETCH. Different MIME sections or HTML fallbacks can require more
 requests. Batching preserves each message's preview limit and uses `BODY.PEEK`
 in a read-only mailbox session.
 
+## Original Message Export
+
+`imap:get_raw_message` accepts `account`, `message_id` (a folder-scoped IMAP
+UID), and an optional `folder`. It exports the original RFC 822 bytes as a
+one-time `message/rfc822` artifact named `message-<UID>.eml`. It requires folder
+access and read permission, uses a read-only mailbox session and `BODY.PEEK`,
+and does not mark the message read. Message, upstream response, and artifact
+storage limits still apply. The operation is available only when the server
+provides artifact storage.
+
+The response contains source account/folder/UID, UTC `fetched_at`, and an
+`artifact` descriptor with size, SHA-256, creation time, expiry, and a one-time
+URL. It does not contain message bytes. Process the artifact through the
+existing `arbiter artifact with-temp` or `with-stdin` interfaces. Only save,
+copy, or persist it locally when explicitly requested; use
+`arbiter artifact save <url> <path>` to save the `.eml`.
+
+The export preserves duplicate headers, signatures, line endings, and MIME
+encoding without parsing or reserialization. The SHA-256 identifies the fetched
+bytes; it does not authenticate a sender or prove earlier chain of custody.
+Arbiter does not verify DKIM as part of export. Account/folder/UID identifies
+the source at fetch time, not a durable identifier across mailbox UIDVALIDITY
+changes. Parsed headers from `get_message` are not a substitute for raw export.
+
 ## Safe Error Context
 
 Classified command failures include a safe `stage`, tagged `imap_status` when

@@ -34,6 +34,7 @@ from .policy import (
 CHECK_OPERATION_POLICY_FIELDS = {
     "list_messages": "read",
     "get_message": "read",
+    "get_raw_message": "read",
     "get_attachment": "read",
     "get_message_flags": "read",
     "search_messages": "search",
