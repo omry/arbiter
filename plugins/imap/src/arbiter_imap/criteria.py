@@ -11,6 +11,7 @@ from .wire import quote_imap_string, validate_imap_string
 
 SEARCH_FIELDS = {
     "query": "TEXT",
+    "gmail_query": "X-GM-RAW",
     "from_text": "FROM",
     "to_text": "TO",
     "cc_text": "CC",
@@ -48,11 +49,15 @@ def normalize_search(values: Mapping[str, str | None]) -> dict[str, str]:
             raise PluginValidationError("imap", "Invalid IMAP search filter")
         validate_imap_string(value, argument=name)
         try:
-            value.encode("utf-8")
+            encoded = value.encode("utf-8")
         except UnicodeEncodeError:
             raise PluginValidationError(
                 "imap", "IMAP search values must be valid UTF-8"
             ) from None
+        if name == "gmail_query" and len(encoded) > 4096:
+            raise PluginValidationError(
+                "imap", "IMAP gmail_query must not exceed 4096 UTF-8 bytes"
+            )
         if not value.strip():
             raise PluginValidationError(
                 "imap", f"search_messages requires a non-empty {name}"

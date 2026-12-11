@@ -83,6 +83,41 @@ enabled on the session, Arbiter uses UTF-8 quoted strings without CHARSET.
 A server charset rejection returns `unsupported_charset`. Authorization,
 matched counts, truncation, and pagination apply to the complete native query.
 
+### Gmail-native search
+
+For an authenticated Gmail account, pass `gmail_query` to send Gmail's native
+search syntax through `X-GM-RAW`. The server must advertise `X-GM-EXT-1` after
+login; otherwise Arbiter returns `gmail_search_not_supported`. The account's host
+name is not used to guess support. Ordinary `query` remains an IMAP TEXT substring,
+including on Gmail, and never silently becomes a Gmail-language query.
+
+```json
+{"account": "gmail", "folder": "INBOX", "gmail_query": "+Dino from:person@example.com subject:invoice", "limit": 100}
+```
+
+Gmail interprets this string, including its operators, Unicode/case rules and
+word boundaries. Arbiter does not parse it, perform matching, post-filter a page,
+or promise strict parsed-address/entire-field equality from Gmail's `from:` or
+`subject:` operators. See [Google's IMAP extension](https://developers.google.com/workspace/gmail/imap/imap-extensions)
+and [Gmail search operators](https://support.google.com/mail/answer/7190?hl=en).
+This client path does not depend on a Dovecot plugin or an index-format change.
+
+`gmail_query` accepts at most 4,096 UTF-8 bytes, rejects control characters and
+preserves the supplied string, including whitespace. It is framed as one IMAP
+string/literal and may be combined with ordinary typed filters using AND. Existing
+account/folder policy and read-only folder selection still apply; Arbiter does
+not fan out to other folders based on text inside the query. Unsupported or
+rejected queries fail explicitly; there is no substring fallback.
+
+Authentication uses the account's existing IMAP setup. This feature does not add
+OAuth/token management or change credentials/TLS. Gmail's search capability alone
+does not imply pagination support: the first page retains complete matched counts
+within the configured upstream response-byte budget, and nonzero offsets still
+require the pagination extensions below. A Gmail query does not create a standing
+search subscription.
+
+### Result windows
+
 Message list and search accept `limit` (1–100, default 20) and `offset`
 (nonnegative, default 0). Both use descending UID order. For example,
 `limit: 100, offset: 200` requests the third 100-message window directly.

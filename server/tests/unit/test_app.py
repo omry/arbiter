@@ -570,6 +570,7 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
                 "body": None,
                 "since": None,
                 "before": None,
+                "gmail_query": None,
             },
         ),
         (
@@ -1311,7 +1312,12 @@ def test_imap_artifact_operations_require_artifact_store(operation: str) -> None
 
 
 @pytest.mark.parametrize(
-    "criteria", [{"query": "invoice"}, {"subject": "invoice", "since": "2026-01-01"}]
+    "criteria",
+    [
+        {"query": "invoice"},
+        {"subject": "invoice", "since": "2026-01-01"},
+        {"gmail_query": "+Dino"},
+    ],
 )
 def test_search_messages_requires_policy_permission(criteria) -> None:
     runtime = _imap_runtime(
@@ -1923,3 +1929,19 @@ def test_field_only_search_forwards_all_native_filters_and_pagination() -> None:
     assert result["query"] is None
     assert all(result[key] == value for key, value in filters.items())
     assert result["matched_count"] == 1 and result["messages"] == []
+
+
+def test_gmail_only_search_forwards_native_query_and_echoes_selected_mode() -> None:
+    factory = RecordingIMAPClientFactory()
+    runtime = _imap_runtime(imap_client_factory=factory)
+    result = runtime.search_messages(account="personal", gmail_query="+Dino", limit=1)
+    assert factory.clients[0].search_calls == [
+        {
+            "folder": "INBOX",
+            "query": None,
+            "limit": 1,
+            "offset": 0,
+            "gmail_query": "+Dino",
+        }
+    ]
+    assert result["gmail_query"] == "+Dino"

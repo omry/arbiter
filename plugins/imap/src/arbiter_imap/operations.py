@@ -184,6 +184,18 @@ class SearchMessagesInput:
         },
     )
 
+    gmail_query: str | None = field(
+        default=None,
+        metadata={
+            "description": (
+                "Optional Gmail search syntax sent verbatim through X-GM-RAW. "
+                "Requires upstream X-GM-EXT-1; at most 4096 UTF-8 bytes. "
+                "Combines with other filters using AND within the selected folder. "
+                "Gmail defines word/field semantics; no local matching or fallback."
+            ),
+        },
+    )
+
 
 @dataclass(frozen=True)
 class MoveMessageInput:
@@ -420,7 +432,8 @@ IMAP_OPERATION_DESCRIPTORS = (
     OperationDescriptor(
         name="search_messages",
         description=(
-            "Search messages in a configured IMAP folder using an IMAP TEXT query."
+            "Search messages in a configured IMAP folder using native IMAP filters "
+            "or optional Gmail-native search syntax."
         ),
         input_schema=SearchMessagesInput,
     ),

@@ -118,6 +118,7 @@ class IMAPClientProtocol(Protocol):
         body: str | None = None,
         since: str | None = None,
         before: str | None = None,
+        gmail_query: str | None = None,
     ) -> IMAPMessagePage: ...
 
     def move_message(
@@ -260,6 +261,7 @@ IMAP_OPERATION_ARGUMENTS: Mapping[str, tuple[_OperationArgumentSpec, ...]] = {
         ("body", None),
         ("since", None),
         ("before", None),
+        ("gmail_query", None),
     ),
     "search_folders": ("account", "query", "root", ("recursive", True)),
     "move_message": ("account", "message_id", "destination_folder", "folder"),
@@ -636,6 +638,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         body: str | None = None,
         since: str | None = None,
         before: str | None = None,
+        gmail_query: str | None = None,
     ) -> dict[str, object]:
         imap_config, folder_resolution = self._resolve_context(
             "search_messages", account, folder
@@ -658,6 +661,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 "body": body,
                 "since": since,
                 "before": before,
+                "gmail_query": gmail_query,
             }
         )
 
@@ -673,6 +677,11 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             body=values.get("body"),
             since=values.get("since"),
             before=values.get("before"),
+            **(
+                {"gmail_query": values["gmail_query"]}
+                if "gmail_query" in values
+                else {}
+            ),
             limit=normalized_limit,
             offset=normalized_offset,
         )

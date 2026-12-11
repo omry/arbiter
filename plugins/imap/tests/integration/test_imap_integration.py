@@ -152,6 +152,7 @@ class _LocalIMAPServerRunner:
         search_ok: bool = True,
         support_move: bool = True,
         support_partial_search: bool = False,
+        support_gmail_search: bool = False,
         non_message_literal: bool = False,
         selectable_mailboxes: set[str] | None = None,
         search_uids: tuple[str, ...] = ("40", "41", "42"),
@@ -168,6 +169,7 @@ class _LocalIMAPServerRunner:
         self.search_ok = search_ok
         self.support_move = support_move
         self.support_partial_search = support_partial_search
+        self.support_gmail_search = support_gmail_search
         self.logged_in = False
         self.non_message_literal = non_message_literal
         self.selectable_mailboxes = selectable_mailboxes or {"INBOX", "Archive"}
@@ -271,6 +273,13 @@ class _LocalIMAPServerRunner:
             self.logged_in = True
             return f"{tag} OK LOGIN completed\r\n".encode()
         if command == "CAPABILITY":
+            if self.support_gmail_search and self.logged_in:
+                caps = "IMAP4rev1 X-GM-EXT-1"
+                if self.support_partial_search:
+                    caps += " ESEARCH SEARCHRES CONTEXT=SEARCH"
+                return (
+                    f"* CAPABILITY {caps}\r\n{tag} OK CAPABILITY completed\r\n".encode()
+                )
             if self.support_partial_search and self.logged_in:
                 return (
                     b"* CAPABILITY IMAP4rev1 ESEARCH SEARCHRES CONTEXT=SEARCH\r\n"
@@ -418,6 +427,7 @@ def imap_server_factory(
         search_ok: bool = True,
         support_move: bool = True,
         support_partial_search: bool = False,
+        support_gmail_search: bool = False,
         non_message_literal: bool = False,
         selectable_mailboxes: set[str] | None = None,
         search_uids: tuple[str, ...] = ("40", "41", "42"),
@@ -429,6 +439,7 @@ def imap_server_factory(
             search_ok=search_ok,
             support_move=support_move,
             support_partial_search=support_partial_search,
+            support_gmail_search=support_gmail_search,
             non_message_literal=non_message_literal,
             selectable_mailboxes=selectable_mailboxes,
             search_uids=search_uids,
@@ -1526,3 +1537,89 @@ def test_native_rejection_before_second_search_literal_does_not_leak_it_to_logou
     assert server.stop.search_literals == ["José".encode()]
     assert any(command.endswith(" LOGOUT") for command in server.commands)
     assert not any("מסך" in command for command in server.commands)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "+Dino",
+        "has:attachment in:unread",
+        "from:person@example.com subject:(invoice OR receipt)",
+    ],
+)
+def test_gmail_native_search_uses_post_login_capability_and_truthful_count(
+    imap_server_factory, query
+):
+    server = imap_server_factory(support_gmail_search=True)
+    page = _client(server).search_messages(folder="INBOX", gmail_query=query, limit=2)
+    assert [m.uid for m in page.messages] == ["42", "41"]
+    assert page.matched_count == 3
+    assert not page.pagination_supported
+    assert sum("CAPABILITY" in c for c in server.commands) == 2
+    searches = [c for c in server.commands if "UID SEARCH" in c]
+    assert len(searches) == 1 and "X-GM-RAW" in searches[0]
+    assert "RETURN" not in searches[0] and "TEXT" not in searches[0]
+    assert any('EXAMINE "INBOX"' in c for c in server.commands)
+
+
+def test_gmail_unicode_and_native_filter_share_real_literal_framing(
+    imap_server_factory,
+):
+    server = imap_server_factory(support_gmail_search=True)
+    query = "subject:מסך +Dino"
+    page = _client(server).search_messages(
+        folder="INBOX", gmail_query=query, from_text="José", limit=1
+    )
+    runner = server.stop
+    assert isinstance(runner, _LocalIMAPServerRunner)
+    assert runner.search_literals == ["José".encode(), query.encode()]
+    assert page.matched_count == 3 and page.messages[0].uid == "42"
+    assert any("UID SEARCH CHARSET UTF-8 FROM {5}" in c for c in server.commands)
+
+
+def test_gmail_query_rejection_never_falls_back_to_substring(imap_server_factory):
+    server = imap_server_factory(support_gmail_search=True, search_ok=False)
+    with pytest.raises(OperationError) as caught:
+        _client(server).search_messages(
+            folder="INBOX", gmail_query="private-query", limit=1
+        )
+    assert caught.value.domain_code == "command_rejected"
+    assert "private-query" not in str(caught.value.to_dict())
+    assert len([c for c in server.commands if "UID SEARCH" in c]) == 1
+    assert not any("UID FETCH" in c for c in server.commands)
+
+
+def test_non_gmail_server_rejects_explicit_gmail_query_before_selection(
+    imap_server_factory,
+):
+    server = imap_server_factory()
+    with pytest.raises(OperationError) as caught:
+        _client(server).search_messages(folder="INBOX", gmail_query="+Dino", limit=1)
+    assert caught.value.domain_code == "gmail_search_not_supported"
+    assert not any("EXAMINE" in c or "UID SEARCH" in c for c in server.commands)
+
+
+def test_gmail_raw_search_uses_real_partial_extension_only_when_advertised(
+    imap_server_factory,
+):
+    server = imap_server_factory(support_gmail_search=True, support_partial_search=True)
+    page = _client(server).search_messages(
+        folder="INBOX", gmail_query="+Dino", limit=1, offset=1
+    )
+    assert [m.uid for m in page.messages] == ["41"]
+    assert page.matched_count == 3 and page.pagination_supported
+    searches = [c for c in server.commands if "UID SEARCH" in c]
+    assert len(searches) == 2 and 'RETURN (SAVE COUNT) X-GM-RAW "+Dino"' in searches[0]
+    assert searches[1].endswith("RETURN (COUNT PARTIAL 2:2) UID $")
+
+
+def test_gmail_native_search_retains_upstream_response_byte_budget(imap_server_factory):
+    server = imap_server_factory(
+        support_gmail_search=True, search_uids=tuple(str(uid) for uid in range(1, 151))
+    )
+    client = _client(server)
+    client._config.limits.upstream_server.max_response_bytes = 200
+    with pytest.raises(OperationError) as caught:
+        client.search_messages(folder="INBOX", gmail_query="+Dino", limit=1)
+    assert caught.value.domain_code == "response_too_large"
+    assert not any("UID FETCH" in c for c in server.commands)

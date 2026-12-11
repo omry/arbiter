@@ -6,14 +6,14 @@ from typing import Any
 import pytest
 
 from arbiter_imap import IMAPRuntime, IMAPServicePlugin
-from arbiter_imap.client import IMAPClient
+from arbiter_imap.client import IMAPClient, IMAPMessagePage
 from arbiter_imap.config import (
     IMAPAccessPolicyConfig,
     IMAPConfig,
     IMAPFolderAccessConfig,
     IMAPFolderAccessRuleConfig,
 )
-from arbiter_server.errors import PluginValidationError
+from arbiter_server.errors import OperationError, PluginValidationError
 from arbiter_server.services import RuntimeRegistry, ServicePluginContext
 
 
@@ -304,7 +304,8 @@ def test_multiple_unicode_fields_in_utf8_mode_use_quoted_values_without_charset(
 
 
 @pytest.mark.parametrize(
-    "field", ["query", "from_text", "to_text", "cc_text", "subject", "body"]
+    "field",
+    ["query", "gmail_query", "from_text", "to_text", "cc_text", "subject", "body"],
 )
 @pytest.mark.parametrize(
     "value", [INJECTION, "", "  ", "bad\x00value", "bad\ud800value"]
@@ -343,3 +344,193 @@ def test_date_only_search_is_valid_and_uses_internal_date_criteria(monkeypatch):
         folder="INBOX", since="2026-01-01", before="2027-01-01", limit=1
     )
     assert server.wire[1] == b"A1 UID SEARCH SINCE 01-Jan-2026 BEFORE 01-Jan-2027\r\n"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "+Dino",
+        "from:person@example.com subject:(invoice OR receipt)",
+        "has:attachment in:unread",
+        'subject:"quoted value" \\folder',
+    ],
+)
+def test_gmail_query_uses_one_native_argument_without_local_parsing(monkeypatch, query):
+    from arbiter_imap.wire import quote_imap_string
+
+    client, server = wire_client(monkeypatch)
+    server.capabilities = ("IMAP4REV1", "X-GM-EXT-1")
+    client.search_messages(folder="INBOX", gmail_query=query, limit=1)
+    assert server.wire == [
+        b'A0 EXAMINE "INBOX"\r\n',
+        b"A1 UID SEARCH X-GM-RAW "
+        + quote_imap_string(query, argument="gmail_query").encode()
+        + b"\r\n",
+        b"A2 LOGOUT\r\n",
+    ]
+
+
+def test_gmail_query_preserves_whitespace_and_combines_with_native_filters(monkeypatch):
+    client, server = wire_client(monkeypatch)
+    server.capabilities = ("X-GM-EXT-1",)
+    client.search_messages(
+        folder="INBOX",
+        gmail_query=" +Dino ",
+        query="invoice",
+        subject="receipt",
+        limit=1,
+    )
+    assert (
+        server.wire[1]
+        == b'A1 UID SEARCH TEXT "invoice" SUBJECT "receipt" X-GM-RAW " +Dino "\r\n'
+    )
+
+
+@pytest.mark.parametrize("utf8_enabled", [False, True])
+def test_gmail_unicode_query_uses_existing_utf8_framing(monkeypatch, utf8_enabled):
+    client, server = wire_client(monkeypatch)
+    server.capabilities = ("X-GM-EXT-1",)
+    server.utf8_enabled = utf8_enabled
+    query = "subject:מסך +Dino"
+    client.search_messages(folder="INBOX", gmail_query=query, limit=1)
+    if utf8_enabled:
+        assert server.wire[1] == b'A1 UID SEARCH X-GM-RAW "' + query.encode() + b'"\r\n'
+    else:
+        assert server.wire[1:4] == [
+            b"A1 UID SEARCH CHARSET UTF-8 X-GM-RAW {"
+            + str(len(query.encode())).encode()
+            + b"}\r\n",
+            query.encode(),
+            b"\r\n",
+        ]
+
+
+@pytest.mark.parametrize(
+    "capabilities", [(), ("IMAP4REV1",), ("X-GM-RAW-PROTOTYPE-1",)]
+)
+def test_gmail_query_requires_actual_suite_capability_without_fallback(
+    monkeypatch, capabilities
+):
+    client, server = wire_client(monkeypatch)
+    server.capabilities = capabilities
+    with pytest.raises(OperationError) as caught:
+        client.search_messages(folder="INBOX", gmail_query="private-query", limit=1)
+    assert caught.value.domain_code == "gmail_search_not_supported"
+    assert caught.value.details == {"required_capabilities": ["X-GM-EXT-1"]}
+    assert "private-query" not in str(caught.value.to_dict())
+    assert server.wire == [b"A0 LOGOUT\r\n"]
+
+
+@pytest.mark.parametrize("query", ["x" * 4097, "מסך" * 683])
+def test_gmail_query_size_is_bounded_by_utf8_bytes_before_connection(
+    monkeypatch, query
+):
+    client, server = wire_client(monkeypatch)
+    with pytest.raises(PluginValidationError):
+        client.search_messages(folder="INBOX", gmail_query=query, limit=1)
+    assert server.wire == []
+
+
+def test_gmail_query_at_byte_limit_is_accepted(monkeypatch):
+    client, server = wire_client(monkeypatch)
+    server.capabilities = ("X-GM-EXT-1",)
+    client.search_messages(folder="INBOX", gmail_query="x" * 4096, limit=1)
+    assert b"X-GM-RAW" in server.wire[1]
+
+
+def test_gmail_capability_does_not_change_ordinary_query_semantics(monkeypatch):
+    client, server = wire_client(monkeypatch)
+    server.capabilities = ("X-GM-EXT-1",)
+    client.search_messages(folder="INBOX", query="+Dino", limit=1)
+    assert server.wire[1] == b'A1 UID SEARCH TEXT "+Dino"\r\n'
+
+
+def test_gmail_server_without_partial_extension_rejects_offset_without_search(
+    monkeypatch,
+):
+    client, server = wire_client(monkeypatch)
+    server.capabilities = ("X-GM-EXT-1",)
+    with pytest.raises(OperationError) as caught:
+        client.search_messages(folder="INBOX", gmail_query="+Dino", limit=1, offset=1)
+    assert caught.value.domain_code == "pagination_not_supported"
+    assert not any(b"UID SEARCH" in line for line in server.wire)
+
+
+def test_runtime_schema_forwards_gmail_query_and_preserves_policy_and_counts(
+    monkeypatch,
+):
+    calls: list[dict[str, Any]] = []
+
+    def search(**values):
+        calls.append(values)
+        return IMAPMessagePage([], 7)
+
+    client = IMAPClient(IMAPConfig())
+    monkeypatch.setattr(client, "search_messages", search)
+    runtime = IMAPRuntime(
+        accounts={"primary": IMAPConfig()},
+        policies={
+            "bot": IMAPAccessPolicyConfig(
+                folder_access=IMAPFolderAccessConfig(
+                    rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+                )
+            )
+        },
+        imap_client_factory=lambda config: client,
+    )
+    result = IMAPServicePlugin().invoke_operation(
+        "search_messages",
+        {"account": "primary", "folder": "INBOX", "gmail_query": "+Dino", "limit": 2},
+        ServicePluginContext(runtimes=RuntimeRegistry({"imap": runtime})),
+    )
+    assert calls[0]["gmail_query"] == "+Dino"
+    assert isinstance(result, dict)
+    assert result["gmail_query"] == "+Dino"
+    assert result["matched_count"] == 7 and result["truncated"] is True
+    assert result["pagination_supported"] is False
+
+
+@pytest.mark.parametrize("query", [INJECTION, "", " ", "bad\ud800value", "x" * 4097])
+def test_runtime_gmail_validation_precedes_client_creation(query):
+    def forbidden(config):
+        raise AssertionError("invalid arguments must not create a client")
+
+    runtime = IMAPRuntime(
+        accounts={"primary": IMAPConfig()},
+        policies={
+            "bot": IMAPAccessPolicyConfig(
+                folder_access=IMAPFolderAccessConfig(
+                    rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+                )
+            )
+        },
+        imap_client_factory=forbidden,
+    )
+    with pytest.raises(PluginValidationError):
+        runtime.search_messages(account="primary", folder="INBOX", gmail_query=query)
+
+
+def test_gmail_native_syntax_cannot_bypass_folder_policy():
+    from arbiter_server.errors import PluginPolicyError
+
+    def forbidden(config):
+        raise AssertionError("denied folder must not create a client")
+
+    runtime = IMAPRuntime(
+        accounts={"primary": IMAPConfig()},
+        policies={
+            "bot": IMAPAccessPolicyConfig(
+                folder_access=IMAPFolderAccessConfig(
+                    rules=[
+                        IMAPFolderAccessRuleConfig(deny_glob="*"),
+                        IMAPFolderAccessRuleConfig(allow_exact="INBOX"),
+                    ]
+                )
+            )
+        },
+        imap_client_factory=forbidden,
+    )
+    with pytest.raises(PluginPolicyError):
+        runtime.search_messages(
+            account="primary", folder="Private", gmail_query="in:anywhere +Dino"
+        )

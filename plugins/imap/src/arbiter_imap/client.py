@@ -211,6 +211,7 @@ class IMAPClient:
         body: str | None = None,
         since: str | None = None,
         before: str | None = None,
+        gmail_query: str | None = None,
     ) -> IMAPMessagePage:
         validate_imap_string(folder, argument="folder")
         values = normalize_search(
@@ -223,9 +224,22 @@ class IMAPClient:
                 "body": body,
                 "since": since,
                 "before": before,
+                "gmail_query": gmail_query,
             }
         )
         with self._session() as server:
+            if "gmail_query" in values and "X-GM-EXT-1" not in getattr(
+                server, "capabilities", ()
+            ):
+                raise OperationError(
+                    "upstream_rejected",
+                    "The upstream IMAP server does not support Gmail-native search.",
+                    plugin="imap",
+                    domain_code="gmail_search_not_supported",
+                    details={"required_capabilities": ["X-GM-EXT-1"]},
+                    transient="no",
+                    replay="safe",
+                )
             self._select_folder(server, folder, readonly=True)
             criteria = search_criteria(
                 values, utf8_enabled=getattr(server, "utf8_enabled", False)
