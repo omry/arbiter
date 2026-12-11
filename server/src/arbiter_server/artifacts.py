@@ -17,7 +17,7 @@ import time
 from urllib.parse import quote
 
 from .storage import ensure_private_dir, plugin_data_dir
-from .errors import OperationError
+from .errors import OperationError, Replay
 from .limits import (
     DEFAULT_MAX_ARTIFACT_BYTES,
     DEFAULT_MAX_ARTIFACT_COUNT,
@@ -148,6 +148,55 @@ class PluginArtifactStore:
             content_type=content_type,
             source=source,
         )
+
+    def deliver(
+        self,
+        *,
+        content: bytes,
+        filename: str | None,
+        content_type: str,
+        source: dict[str, object],
+        replay: Replay = "unknown",
+    ) -> dict[str, object]:
+        """Store bytes and return a generic, non-inline operation result."""
+        try:
+            artifact = self.create(
+                content=content,
+                filename=filename,
+                content_type=content_type,
+                source=source,
+            )
+        except OSError:
+            raise OperationError(
+                "plugin_error",
+                "Artifact storage failed.",
+                plugin=self._plugin,
+                domain_code="artifact_storage_failed",
+                transient="unknown",
+                replay=replay,
+            ) from None
+        return {
+            "delivery": "arbiter_artifact",
+            "artifact": {
+                **artifact.to_dict(),
+                "handling": {
+                    "prefer_inline": False,
+                    "execute_locally": True,
+                    "requires_explicit_user_request": True,
+                    "path_interface": "arbiter artifact with-temp <url> -- <argv...{}...>",
+                    "stdin_interface": "arbiter artifact with-stdin <url> -- <argv...>",
+                    "save_interface": "arbiter artifact save <url> <path>",
+                    "save_requires_explicit_user_request": True,
+                    "instructions": (
+                        "Use the one-time URL through an explicit artifact reader. "
+                        "Prefer `arbiter artifact with-temp` for path-based tools or "
+                        "`arbiter artifact with-stdin` for stdin-based tools. Save, "
+                        "copy, or persist the file only when the user explicitly "
+                        "asks; use `arbiter artifact save <url> <path>`."
+                    ),
+                },
+            },
+        }
 
 
 class ArtifactStore:

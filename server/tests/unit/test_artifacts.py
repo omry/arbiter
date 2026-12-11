@@ -17,6 +17,33 @@ from arbiter_server.artifacts import ArtifactConsumed, ArtifactNotFound, Artifac
 from arbiter_server.errors import OperationError
 
 
+@pytest.mark.parametrize("replay", ["unknown", "safe"])
+def test_plugin_delivery_sanitizes_storage_errors(tmp_path, monkeypatch, replay):
+    store = ArtifactStore(root=tmp_path, base_url="https://localhost")
+
+    def fail_create(**kwargs):
+        raise OSError("private storage path and credentials")
+
+    monkeypatch.setattr(store, "create", fail_create)
+    with pytest.raises(OperationError) as caught:
+        store.for_plugin("echo").deliver(
+            content=b"bytes",
+            filename="result.bin",
+            content_type="application/octet-stream",
+            source={},
+            replay=replay,
+        )
+    assert caught.value.to_dict() == {
+        "error": {
+            "code": "plugin_error",
+            "message": "Artifact storage failed.",
+            "plugin": "echo",
+            "domain_code": "artifact_storage_failed",
+            "retry": {"transient": "unknown", "replay": replay},
+        }
+    }
+
+
 def _artifact_id_and_nonce(url: str) -> tuple[str, str]:
     parsed = urlparse(url)
     match = re.fullmatch(r"/_arbiter/artifacts/([^/]+)", parsed.path)

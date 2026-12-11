@@ -110,6 +110,28 @@ At plugin discovery and config registration time, Arbiter rejects plugins whose
 `server_api_version` does not match the loaded server API line. It also rejects
 plugin package versions that are not on that same `major.minor` line.
 
+## Deliver Files As Artifacts
+
+After enforcing the operation's service permissions, return a generic artifact
+result through the plugin-scoped store supplied in runtime dependencies:
+
+```python
+return artifact_store.deliver(
+    content=original_bytes,
+    filename="result.bin",
+    content_type="application/octet-stream",
+    source={"operation": "example:export"},
+)
+```
+
+The server exposes the file in the response's `artifacts` list with a
+`content_url`, size, and SHA-256. File bytes stay out of the operation response,
+including for small files. Delivery uses the existing one-time artifact store,
+expiry, quotas, and explicit artifact readers. Local persistence requires an
+explicit user request. The API reports storage failures without private paths;
+its default replay guidance is `unknown`. A read-only operation can supply
+`replay="safe"` when repeating its entire operation is safe.
+
 ## 2. Define Account And Policy Config
 
 Accounts identify configured service connections. Policies describe what those

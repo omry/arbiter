@@ -70,6 +70,7 @@ def test_operation_schemas_describe_imap_inputs() -> None:
         "list_folders",
         "list_messages",
         "get_message",
+        "get_raw_message",
         "get_attachment",
         "search_messages",
         "move_message",
@@ -85,6 +86,7 @@ def test_operation_schemas_describe_imap_inputs() -> None:
         "list_folders": ["account"],
         "list_messages": ["account"],
         "get_message": ["account", "message_id"],
+        "get_raw_message": ["account", "message_id"],
         "get_attachment": ["account", "message_id", "attachment_id"],
         "search_messages": ["account", "query"],
         "move_message": ["account", "message_id", "destination_folder"],
@@ -688,6 +690,9 @@ def test_runtime_tests_configured_folders_read_only() -> None:
         def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
             raise AssertionError("get_message should not be called")
 
+        def get_raw_message(self, *, folder: str, uid: str) -> bytes:
+            raise AssertionError("get_raw_message should not be called")
+
         def get_attachment(
             self,
             *,
@@ -977,6 +982,9 @@ def test_runtime_live_check_scopes_probe_to_metadata_patterns() -> None:
         def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
             raise AssertionError("get_message should not be called")
 
+        def get_raw_message(self, *, folder: str, uid: str) -> bytes:
+            raise AssertionError("get_raw_message should not be called")
+
         def get_attachment(
             self,
             *,
@@ -1080,6 +1088,9 @@ def test_runtime_skips_folder_probe_when_no_folders_are_configured() -> None:
         def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
             raise AssertionError("get_message should not be called")
 
+        def get_raw_message(self, *, folder: str, uid: str) -> bytes:
+            raise AssertionError("get_raw_message should not be called")
+
         def get_attachment(
             self,
             *,
@@ -1164,6 +1175,9 @@ def test_runtime_sanitizes_byte_authentication_failures() -> None:
 
         def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
             raise AssertionError("get_message should not be called")
+
+        def get_raw_message(self, *, folder: str, uid: str) -> bytes:
+            raise AssertionError("get_raw_message should not be called")
 
         def get_attachment(
             self,
@@ -1857,7 +1871,7 @@ def test_imap_plugin_classifies_attachment_storage_failure_as_plugin_error(
     assert caught.value.to_dict() == {
         "error": {
             "code": "plugin_error",
-            "message": "IMAP artifact storage failed.",
+            "message": "Artifact storage failed.",
             "plugin": "imap",
             "domain_code": "artifact_storage_failed",
             "retry": {"transient": "unknown", "replay": "safe"},

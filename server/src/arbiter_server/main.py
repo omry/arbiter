@@ -1988,6 +1988,9 @@ def _native_artifact_from_descriptor(
         "sha256": sha256,
         "content_url": _native_artifact_content_url(artifact_id, nonce),
     }
+    handling = descriptor.get("handling")
+    if isinstance(handling, Mapping) and handling.get("prefer_inline") is False:
+        return artifact
     inline = _inline_artifact_payload(
         artifact_id,
         nonce,
