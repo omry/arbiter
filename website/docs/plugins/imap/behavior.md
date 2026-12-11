@@ -41,12 +41,41 @@ returned name as `folder`, `destination_folder`, or `root`. Folder list and sear
 
 ## Search and List Performance
 
-Message search sends an IMAP `TEXT` query to the server, allowing it to use its
-own search index. Results remain ordered by descending UID. Non-ASCII TEXT
-queries use a UTF-8 literal and `CHARSET UTF-8`; if UTF8=ACCEPT is already
-enabled on the session, Arbiter uses a UTF-8 quoted string without CHARSET,
-as required by IMAP. A server
-charset rejection returns `unsupported_charset` rather than an encoding error.
+Message search sends typed criteria to the upstream IMAP server, allowing it
+to use its own index. Results remain ordered by descending UID. All supplied
+criteria combine with AND; Arbiter does no local matching or accent folding.
+The values are literal substrings, not an IMAP query language or whole-word /
+exact-field match. Those matching modes are separate from field scoping.
+
+| Input | Native criterion |
+| --- | --- |
+| `query` | `TEXT` (existing behavior) |
+| `from_text` | `FROM` (display name or address) |
+| `to_text` | `TO` (display name or address) |
+| `cc_text` | `CC` (display name or address) |
+| `subject` | `SUBJECT` |
+| `body` | `BODY` |
+| `since` | `SINCE` (inclusive internal calendar date) |
+| `before` | `BEFORE` (exclusive internal calendar date) |
+
+Supply a query or at least one filter. Omit `query` for field-only or date-only
+searches. Provided values must be nonempty and contain no control characters.
+For example, the following finds sender/subject matches in calendar year 2026:
+
+```json
+{"account": "personal", "folder": "Sent", "from_text": "store@example.com", "subject": "invoice", "since": "2026-01-01", "before": "2027-01-01", "limit": 100, "offset": 0}
+```
+
+Dates must be valid `YYYY-MM-DD` values. When both are supplied, `since` must
+precede `before`. These criteria compare IMAP INTERNALDATE's calendar date,
+disregarding time and timezone, not the message's `Date` header. They have no
+timestamp precision and Arbiter performs no client-timezone conversion.
+
+Non-ASCII search terms use UTF-8 synchronizing literals and `CHARSET UTF-8`,
+including multiple literals in a combined search. If UTF8=ACCEPT is already
+enabled on the session, Arbiter uses UTF-8 quoted strings without CHARSET.
+A server charset rejection returns `unsupported_charset`. Authorization,
+matched counts, truncation, and pagination apply to the complete native query.
 
 Message list and search accept `limit` (1–100, default 20) and `offset`
 (nonnegative, default 0). Both use descending UID order. For example,

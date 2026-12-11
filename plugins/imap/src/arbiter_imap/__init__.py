@@ -49,6 +49,7 @@ from .policy import (
 )
 from .errors import imap_operation_error
 from .wire import validate_imap_string
+from .criteria import normalize_search
 from .discovery import public_account_config, public_policy_config
 
 from .runtime_policy import (
@@ -108,9 +109,16 @@ class IMAPClientProtocol(Protocol):
         self,
         *,
         folder: str,
-        query: str,
+        query: str | None = None,
         limit: int,
         offset: int = 0,
+        from_text: str | None = None,
+        to_text: str | None = None,
+        cc_text: str | None = None,
+        subject: str | None = None,
+        body: str | None = None,
+        since: str | None = None,
+        before: str | None = None,
     ) -> IMAPMessagePage: ...
 
     def move_message(
@@ -240,7 +248,20 @@ IMAP_OPERATION_ARGUMENTS: Mapping[str, tuple[_OperationArgumentSpec, ...]] = {
     "get_message": ("account", "message_id", "folder"),
     "get_raw_message": ("account", "message_id", "folder"),
     "get_attachment": ("account", "message_id", "attachment_id", "folder"),
-    "search_messages": ("account", "query", "folder", ("limit", 20), ("offset", 0)),
+    "search_messages": (
+        "account",
+        ("query", None),
+        "folder",
+        ("limit", 20),
+        ("offset", 0),
+        ("from_text", None),
+        ("to_text", None),
+        ("cc_text", None),
+        ("subject", None),
+        ("body", None),
+        ("since", None),
+        ("before", None),
+    ),
     "search_folders": ("account", "query", "root", ("recursive", True), ("limit", 20)),
     "move_message": ("account", "message_id", "destination_folder", "folder"),
     "mark_message_read": ("account", "message_id", "folder", ("read", True)),
@@ -616,10 +637,17 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
     def search_messages(
         self,
         account: str,
-        query: str,
+        query: str | None = None,
         folder: str | None = None,
         limit: int = 20,
         offset: int = 0,
+        from_text: str | None = None,
+        to_text: str | None = None,
+        cc_text: str | None = None,
+        subject: str | None = None,
+        body: str | None = None,
+        since: str | None = None,
+        before: str | None = None,
     ) -> dict[str, object]:
         imap_config, folder_resolution = self._resolve_context(
             "search_messages", account, folder
@@ -632,25 +660,39 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             folder_resolution.policy.search,
         )
 
-        validate_imap_string(query, argument="query")
-        normalized_query = query.strip()
-        if not normalized_query:
-            raise PluginValidationError(
-                "imap", "search_messages requires a non-empty query"
-            )
+        values = normalize_search(
+            {
+                "query": query,
+                "from_text": from_text,
+                "to_text": to_text,
+                "cc_text": cc_text,
+                "subject": subject,
+                "body": body,
+                "since": since,
+                "before": before,
+            }
+        )
 
         normalized_limit = self._normalize_limit(limit)
         normalized_offset = self._normalize_offset(offset)
         page = self._make_client(imap_config).search_messages(
             folder=folder_resolution.name,
-            query=normalized_query,
+            query=values.get("query"),
+            from_text=values.get("from_text"),
+            to_text=values.get("to_text"),
+            cc_text=values.get("cc_text"),
+            subject=values.get("subject"),
+            body=values.get("body"),
+            since=values.get("since"),
+            before=values.get("before"),
             limit=normalized_limit,
             offset=normalized_offset,
         )
         return {
             "account": account,
             "folder": folder_resolution.name,
-            "query": normalized_query,
+            "query": values.get("query"),
+            **{name: value for name, value in values.items() if name != "query"},
             "limit": normalized_limit,
             "offset": normalized_offset,
             "pagination_supported": page.pagination_supported,

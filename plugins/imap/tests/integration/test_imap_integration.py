@@ -10,6 +10,7 @@ import imaplib
 import re
 import socket
 import threading
+from typing import Any
 
 import pytest
 
@@ -161,6 +162,7 @@ class _LocalIMAPServerRunner:
         self.port = port
         self.commands: list[str] = []
         self.search_literals: list[bytes] = []
+        self.search_tails: list[bytes] = []
         self.charset_rejection: str | None = None
         self.login_ok = login_ok
         self.search_ok = search_ok
@@ -228,16 +230,28 @@ class _LocalIMAPServerRunner:
             self.commands.append(line)
             tag, command, rest = self._split_command(line)
             literal = re.search(r" \{([0-9]+)\}$", rest)
-            if command == "UID" and rest.startswith("SEARCH") and literal:
+            rejected = False
+            while command == "UID" and rest.startswith("SEARCH") and literal:
                 if self.charset_rejection is not None:
                     connection.sendall(
                         f"{tag} {self.charset_rejection} [BADCHARSET (US-ASCII)] unsupported charset private-query\r\n".encode()
                     )
-                    continue
+                    rejected = True
+                    break
                 connection.sendall(b"+ send literal\r\n")
                 content = reader.read(int(literal[1]))
-                assert reader.readline() == b"\r\n"
+                tail = reader.readline()
+                assert tail.endswith(b"\r\n")
                 self.search_literals.append(content)
+                self.search_tails.append(tail)
+                rest = (
+                    rest[: literal.start()]
+                    + ' "<literal>"'
+                    + tail.decode("ascii").rstrip("\r\n")
+                )
+                literal = re.search(r" \{([0-9]+)\}$", rest)
+            if rejected:
+                continue
             response = self._response(tag, command, rest)
             connection.sendall(response)
             if command == "LOGOUT":
@@ -1387,3 +1401,77 @@ def test_native_offset_window_recounts_full_response_after_expunge(
     assert searches[1].endswith("UID SEARCH RETURN (COUNT PARTIAL 61:80) UID $")
     assert searches[2].endswith("UID SEARCH RETURN (COUNT) UID $")
     assert searches[3].endswith("UID SEARCH RETURN (COUNT PARTIAL 60:79) UID $")
+
+
+@pytest.mark.parametrize(
+    "field,key",
+    [
+        ("from_text", "FROM"),
+        ("to_text", "TO"),
+        ("cc_text", "CC"),
+        ("subject", "SUBJECT"),
+        ("body", "BODY"),
+    ],
+)
+@pytest.mark.parametrize("partial", [False, True])
+def test_native_field_search_uses_only_requested_scope(
+    imap_server_factory, field, key, partial
+):
+    server = imap_server_factory(support_partial_search=partial, search_uids=("42",))
+    arguments: dict[str, Any] = {"folder": "INBOX", "limit": 20, field: "invoice"}
+    page = _client(server).search_messages(**arguments)
+    searches = [command for command in server.commands if "UID SEARCH" in command]
+    assert searches[0].endswith(f'{key} "invoice"')
+    assert " TEXT " not in searches[0]
+    # The server's selected UID is authoritative; Arbiter does no local matching.
+    assert [message.uid for message in page.messages] == ["42"]
+    assert page.matched_count == 1 and page.pagination_supported is partial
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_native_unicode_combined_filters_preserve_each_literal_and_date_tail(
+    imap_server_factory, partial
+):
+    server = imap_server_factory(support_partial_search=partial, search_uids=("42",))
+    page = _client(server).search_messages(
+        folder="INBOX",
+        query="מסך",
+        from_text="José",
+        subject='חשבונית "\\end',
+        since="2026-01-01",
+        before="2027-01-01",
+        limit=20,
+    )
+    assert [message.uid for message in page.messages] == ["42"]
+    assert server.stop.search_literals == [
+        "מסך".encode(),
+        "José".encode(),
+        'חשבונית "\\end'.encode(),
+    ]
+    tails = server.stop.search_tails
+    assert tails[0].startswith(b" FROM {") and tails[1].startswith(b" SUBJECT {")
+    assert tails[2] == b" SINCE 01-Jan-2026 BEFORE 01-Jan-2027\r\n"
+    searches = [command for command in server.commands if "UID SEARCH" in command]
+    assert "CHARSET UTF-8 TEXT {" in searches[0]
+    assert len(searches) == (2 if partial else 1)
+
+
+def test_native_rejection_before_second_search_literal_does_not_leak_it_to_logout(
+    imap_server_factory,
+):
+    server = imap_server_factory()
+
+    class RejectAfterFirst(list):
+        def append(self, value):
+            super().append(value)
+            server.stop.charset_rejection = "NO"
+
+    server.stop.search_literals = RejectAfterFirst()
+    with pytest.raises(IMAPOperationError) as caught:
+        _client(server).search_messages(
+            folder="INBOX", from_text="José", subject="מסך", limit=1
+        )
+    assert caught.value.domain_code == "unsupported_charset"
+    assert server.stop.search_literals == ["José".encode()]
+    assert any(command.endswith(" LOGOUT") for command in server.commands)
+    assert not any("מסך" in command for command in server.commands)
