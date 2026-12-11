@@ -56,9 +56,22 @@ class ListMessagesInput:
     limit: int = field(
         default=20,
         metadata={
-            "description": "Maximum messages to return (at most 100). Results include matched_count and truncated; pagination is unavailable.",
+            "description": "Maximum messages to return (at most 100). Results include matched_count, truncated, and pagination_supported.",
             "minimum": 1,
             "maximum": 100,
+        },
+    )
+
+    offset: int = field(
+        default=0,
+        metadata={
+            "description": (
+                "Number of matches to skip in descending UID order. Nonzero offsets "
+                "require upstream ESEARCH, SEARCHRES, and CONTEXT=SEARCH support. "
+                "Each call uses live results; mailbox changes can shift offsets."
+            ),
+            "minimum": 0,
+            "maximum": 4294967295,
         },
     )
 
@@ -121,9 +134,22 @@ class SearchMessagesInput:
     limit: int = field(
         default=20,
         metadata={
-            "description": "Maximum messages to return (at most 100). Results include matched_count and truncated; pagination is unavailable.",
+            "description": "Maximum messages to return (at most 100). Results include matched_count, truncated, and pagination_supported.",
             "minimum": 1,
             "maximum": 100,
+        },
+    )
+
+    offset: int = field(
+        default=0,
+        metadata={
+            "description": (
+                "Number of matches to skip in descending UID order. Nonzero offsets "
+                "require upstream ESEARCH, SEARCHRES, and CONTEXT=SEARCH support. "
+                "Each call uses live results; mailbox changes can shift offsets."
+            ),
+            "minimum": 0,
+            "maximum": 4294967295,
         },
     )
 
