@@ -88,7 +88,9 @@ class IMAPClientProtocol(Protocol):
 
     def list_folders(self) -> list[IMAPMailbox]: ...
 
-    def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage: ...
+    def list_messages(
+        self, *, folder: str, limit: int, offset: int = 0
+    ) -> IMAPMessagePage: ...
 
     def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage: ...
 
@@ -108,6 +110,7 @@ class IMAPClientProtocol(Protocol):
         folder: str,
         query: str,
         limit: int,
+        offset: int = 0,
     ) -> IMAPMessagePage: ...
 
     def move_message(
@@ -232,12 +235,12 @@ _OperationArgumentSpec = str | tuple[str, object]
 
 
 IMAP_OPERATION_ARGUMENTS: Mapping[str, tuple[_OperationArgumentSpec, ...]] = {
-    "list_messages": ("account", "folder", ("limit", 20)),
+    "list_messages": ("account", "folder", ("limit", 20), ("offset", 0)),
     "list_folders": ("account", "root", ("recursive", False), ("limit", 50)),
     "get_message": ("account", "message_id", "folder"),
     "get_raw_message": ("account", "message_id", "folder"),
     "get_attachment": ("account", "message_id", "attachment_id", "folder"),
-    "search_messages": ("account", "query", "folder", ("limit", 20)),
+    "search_messages": ("account", "query", "folder", ("limit", 20), ("offset", 0)),
     "search_folders": ("account", "query", "root", ("recursive", True), ("limit", 20)),
     "move_message": ("account", "message_id", "destination_folder", "folder"),
     "mark_message_read": ("account", "message_id", "folder", ("read", True)),
@@ -413,6 +416,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         account: str,
         folder: str | None = None,
         limit: int = 20,
+        offset: int = 0,
     ) -> dict[str, object]:
         imap_config, folder_resolution = self._resolve_context(
             "list_messages", account, folder
@@ -426,16 +430,20 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         )
 
         normalized_limit = self._normalize_limit(limit)
+        normalized_offset = self._normalize_offset(offset)
         page = self._make_client(imap_config).list_messages(
             folder=folder_resolution.name,
             limit=normalized_limit,
+            offset=normalized_offset,
         )
         return {
             "account": account,
             "folder": folder_resolution.name,
             "limit": normalized_limit,
+            "offset": normalized_offset,
+            "pagination_supported": page.pagination_supported,
             "matched_count": page.matched_count,
-            "truncated": page.matched_count > normalized_limit,
+            "truncated": page.matched_count > normalized_offset + normalized_limit,
             "messages": [
                 self._message_to_dict(
                     message, folder_resolution.policy, include_body=False
@@ -611,6 +619,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         query: str,
         folder: str | None = None,
         limit: int = 20,
+        offset: int = 0,
     ) -> dict[str, object]:
         imap_config, folder_resolution = self._resolve_context(
             "search_messages", account, folder
@@ -631,18 +640,22 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             )
 
         normalized_limit = self._normalize_limit(limit)
+        normalized_offset = self._normalize_offset(offset)
         page = self._make_client(imap_config).search_messages(
             folder=folder_resolution.name,
             query=normalized_query,
             limit=normalized_limit,
+            offset=normalized_offset,
         )
         return {
             "account": account,
             "folder": folder_resolution.name,
             "query": normalized_query,
             "limit": normalized_limit,
+            "offset": normalized_offset,
+            "pagination_supported": page.pagination_supported,
             "matched_count": page.matched_count,
-            "truncated": page.matched_count > normalized_limit,
+            "truncated": page.matched_count > normalized_offset + normalized_limit,
             "messages": [
                 self._message_to_dict(
                     message, folder_resolution.policy, include_body=False
@@ -1287,6 +1300,17 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 "imap", "IMAP message limit must be at most 100"
             )
         return limit
+
+    def _normalize_offset(self, offset: int) -> int:
+        if (
+            isinstance(offset, bool)
+            or not isinstance(offset, int)
+            or not 0 <= offset <= 4294967295
+        ):
+            raise PluginValidationError(
+                "imap", "IMAP result offset must be an integer from 0 to 4294967295"
+            )
+        return offset
 
     def _normalize_folder_limit(self, limit: int) -> int:
         if limit < 1:

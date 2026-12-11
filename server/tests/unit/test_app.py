@@ -155,9 +155,13 @@ class FakeIMAPClient:
             )
         ]
 
-    def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage:
-        self.list_calls.append({"folder": folder, "limit": limit})
-        return IMAPMessagePage(self.messages[:limit], len(self.messages))
+    def list_messages(
+        self, *, folder: str, limit: int, offset: int = 0
+    ) -> IMAPMessagePage:
+        self.list_calls.append({"folder": folder, "limit": limit, "offset": offset})
+        return IMAPMessagePage(
+            self.messages[offset : offset + limit], len(self.messages), True
+        )
 
     def list_folders(self) -> list[IMAPMailbox]:
         return [
@@ -195,10 +199,14 @@ class FakeIMAPClient:
         )
 
     def search_messages(
-        self, *, folder: str, query: str, limit: int
+        self, *, folder: str, query: str, limit: int, offset: int = 0
     ) -> IMAPMessagePage:
-        self.search_calls.append({"folder": folder, "query": query, "limit": limit})
-        return IMAPMessagePage(self.messages[:limit], len(self.messages))
+        self.search_calls.append(
+            {"folder": folder, "query": query, "limit": limit, "offset": offset}
+        )
+        return IMAPMessagePage(
+            self.messages[offset : offset + limit], len(self.messages), True
+        )
 
     def move_message(
         self, *, source_folder: str, uid: str, destination_folder: str
@@ -485,6 +493,7 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
                 "account": "personal",
                 "folder": None,
                 "limit": 20,
+                "offset": 0,
             },
         ),
         (
@@ -542,6 +551,7 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
                 "query": "invoice",
                 "folder": None,
                 "limit": 20,
+                "offset": 0,
             },
         ),
         (
@@ -1061,7 +1071,9 @@ def test_list_messages_uses_account_policy_and_folder_config() -> None:
             ],
         }
     ]
-    assert factory.clients[0].list_calls == [{"folder": "INBOX", "limit": 1}]
+    assert factory.clients[0].list_calls == [
+        {"folder": "INBOX", "limit": 1, "offset": 0}
+    ]
 
 
 def test_list_folders_browses_configured_folders_without_imap_client() -> None:
@@ -1837,4 +1849,37 @@ def test_append_sent_message_requires_folder_append_policy() -> None:
             folder="Sent",
             message_bytes=b"Subject: Hello\r\n\r\nBody",
         )
+    assert factory.clients == []
+
+
+@pytest.mark.parametrize("operation", ["list_messages", "search_messages"])
+def test_imap_result_offset_is_forwarded_and_reports_page_end(operation) -> None:
+    factory = RecordingIMAPClientFactory()
+    runtime = _imap_runtime(imap_client_factory=factory)
+    arguments = {"account": "personal", "limit": 1, "offset": 1}
+    if operation == "search_messages":
+        arguments["query"] = "invoice"
+    result = getattr(runtime, operation)(**arguments)
+    assert result["offset"] == 1 and result["pagination_supported"] is True
+    assert result["matched_count"] == 1 and result["truncated"] is False
+    assert result["messages"] == []
+    calls = getattr(
+        factory.clients[0],
+        "list_calls" if operation == "list_messages" else "search_calls",
+    )
+    assert calls[0]["offset"] == 1
+
+
+@pytest.mark.parametrize("operation", ["list_messages", "search_messages"])
+@pytest.mark.parametrize("offset", [-1, 4294967296, True, 1.5, "1"])
+def test_invalid_imap_result_offset_does_not_contact_upstream(
+    operation, offset
+) -> None:
+    factory = RecordingIMAPClientFactory()
+    runtime = _imap_runtime(imap_client_factory=factory)
+    arguments = {"account": "personal", "offset": offset}
+    if operation == "search_messages":
+        arguments["query"] = "invoice"
+    with pytest.raises(ValueError, match="offset"):
+        getattr(runtime, operation)(**arguments)
     assert factory.clients == []

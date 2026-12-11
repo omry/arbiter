@@ -48,23 +48,36 @@ enabled on the session, Arbiter uses a UTF-8 quoted string without CHARSET,
 as required by IMAP. A server
 charset rejection returns `unsupported_charset` rather than an encoding error.
 
-Message list and search responses include `limit`, `matched_count`, and
-`truncated`. The count comes from the successful UID search (or its last
-recount), not a second search or an extra message FETCH. Exactly `limit`
-matches has `truncated: false`; more matches has `truncated: true`. Counts
-reflect that search result, not a durable mailbox snapshot. The maximum
-response remains 100 messages. These fields make the cap visible; they do not
-provide pagination or guarantee exhaustive historical retrieval.
+Message list and search accept `limit` (1–100, default 20) and `offset`
+(nonnegative, default 0). Both use descending UID order. For example,
+`limit: 100, offset: 200` requests the third 100-message window directly.
+Responses include `offset`, `limit`, `matched_count`, `truncated`, and
+`pagination_supported`. `truncated` means more matches follow the requested
+window; increase `offset` by `limit` to continue until it is false.
 
-On servers advertising `ESEARCH`, `SEARCHRES`, and `CONTEXT=SEARCH`, Arbiter
-counts and saves the matches, then requests only the newest UID window needed
-for `limit`. This uses positive result offsets supported by Dovecot 2.3 and
-does not require newer negative-offset partial search. Servers without these
-extensions retain standard UID search; their complete matching UID list must
-fit the transport response limits even when `limit` is small.
+Pagination reflects upstream capabilities. On servers advertising `ESEARCH`,
+`SEARCHRES`, and `CONTEXT=SEARCH`, Arbiter counts and saves the matches within
+that call's connection, then requests the native IMAP `PARTIAL` result window.
+It reports `pagination_supported: true`, including for empty results. This uses
+positive result positions supported by Dovecot 2.3 and does not require newer
+negative-position partial search. Only the requested UID window is downloaded.
+
+Servers without these extensions report `pagination_supported: false` for
+`offset: 0`. They retain standard UID search, whose matching UID list must fit
+the transport response limits. Nonzero offsets fail with
+`pagination_not_supported`; Arbiter does not emulate upstream pagination.
+
+Each call searches current mailbox contents and rechecks account/folder policy.
+There is no cursor, persisted search session, expiration, or snapshot across
+calls. Arrivals, deletions, moves, or a UIDVALIDITY reset can change the matches,
+count, and positions between calls. Traversing a changing mailbox can therefore
+repeat or miss messages; a complete traversal requires an unchanged result set.
+`matched_count` comes from the successful UID search (or its last recount),
+not an extra FETCH, and describes that call's results. It does not establish
+historical completeness.
 
 If concurrent expunges shrink a saved result between requests, Arbiter recounts
-that same result and retries its newest window once. It does not repeat the text
+that same result and retries its requested window once. It does not repeat the text
 query. If the result keeps shrinking, the operation fails instead of returning
 an incomplete window.
 

@@ -13,6 +13,7 @@ import threading
 
 import pytest
 
+from arbiter_server.errors import OperationError
 from arbiter_imap.client import IMAPClient, IMAPOperationError
 from arbiter_imap.config import IMAPConfig, MailTlsMode
 
@@ -301,17 +302,19 @@ class _LocalIMAPServerRunner:
         if subcommand == "SEARCH":
             if not self.search_ok:
                 return f"{tag} NO SEARCH failed\r\n".encode()
-            if args.startswith("RETURN (SAVE COUNT)"):
+            if args.startswith("RETURN (SAVE COUNT)") or args == "RETURN (COUNT) UID $":
                 return (
                     f'* ESEARCH (TAG "{tag}") UID COUNT {len(self.search_uids)}\r\n'
                     f"{tag} OK SEARCH completed\r\n"
                 ).encode()
-            partial = re.fullmatch(r"RETURN \(PARTIAL ([0-9]+):([0-9]+)\) UID \$", args)
+            partial = re.fullmatch(
+                r"RETURN \(COUNT PARTIAL ([0-9]+):([0-9]+)\) UID \$", args
+            )
             if partial:
                 uids = self.search_uids[int(partial[1]) - 1 : int(partial[2])]
                 uid_list = ",".join(uids) or "NIL"
                 return (
-                    f'* ESEARCH (TAG "{tag}") UID PARTIAL ({partial[1]}:{partial[2]} {uid_list})\r\n'
+                    f'* ESEARCH (TAG "{tag}") UID COUNT {len(self.search_uids)} PARTIAL ({partial[1]}:{partial[2]} {uid_list})\r\n'
                     f"{tag} OK SEARCH completed\r\n"
                 ).encode()
             uid_list = " ".join(self.search_uids)
@@ -1104,7 +1107,7 @@ def test_large_search_uses_post_login_partial_results_and_batched_fetches(
     searches = [command for command in server.commands if "UID SEARCH" in command]
     assert len(searches) == 2
     assert "RETURN (SAVE COUNT)" in searches[0]
-    assert searches[1].endswith("UID SEARCH RETURN (PARTIAL 169981:170000) UID $")
+    assert searches[1].endswith("UID SEARCH RETURN (COUNT PARTIAL 169981:170000) UID $")
     assert len([command for command in server.commands if "UID FETCH" in command]) == 2
     assert any(command.endswith('EXAMINE "INBOX"') for command in server.commands)
 
@@ -1196,6 +1199,7 @@ def test_message_page_counts_exact_and_capped_results_without_extra_fetches(
     assert result["matched_count"] == count
     assert result["truncated"] is (count > 100)
     assert result["limit"] == 100
+    assert result["offset"] == 0 and result["pagination_supported"] is partial
     assert len(result["messages"]) == min(count, 100)
     fetched = [command for command in server.commands if "UID FETCH" in command]
     assert len(fetched) == (2 if count else 0)
@@ -1307,3 +1311,79 @@ def test_summary_preserves_quoted_envelope_address_on_real_imap_wire(
     assert not any(
         "BODY.PEEK[]" in command or " STORE " in command for command in server.commands
     )
+
+
+@pytest.mark.parametrize("operation", ["list_messages", "search_messages"])
+@pytest.mark.parametrize(
+    "offset,partial_range",
+    [(0, "148:247"), (100, "48:147"), (200, "1:47"), (247, None), (999, None)],
+)
+def test_native_partial_search_random_access_and_page_boundaries(
+    imap_server_factory, operation, offset, partial_range
+):
+    uids = tuple(str(n * 7) for n in range(1, 248))
+    server = imap_server_factory(support_partial_search=True, search_uids=uids)
+    kwargs = {"folder": "INBOX", "limit": 100, "offset": offset}
+    if operation == "search_messages":
+        kwargs["query"] = "invoice"
+    page = getattr(_client(server), operation)(**kwargs)
+    assert [message.uid for message in page.messages] == list(reversed(uids))[
+        offset : offset + 100
+    ]
+    assert page.matched_count == 247 and page.pagination_supported
+    searches = [command for command in server.commands if "UID SEARCH" in command]
+    assert len(searches) == (2 if partial_range else 1)
+    if partial_range:
+        assert searches[1].endswith(
+            f"UID SEARCH RETURN (COUNT PARTIAL {partial_range}) UID $"
+        )
+    else:
+        assert not any("UID FETCH" in command for command in server.commands)
+
+
+@pytest.mark.parametrize("query", ["invoice", "מסך"])
+def test_unsupported_pagination_does_not_send_query_on_logout(
+    imap_server_factory, query
+):
+    server = imap_server_factory(support_partial_search=False)
+    with pytest.raises(OperationError) as caught:
+        _client(server).search_messages(
+            folder="INBOX", query=query, limit=20, offset=20
+        )
+    assert caught.value.domain_code == "pagination_not_supported"
+    assert not any("SEARCH" in command for command in server.commands)
+    assert server.stop.search_literals == []
+    assert any(command.endswith(" LOGOUT") for command in server.commands)
+
+
+@pytest.mark.parametrize("operation", ["list_messages", "search_messages"])
+def test_native_offset_window_recounts_full_response_after_expunge(
+    imap_server_factory, monkeypatch, operation
+):
+    server = imap_server_factory(
+        support_partial_search=True, search_uids=tuple(str(n) for n in range(1, 101))
+    )
+    original = server.stop._uid_response
+    expunged = False
+
+    def response(tag, rest):
+        nonlocal expunged
+        if "COUNT PARTIAL" in rest and not expunged:
+            server.stop.search_uids = server.stop.search_uids[1:]
+            expunged = True
+        return original(tag, rest)
+
+    monkeypatch.setattr(server.stop, "_uid_response", response)
+    kwargs = {"folder": "INBOX", "limit": 20, "offset": 20}
+    if operation == "search_messages":
+        kwargs["query"] = "invoice"
+    page = getattr(_client(server), operation)(**kwargs)
+    assert [message.uid for message in page.messages] == [
+        str(n) for n in range(80, 60, -1)
+    ]
+    assert page.matched_count == 99
+    searches = [command for command in server.commands if "UID SEARCH" in command]
+    assert len(searches) == 4
+    assert searches[1].endswith("UID SEARCH RETURN (COUNT PARTIAL 61:80) UID $")
+    assert searches[2].endswith("UID SEARCH RETURN (COUNT) UID $")
+    assert searches[3].endswith("UID SEARCH RETURN (COUNT PARTIAL 60:79) UID $")

@@ -16,6 +16,7 @@ _PARTIAL_CAPABILITIES = {"ESEARCH", "SEARCHRES", "CONTEXT=SEARCH"}
 class SearchWindow:
     uids: list[str]
     count: int
+    pagination_supported: bool = False
 
 
 def partial_search_available(server: imaplib.IMAP4) -> bool:
@@ -27,8 +28,10 @@ def latest_search_uids(
     criteria: tuple[str | bytes, ...],
     limit: int,
     expect_ok: Callable[[str, Any, str], None],
+    *,
+    offset: int = 0,
 ) -> SearchWindow:
-    """Count/save matches, then retrieve only the newest requested UID window.
+    """Count/save matches, then retrieve only the requested descending-UID window.
 
     RFC 5267 supports positive result offsets, including on Dovecot 2.3.
     SEARCHRES avoids repeating the text query and keeps the same saved result.
@@ -45,15 +48,26 @@ def latest_search_uids(
         count = int(match[1])
         if count > 4294967295:
             raise ValueError("Invalid ESEARCH count")
-        if not count:
-            return SearchWindow([], 0)
-        start = max(1, count - limit + 1)
-        result_range = f"{start}:{count}"
-        partial = _esearch(server, f"(PARTIAL {result_range})", ("UID", "$"), expect_ok)
-        expected = min(limit, count)
-        uids = _partial_uids(partial, result_range, expected)
-        if len(uids) == expected:
-            return SearchWindow(uids, count)
+        end = count - offset
+        if end <= 0:
+            return SearchWindow([], count, pagination_supported=True)
+        start = max(1, end - limit + 1)
+        result_range = f"{start}:{end}"
+        partial = _esearch(
+            server, f"(COUNT PARTIAL {result_range})", ("UID", "$"), expect_ok
+        )
+        expected = min(limit, end)
+        # Expunges can shift an older window without shortening it. Require
+        # COUNT from this same upstream response to match the positional base.
+        count_match = re.search(rb"(?:^| )COUNT ([0-9]{1,10})(?= |$)", partial)
+        if count_match is None or int(count_match[1]) > 4294967295:
+            raise ValueError("Invalid ESEARCH partial count")
+        payload = (
+            partial[: count_match.start()] + partial[count_match.end() :]
+        ).strip()
+        uids = _partial_uids(payload, result_range, expected)
+        if int(count_match[1]) == count and len(uids) == expected:
+            return SearchWindow(uids, count, pagination_supported=True)
     raise ValueError("IMAP search results changed repeatedly while fetching the window")
 
 

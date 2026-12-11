@@ -92,6 +92,7 @@ class FetchedIMAPMessage:
 class IMAPMessagePage:
     messages: list[FetchedIMAPMessage]
     matched_count: int
+    pagination_supported: bool = False
 
 
 @dataclass
@@ -149,13 +150,17 @@ class IMAPClient:
                 "Invalid IMAP LIST response", details={"stage": "list_folders"}
             ) from exc
 
-    def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage:
+    def list_messages(
+        self, *, folder: str, limit: int, offset: int = 0
+    ) -> IMAPMessagePage:
         validate_imap_string(folder, argument="folder")
         with self._session() as server:
             self._select_folder(server, folder, readonly=True)
-            window = self._latest_uids(server, limit, "ALL")
+            window = self._latest_uids(server, limit, "ALL", offset=offset)
             return IMAPMessagePage(
-                self._fetch_summaries(server, window.uids), window.count
+                self._fetch_summaries(server, window.uids),
+                window.count,
+                window.pagination_supported,
             )
 
     def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
@@ -192,7 +197,7 @@ class IMAPClient:
             return self._fetch_message_bytes(server, uid)
 
     def search_messages(
-        self, *, folder: str, query: str, limit: int
+        self, *, folder: str, query: str, limit: int, offset: int = 0
     ) -> IMAPMessagePage:
         validate_imap_string(folder, argument="folder")
         quoted_query = self._quote_search_text(query)
@@ -209,9 +214,11 @@ class IMAPClient:
                 else:
                     setattr(server, "literal", query.encode("utf-8"))
                     criteria = ("CHARSET", "UTF-8", "TEXT")
-            window = self._latest_uids(server, limit, *criteria)
+            window = self._latest_uids(server, limit, *criteria, offset=offset)
             return IMAPMessagePage(
-                self._fetch_summaries(server, window.uids), window.count
+                self._fetch_summaries(server, window.uids),
+                window.count,
+                window.pagination_supported,
             )
 
     def move_message(
@@ -463,15 +470,32 @@ class IMAPClient:
         server: imaplib.IMAP4 | imaplib.IMAP4_SSL,
         limit: int,
         *criteria: str | bytes,
+        offset: int = 0,
     ) -> SearchWindow:
         if partial_search_available(server):
             try:
-                return latest_search_uids(server, criteria, limit, self._expect_ok)
+                return latest_search_uids(
+                    server, criteria, limit, self._expect_ok, offset=offset
+                )
             except ValueError as exc:
                 raise IMAPOperationError(
                     "Invalid IMAP partial search response",
                     details={"stage": "search_messages"},
                 ) from exc
+        if offset:
+            # No SEARCH will consume a prepared UTF-8 literal on this path.
+            server.literal = None
+            raise OperationError(
+                "upstream_rejected",
+                "The upstream IMAP server does not support result-window pagination.",
+                plugin="imap",
+                domain_code="pagination_not_supported",
+                details={
+                    "required_capabilities": ["ESEARCH", "SEARCHRES", "CONTEXT=SEARCH"]
+                },
+                transient="no",
+                replay="safe",
+            )
         uids = self._search_uids(server, *criteria)
         return SearchWindow(list(reversed(uids))[:limit], len(uids))
 
