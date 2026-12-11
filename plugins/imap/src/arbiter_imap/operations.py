@@ -106,47 +106,14 @@ class GetAttachmentInput:
     )
 
 
-@dataclass(frozen=True)
-class SearchMessagesInput:
-    account: str = field(
-        metadata={"description": "Configured IMAP account name."},
-    )
+@dataclass(frozen=True, kw_only=True)
+class _SearchFiltersInput:
     query: str | None = field(
         default=None,
         metadata={
             "description": "Optional native IMAP TEXT substring. Supply a query or at least one filter. All supplied criteria combine with AND."
         },
     )
-    folder: str | None = field(
-        default=None,
-        metadata={
-            "description": (
-                "Configured IMAP folder name. Defaults to the account default folder."
-            ),
-        },
-    )
-    limit: int = field(
-        default=20,
-        metadata={
-            "description": "Maximum messages to return (at most 100). Results include matched_count, truncated, and pagination_supported.",
-            "minimum": 1,
-            "maximum": 100,
-        },
-    )
-
-    offset: int = field(
-        default=0,
-        metadata={
-            "description": (
-                "Number of matches to skip in descending UID order. Nonzero offsets "
-                "require upstream ESEARCH, SEARCHRES, and CONTEXT=SEARCH support. "
-                "Each call uses live results; mailbox changes can shift offsets."
-            ),
-            "minimum": 0,
-            "maximum": 4294967295,
-        },
-    )
-
     from_text: str | None = field(
         default=None,
         metadata={
@@ -183,7 +150,6 @@ class SearchMessagesInput:
             "description": "Exclusive IMAP internal calendar date in YYYY-MM-DD format; no time or timezone."
         },
     )
-
     gmail_query: str | None = field(
         default=None,
         metadata={
@@ -193,6 +159,55 @@ class SearchMessagesInput:
                 "Combines with other filters using AND within the selected folder. "
                 "Gmail defines word/field semantics; no local matching or fallback."
             ),
+        },
+    )
+
+
+@dataclass(frozen=True)
+class SearchMessagesInput(_SearchFiltersInput):
+    account: str = field(
+        metadata={"description": "Configured IMAP account name."},
+    )
+    folder: str | list[str] | None = field(
+        default=None,
+        metadata={
+            "description": (
+                "Exact server folder name, or a nonempty list of distinct exact names with no folder-count cap. Omit for the account default folder. A list returns results keyed by folder; large requests take longer."
+            ),
+        },
+    )
+    limit: int = field(
+        default=20,
+        metadata={
+            "description": "Maximum messages per folder (at most 100). Results include matched_count, truncated, and pagination_supported.",
+            "minimum": 1,
+            "maximum": 100,
+        },
+    )
+
+    offset: int = field(
+        default=0,
+        metadata={
+            "description": (
+                "Number of matches to skip in descending UID order. Nonzero offsets "
+                "require upstream ESEARCH, SEARCHRES, and CONTEXT=SEARCH support. "
+                "Each call uses live results; mailbox changes can shift offsets."
+            ),
+            "minimum": 0,
+            "maximum": 4294967295,
+        },
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class SearchAccountInput(_SearchFiltersInput):
+    account: str = field(metadata={"description": "Configured IMAP account name."})
+    limit_per_folder: int = field(
+        default=20,
+        metadata={
+            "description": "Maximum messages per folder (1–100). Continue individual folders with search_messages and its offset input.",
+            "minimum": 1,
+            "maximum": 100,
         },
     )
 
@@ -432,10 +447,21 @@ IMAP_OPERATION_DESCRIPTORS = (
     OperationDescriptor(
         name="search_messages",
         description=(
-            "Search messages in a configured IMAP folder using native IMAP filters "
-            "or optional Gmail-native search syntax."
+            "Search one folder or an explicit list of folders using native IMAP filters "
+            "or optional Gmail-native search syntax. Lists return results keyed by exact folder name."
         ),
         input_schema=SearchMessagesInput,
+    ),
+    OperationDescriptor(
+        name="search_account",
+        description=(
+            "Search the entire IMAP account. Discover every accessible selectable "
+            "folder, including nested folders, without a folder-count cap. Run "
+            "existing searches sequentially with the same native filters. Return "
+            "results keyed by exact folder name, each with a first page or safe error; preserve message "
+            "locations and per-folder pagination. Large accounts take longer."
+        ),
+        input_schema=SearchAccountInput,
     ),
     OperationDescriptor(
         name="move_message",
