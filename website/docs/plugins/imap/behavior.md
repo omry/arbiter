@@ -36,8 +36,14 @@ delimiter. A nonselectable container remains visible when policy allows it,
 so callers can browse its children. Selecting a known nonselectable container
 returns `folder_not_selectable`. Folder names, including leading and trailing
 spaces, are preserved for selection and policy decisions. Pass the exact
-returned name as `folder`, `destination_folder`, or `root`. Folder list and search results also include `limit` and
-`truncated`.
+returned name as `folder`, `destination_folder`, or `root`.
+
+Folder list and search return every accessible match in exact-name alphabetical order;
+they have no folder-count limit or pagination. The former `limit` input and
+`limit`/`truncated` response fields have been removed from these two operations.
+Each call obtains a fresh upstream listing, so folder or policy changes appear
+on the next call. Existing upstream response byte limits still apply: an oversized
+LIST response fails explicitly instead of returning a partial folder inventory.
 
 ## Search and List Performance
 

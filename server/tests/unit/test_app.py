@@ -516,7 +516,6 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
                 "account": "personal",
                 "root": None,
                 "recursive": False,
-                "limit": 50,
             },
         ),
         (
@@ -582,7 +581,6 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
                 "query": "archive",
                 "root": None,
                 "recursive": True,
-                "limit": 20,
             },
         ),
         (
@@ -1095,43 +1093,47 @@ def test_list_messages_uses_account_policy_and_folder_config() -> None:
     ]
 
 
-def test_list_folders_browses_configured_folders_without_imap_client() -> None:
+def test_list_folders_returns_all_accessible_server_folders() -> None:
     factory = RecordingIMAPClientFactory()
     runtime = _imap_runtime(imap_client_factory=factory)
 
-    assert runtime.list_folders(account="personal", limit=2) == {
+    result = runtime.list_folders(account="personal")
+    folders = cast(list[dict[str, object]], result["folders"])
+    assert [folder["name"] for folder in folders] == [
+        "Archive",
+        "INBOX",
+        "Sent",
+        "Trash",
+    ]
+    assert {key: value for key, value in result.items() if key != "folders"} == {
         "account": "personal",
         "root": None,
         "recursive": False,
-        "limit": 2,
-        "truncated": True,
-        "folders": [
-            {
-                "name": "Archive",
-                "description": "Archive",
-                "kind": "ARCHIVE",
-                "default": False,
-                "operations": _expected_imap_operations(),
-                "delimiter": "/",
-                "selectable": True,
-            },
-            {
-                "name": "INBOX",
-                "description": "Inbox",
-                "kind": None,
-                "default": True,
-                "operations": _expected_imap_operations(),
-                "delimiter": "/",
-                "selectable": True,
-            },
-        ],
     }
+    assert folders[:2] == [
+        {
+            "name": "Archive",
+            "description": "Archive",
+            "kind": "ARCHIVE",
+            "default": False,
+            "operations": _expected_imap_operations(),
+            "delimiter": "/",
+            "selectable": True,
+        },
+        {
+            "name": "INBOX",
+            "description": "Inbox",
+            "kind": None,
+            "default": True,
+            "operations": _expected_imap_operations(),
+            "delimiter": "/",
+            "selectable": True,
+        },
+    ]
     assert runtime.list_folders(account="personal", root="Archive") == {
         "account": "personal",
         "root": "Archive",
         "recursive": False,
-        "limit": 50,
-        "truncated": False,
         "folders": [
             {
                 "name": "Archive/2024",
@@ -1155,8 +1157,6 @@ def test_search_folders_matches_name_description_and_kind() -> None:
         "query": "sent",
         "root": None,
         "recursive": True,
-        "limit": 20,
-        "truncated": False,
         "folders": [
             {
                 "name": "Sent",
@@ -1178,14 +1178,11 @@ def test_search_folders_matches_name_description_and_kind() -> None:
         query="archive",
         root="Archive",
         recursive=True,
-        limit=1,
     ) == {
         "account": "personal",
         "query": "archive",
         "root": "Archive",
         "recursive": True,
-        "limit": 1,
-        "truncated": False,
         "folders": [
             {
                 "name": "Archive/2024",

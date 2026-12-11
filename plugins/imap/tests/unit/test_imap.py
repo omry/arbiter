@@ -110,14 +110,16 @@ def test_operation_schemas_describe_imap_inputs() -> None:
             if "default" in schema
         }
 
-    assert defaults("list_folders") == {"recursive": False, "limit": 50}
+    assert defaults("list_folders") == {"recursive": False}
     assert defaults("list_messages") == {"limit": 20, "offset": 0}
     assert defaults("search_messages") == {"limit": 20, "offset": 0}
     assert defaults("mark_message_read") == {"read": True}
     assert defaults("update_message_flags") == {"add_flags": [], "remove_flags": []}
     assert defaults("append_message") == {"flags": ["SEEN"]}
-    assert defaults("search_folders") == {"recursive": True, "limit": 20}
+    assert defaults("search_folders") == {"recursive": True}
     assert defaults("delete_message") == {"permanent": False}
+    for operation in ("list_folders", "search_folders"):
+        assert "limit" not in cast(dict[str, object], schemas[operation]["properties"])
 
 
 def test_plugin_config_check_warns_when_configured_folders_are_denied() -> None:
