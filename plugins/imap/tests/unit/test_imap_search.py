@@ -8,6 +8,7 @@ import pytest
 from arbiter_imap.client import IMAPClient, IMAPOperationError
 from arbiter_imap.config import IMAPConfig
 from arbiter_imap.search import latest_search_uids, partial_search_available
+from arbiter_server.errors import OperationError
 
 
 class PartialSearchServer(imaplib.IMAP4):
@@ -30,8 +31,14 @@ class PartialSearchServer(imaplib.IMAP4):
         if args[1] in ("(SAVE COUNT)", "(COUNT)"):
             result = f"COUNT {self.count}".encode()
         else:
-            start, end = args[1].removeprefix("(PARTIAL ").removesuffix(")").split(":")
-            result = f"PARTIAL ({start}:{end} ".encode() + self.uids + b")"
+            start, end = (
+                args[1].removeprefix("(COUNT PARTIAL ").removesuffix(")").split(":")
+            )
+            result = (
+                f"COUNT {self.count} PARTIAL ({start}:{end} ".encode()
+                + self.uids
+                + b")"
+            )
         self.responses = [self.transform(b'(TAG "' + tag + b'") UID ' + result)]
         return "OK", [None]
 
@@ -48,7 +55,7 @@ def test_partial_search_downloads_only_latest_window_for_large_match_count():
     assert result == [str(uid) for uid in range(170000, 169980, -1)]
     assert server.calls == [
         ("SEARCH", ("RETURN", "(SAVE COUNT)", "TEXT", '"invoice"')),
-        ("SEARCH", ("RETURN", "(PARTIAL 169981:170000)", "UID", "$")),
+        ("SEARCH", ("RETURN", "(COUNT PARTIAL 169981:170000)", "UID", "$")),
     ]
 
 
@@ -69,7 +76,7 @@ def test_partial_search_handles_empty_small_and_expunged_results(
     assert client._latest_uids(server, 20, "ALL").uids == expected
     assert len(server.calls) == (1 if count == 0 else 2)
     if count:
-        assert server.calls[1][1][1] == "(PARTIAL 1:2)"
+        assert server.calls[1][1][1] == "(COUNT PARTIAL 1:2)"
 
 
 class ExpungingSearchServer(PartialSearchServer):
@@ -81,7 +88,7 @@ class ExpungingSearchServer(PartialSearchServer):
     def uid(self, command, *args):
         if args[1] == "(COUNT)":
             self.count = self.updated_count
-        elif str(args[1]).startswith("(PARTIAL "):
+        elif str(args[1]).startswith("(COUNT PARTIAL "):
             self.uids = next(self.windows)
         return super().uid(command, *args)
 
@@ -98,9 +105,9 @@ def test_partial_search_recounts_saved_results_after_expunges(
     ).uids == [str(uid) for uid in range(100, 80, -1)]
     assert server.calls == [
         ("SEARCH", ("RETURN", "(SAVE COUNT)", "TEXT", '"invoice"')),
-        ("SEARCH", ("RETURN", "(PARTIAL 81:100)", "UID", "$")),
+        ("SEARCH", ("RETURN", "(COUNT PARTIAL 81:100)", "UID", "$")),
         ("SEARCH", ("RETURN", "(COUNT)", "UID", "$")),
-        ("SEARCH", ("RETURN", f"(PARTIAL {start}:{updated_count})", "UID", "$")),
+        ("SEARCH", ("RETURN", f"(COUNT PARTIAL {start}:{updated_count})", "UID", "$")),
     ]
 
 
@@ -171,3 +178,86 @@ def test_partial_search_requires_all_advertised_extensions():
             ),
         )
         assert not partial_search_available(server)
+
+
+def test_partial_search_recounts_the_requested_offset_after_expunges():
+    server = ExpungingSearchServer(b"NIL", 75, b"36:55")
+    page = IMAPClient(IMAPConfig())._latest_uids(server, 20, "ALL", offset=20)
+    assert page.uids == [str(n) for n in range(55, 35, -1)]
+    assert page.count == 75
+    assert server.calls[-1][1][1] == "(COUNT PARTIAL 36:55)"
+
+
+@pytest.mark.parametrize("operation", ["list_messages", "search_messages"])
+def test_unsupported_pagination_fails_without_searching_or_fetching(
+    monkeypatch, operation
+):
+    server = PartialSearchServer()
+    setattr(server, "capabilities", ("IMAP4rev1",))
+    monkeypatch.setattr(server, "select", lambda *args, **kwargs: ("OK", [b"247"]))
+    monkeypatch.setattr(server, "logout", lambda: ("BYE", [b"done"]))
+    client = IMAPClient(IMAPConfig())
+    monkeypatch.setattr(client, "_connect", lambda: server)
+    args = {"folder": "INBOX", "limit": 100, "offset": 100}
+    if operation == "search_messages":
+        args["query"] = "invoice"
+    with pytest.raises(OperationError) as caught:
+        getattr(client, operation)(**args)
+    assert caught.value.domain_code == "pagination_not_supported"
+    assert caught.value.code == "upstream_rejected"
+    assert caught.value.transient == "no" and caught.value.replay == "safe"
+    assert server.calls == []
+
+
+def test_first_page_on_legacy_server_reports_no_pagination():
+    class LegacyServer:
+        def uid(self, *args):
+            return "OK", [b"2 5 9"]
+
+    page = IMAPClient(IMAPConfig())._latest_uids(
+        cast(imaplib.IMAP4, LegacyServer()), 2, "ALL"
+    )
+    assert page.uids == ["9", "5"] and page.count == 3
+    assert not page.pagination_supported
+
+
+def test_partial_search_detects_expunges_even_when_offset_window_stays_full():
+    class FullWindowExpungeServer(ExpungingSearchServer):
+        def uid(self, command, *args):
+            if str(args[1]).startswith("(COUNT PARTIAL "):
+                self.count = 99
+            return super().uid(command, *args)
+
+    server = FullWindowExpungeServer(b"62:81", 99, b"61:80")
+    page = IMAPClient(IMAPConfig())._latest_uids(server, 20, "ALL", offset=20)
+    assert page.uids == [str(n) for n in range(80, 60, -1)]
+    assert page.count == 99
+    assert server.calls[1][1][1] == "(COUNT PARTIAL 61:80)"
+    assert server.calls[3][1][1] == "(COUNT PARTIAL 60:79)"
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        lambda r: r.replace(b"COUNT 100 ", b""),
+        lambda r: r.replace(b"COUNT 100 ", b"COUNT 4294967296 "),
+    ],
+)
+def test_partial_search_requires_valid_count_with_window(transform):
+    server = PartialSearchServer(count=100, uids=b"81:100")
+    server.transform = lambda response: (
+        transform(response) if b"PARTIAL" in response else response
+    )
+    with pytest.raises(IMAPOperationError):
+        IMAPClient(IMAPConfig())._latest_uids(server, 20, "ALL", offset=0)
+
+
+def test_partial_search_accepts_count_after_partial():
+    server = PartialSearchServer(count=100, uids=b"61:80")
+    server.transform = lambda response: (
+        response.replace(b"COUNT 100 ", b"") + b" COUNT 100"
+        if b"PARTIAL" in response
+        else response
+    )
+    page = IMAPClient(IMAPConfig())._latest_uids(server, 20, "ALL", offset=20)
+    assert page.uids == [str(n) for n in range(80, 60, -1)]

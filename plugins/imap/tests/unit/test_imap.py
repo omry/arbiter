@@ -111,8 +111,8 @@ def test_operation_schemas_describe_imap_inputs() -> None:
         }
 
     assert defaults("list_folders") == {"recursive": False, "limit": 50}
-    assert defaults("list_messages") == {"limit": 20}
-    assert defaults("search_messages") == {"limit": 20}
+    assert defaults("list_messages") == {"limit": 20, "offset": 0}
+    assert defaults("search_messages") == {"limit": 20, "offset": 0}
     assert defaults("mark_message_read") == {"read": True}
     assert defaults("update_message_flags") == {"add_flags": [], "remove_flags": []}
     assert defaults("append_message") == {"flags": ["SEEN"]}
@@ -611,7 +611,9 @@ class LiveCheckRecordingIMAPClient:
     def list_folders(self) -> list[IMAPMailbox]:
         return [IMAPMailbox(name, "/") for name in list(self._folders)]
 
-    def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage:
+    def list_messages(
+        self, *, folder: str, limit: int, offset: int = 0
+    ) -> IMAPMessagePage:
         raise AssertionError("list_messages should not be called")
 
     def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
@@ -632,6 +634,7 @@ class LiveCheckRecordingIMAPClient:
         folder: str,
         query: str,
         limit: int,
+        offset: int = 0,
     ) -> IMAPMessagePage:
         raise AssertionError("search_messages should not be called")
 
@@ -684,7 +687,9 @@ def test_runtime_tests_configured_folders_read_only() -> None:
         def list_folders(self) -> list[IMAPMailbox]:
             return [IMAPMailbox(name, "/") for name in ["Archive", "INBOX"]]
 
-        def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage:
+        def list_messages(
+            self, *, folder: str, limit: int, offset: int = 0
+        ) -> IMAPMessagePage:
             raise AssertionError("list_messages should not be called")
 
         def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
@@ -708,6 +713,7 @@ def test_runtime_tests_configured_folders_read_only() -> None:
             folder: str,
             query: str,
             limit: int,
+            offset: int = 0,
         ) -> IMAPMessagePage:
             raise AssertionError("search_messages should not be called")
 
@@ -976,7 +982,9 @@ def test_runtime_live_check_scopes_probe_to_metadata_patterns() -> None:
                 ]
             ]
 
-        def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage:
+        def list_messages(
+            self, *, folder: str, limit: int, offset: int = 0
+        ) -> IMAPMessagePage:
             raise AssertionError("list_messages should not be called")
 
         def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
@@ -1000,6 +1008,7 @@ def test_runtime_live_check_scopes_probe_to_metadata_patterns() -> None:
             folder: str,
             query: str,
             limit: int,
+            offset: int = 0,
         ) -> IMAPMessagePage:
             raise AssertionError("search_messages should not be called")
 
@@ -1082,7 +1091,9 @@ def test_runtime_skips_folder_probe_when_no_folders_are_configured() -> None:
         def list_folders(self) -> list[IMAPMailbox]:
             return [IMAPMailbox(name, "/") for name in []]
 
-        def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage:
+        def list_messages(
+            self, *, folder: str, limit: int, offset: int = 0
+        ) -> IMAPMessagePage:
             raise AssertionError("list_messages should not be called")
 
         def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
@@ -1106,6 +1117,7 @@ def test_runtime_skips_folder_probe_when_no_folders_are_configured() -> None:
             folder: str,
             query: str,
             limit: int,
+            offset: int = 0,
         ) -> IMAPMessagePage:
             raise AssertionError("search_messages should not be called")
 
@@ -1170,7 +1182,9 @@ def test_runtime_sanitizes_byte_authentication_failures() -> None:
         def list_folders(self) -> list[IMAPMailbox]:
             raise imaplib.IMAP4.error(b"[AUTHENTICATIONFAILED] Authentication failed.")
 
-        def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage:
+        def list_messages(
+            self, *, folder: str, limit: int, offset: int = 0
+        ) -> IMAPMessagePage:
             raise AssertionError("list_messages should not be called")
 
         def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
@@ -1194,6 +1208,7 @@ def test_runtime_sanitizes_byte_authentication_failures() -> None:
             folder: str,
             query: str,
             limit: int,
+            offset: int = 0,
         ) -> IMAPMessagePage:
             raise AssertionError("search_messages should not be called")
 
