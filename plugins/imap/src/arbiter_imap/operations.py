@@ -351,6 +351,17 @@ IMAP_OPERATION_DESCRIPTORS = (
         input_schema=GetMessageInput,
     ),
     OperationDescriptor(
+        name="get_raw_message",
+        description=(
+            "Export the original RFC 822 message by IMAP UID as a one-time "
+            "message/rfc822 artifact with SHA-256, size, and fetch time. Does not "
+            "mark the message read or return message bytes in the tool result. "
+            "Save locally only when the user explicitly requests it. The hash "
+            "identifies exported bytes; it does not authenticate the sender."
+        ),
+        input_schema=GetMessageInput,
+    ),
+    OperationDescriptor(
         name="get_attachment",
         description=(
             "Create a one-time server artifact URL for one attachment by message "

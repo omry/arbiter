@@ -503,7 +503,9 @@ def test_upstream_limit_closes_real_connection_without_logout(
     assert not any("LOGOUT" in command for command in imap_server.commands)
 
 
-@pytest.mark.parametrize("operation", ["get_message", "get_attachment"])
+@pytest.mark.parametrize(
+    "operation", ["get_message", "get_attachment", "get_raw_message"]
+)
 def test_imap_rejects_an_oversized_literal_when_server_lies_about_size(
     imap_server: LocalIMAPServer, monkeypatch, operation
 ) -> None:
@@ -965,6 +967,76 @@ def test_imap_client_fetches_attachment_content(
 
     assert attachment_content.attachment.filename == "ignored.bin"
     assert attachment_content.content == b"ignored attachment"
+
+
+def test_raw_message_wire_preserves_bytes_and_uses_readonly_peek(
+    imap_server_factory: Callable[..., LocalIMAPServer], monkeypatch
+) -> None:
+    raw = (
+        b"Received: first\r\nReceived: second\r\n"
+        b"DKIM-Signature: v=1;\r\n\tb=signature\r\n"
+        b"Content-Type: text/plain; charset=iso-8859-1\r\n\r\n"
+        b"original\xe9 body  \r\n"
+    )
+    server = imap_server_factory(messages={"42": raw})
+    runner = server.stop
+    assert isinstance(runner, _LocalIMAPServerRunner)
+    original = runner._uid_response
+
+    def response(tag, rest):
+        result = original(tag, rest)
+        if rest == "FETCH 42 (RFC822.SIZE)":
+            return b"* 7 FETCH (UID 42 FLAGS (\\Seen))\r\n" + result
+        return result
+
+    monkeypatch.setattr(runner, "_uid_response", response)
+    monkeypatch.setattr(
+        "arbiter_imap.client.BytesParser",
+        lambda **kwargs: pytest.fail("raw export must not parse or reserialize"),
+    )
+    assert (
+        _client(server, max_message_bytes=len(raw)).get_raw_message(
+            folder="INBOX", uid="42"
+        )
+        == raw
+    )
+    assert any(command.endswith('EXAMINE "INBOX"') for command in server.commands)
+    assert any(
+        command.endswith(f"UID FETCH 42 (BODY.PEEK[]<0.{len(raw) + 1}>)")
+        for command in server.commands
+    )
+    assert not any(
+        " STORE " in command or " APPEND " in command for command in server.commands
+    )
+
+
+@pytest.mark.parametrize(
+    "unsolicited",
+    [
+        b"",
+        b"* 7 FETCH (UID 99 FLAGS (\\Seen))\r\n",
+        b"* 7 FETCH (UID 99 RFC822.SIZE 10)\r\n",
+    ],
+)
+def test_raw_message_missing_uid_reports_not_found(
+    imap_server, monkeypatch, unsolicited
+):
+    runner = imap_server.stop
+    assert isinstance(runner, _LocalIMAPServerRunner)
+    original = runner._uid_response
+
+    def response(tag, rest):
+        if rest == "FETCH 42 (RFC822.SIZE)":
+            return unsolicited + f"{tag} OK FETCH completed\r\n".encode()
+        return original(tag, rest)
+
+    monkeypatch.setattr(runner, "_uid_response", response)
+    with pytest.raises(IMAPOperationError) as caught:
+        _client(imap_server).get_raw_message(folder="INBOX", uid="42")
+    assert caught.value.code == "not_found"
+    assert caught.value.domain_code == "message_not_found"
+    assert caught.value.replay == "safe"
+    assert not any("BODY.PEEK" in command for command in imap_server.commands)
 
 
 def test_imap_client_surfaces_login_failure(

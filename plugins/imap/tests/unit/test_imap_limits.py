@@ -35,7 +35,9 @@ class SizeAwareServer:
         return "BYE", [b"done"]
 
 
-@pytest.mark.parametrize("operation", ["get_message", "get_attachment"])
+@pytest.mark.parametrize(
+    "operation", ["get_message", "get_attachment", "get_raw_message"]
+)
 def test_default_message_limit_rejects_before_mime_parsing(monkeypatch, operation):
     oversized = b"x" * (50 * 1024 * 1024 + 1)
     server = SizeAwareServer(len(oversized), oversized)
@@ -46,7 +48,7 @@ def test_default_message_limit_rejects_before_mime_parsing(monkeypatch, operatio
         lambda **kwargs: pytest.fail("oversized content must not be parsed"),
     )
     arguments: dict[str, object] = {"folder": "INBOX"}
-    if operation in {"get_message", "get_attachment"}:
+    if operation in {"get_message", "get_attachment", "get_raw_message"}:
         arguments["uid"] = "42"
     if operation == "get_attachment":
         arguments["attachment_id"] = "part-1"
@@ -198,7 +200,9 @@ def test_response_larger_than_reported_size_is_not_parsed(monkeypatch):
     [
         b"1 (UID 42)",
         b"1 (UID 42 RFC822.SIZE -1)",
-        b"1 (UID 41 RFC822.SIZE 10)",
+        b"1 (RFC822.SIZE 10)",
+        b"1 (UID 42 UID 42 RFC822.SIZE 10)",
+        b"1 (UID 42 UID 41 RFC822.SIZE 10)",
         b"1 (UID 42 RFC822.SIZE 10 RFC822.SIZE 10)",
         b"1 (UID 42 RFC822.SIZE 10junk)",
         b"1 (UID 42 RFC822.SIZE " + b"9" * 5500 + b")",
