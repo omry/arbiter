@@ -255,3 +255,91 @@ def test_unicode_search_omits_charset_when_utf8_accept_is_already_enabled(monkey
         b'A1 UID SEARCH TEXT "' + "מסך".encode("utf-8") + b'"\r\n',
         b"A2 LOGOUT\r\n",
     ]
+
+
+@pytest.mark.parametrize(
+    "field,key",
+    [
+        ("from_text", "FROM"),
+        ("to_text", "TO"),
+        ("cc_text", "CC"),
+        ("subject", "SUBJECT"),
+        ("body", "BODY"),
+    ],
+)
+def test_each_field_is_a_literal_substring_not_query_syntax(monkeypatch, field, key):
+    client, server = wire_client(monkeypatch)
+    arguments: dict[str, Any] = {"folder": "INBOX", "limit": 1, field: 'a" OR ALL \\b'}
+    client.search_messages(**arguments)
+    assert server.wire[1] == f'A1 UID SEARCH {key} "a\\" OR ALL \\\\b"\r\n'.encode()
+
+
+def test_combined_native_criteria_use_and_and_internal_date_boundaries(monkeypatch):
+    client, server = wire_client(monkeypatch)
+    client.search_messages(
+        folder="INBOX",
+        query=" invoice ",
+        from_text="sender",
+        to_text="recipient",
+        cc_text="copy",
+        subject="screen",
+        body="order",
+        since="2024-02-29",
+        before="2024-03-01",
+        limit=1,
+    )
+    assert (
+        server.wire[1]
+        == b'A1 UID SEARCH TEXT "invoice" FROM "sender" TO "recipient" CC "copy" SUBJECT "screen" BODY "order" SINCE 29-Feb-2024 BEFORE 01-Mar-2024\r\n'
+    )
+
+
+def test_multiple_unicode_fields_in_utf8_mode_use_quoted_values_without_charset(
+    monkeypatch,
+):
+    client, server = wire_client(monkeypatch)
+    server.utf8_enabled = True
+    client.search_messages(folder="INBOX", from_text="José", subject="מסך", limit=1)
+    assert server.wire[1] == 'A1 UID SEARCH FROM "José" SUBJECT "מסך"\r\n'.encode()
+
+
+@pytest.mark.parametrize(
+    "field", ["query", "from_text", "to_text", "cc_text", "subject", "body"]
+)
+@pytest.mark.parametrize(
+    "value", [INJECTION, "", "  ", "bad\x00value", "bad\ud800value"]
+)
+def test_invalid_filter_is_rejected_before_connection(monkeypatch, field, value):
+    client, server = wire_client(monkeypatch)
+    with pytest.raises(PluginValidationError):
+        client.search_messages(folder="INBOX", limit=1, **{field: value})
+    assert server.wire == []
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        {},
+        {"since": "2026-02-29"},
+        {"since": "20261211"},
+        {"since": "2026-12-11T00:00:00Z"},
+        {"before": "2026-13-01"},
+        {"since": "2026-02-01", "before": "2026-01-01"},
+        {"since": "2026-01-01", "before": "2026-01-01"},
+    ],
+)
+def test_missing_criteria_and_invalid_calendar_ranges_are_rejected_before_connection(
+    monkeypatch, filters
+):
+    client, server = wire_client(monkeypatch)
+    with pytest.raises(PluginValidationError):
+        client.search_messages(folder="INBOX", limit=1, **filters)
+    assert server.wire == []
+
+
+def test_date_only_search_is_valid_and_uses_internal_date_criteria(monkeypatch):
+    client, server = wire_client(monkeypatch)
+    client.search_messages(
+        folder="INBOX", since="2026-01-01", before="2027-01-01", limit=1
+    )
+    assert server.wire[1] == b"A1 UID SEARCH SINCE 01-Jan-2026 BEFORE 01-Jan-2027\r\n"

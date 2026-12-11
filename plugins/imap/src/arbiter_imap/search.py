@@ -8,6 +8,8 @@ import re
 from collections.abc import Callable
 from typing import Any, cast
 
+from .criteria import SearchLiteral
+
 
 _PARTIAL_CAPABILITIES = {"ESEARCH", "SEARCHRES", "CONTEXT=SEARCH"}
 
@@ -116,12 +118,55 @@ def _esearch(
     return results[0][len(prefix) :]
 
 
+class _SearchLiterals:
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = iter(chunks)
+
+    def send(self, response: object) -> bytes:
+        # imaplib's bound-method literal hook drives synchronizing continuations.
+        try:
+            return next(self._chunks)
+        except StopIteration:
+            raise imaplib.IMAP4.abort(
+                "Unexpected search literal continuation"
+            ) from None
+
+
+def _search_arguments(
+    server: imaplib.IMAP4, arguments: tuple[str | bytes | None, ...]
+) -> tuple[str | bytes | None, ...]:
+    positions = [
+        i for i, value in enumerate(arguments) if isinstance(value, SearchLiteral)
+    ]
+    if not positions:
+        return arguments
+    first = positions[0]
+    if len(positions) == 1 and first == len(arguments) - 1:
+        setattr(server, "literal", bytes(cast(bytes, arguments[first])))
+        return arguments[:first]
+    chunks: list[bytes] = []
+    for number, position in enumerate(positions):
+        end = positions[number + 1] if number + 1 < len(positions) else len(arguments)
+        suffix = [
+            value.encode("ascii") if isinstance(value, str) else value
+            for value in arguments[position + 1 : end]
+            if value is not None
+        ]
+        if end < len(arguments):
+            suffix.append(f"{{{len(cast(bytes, arguments[end]))}}}".encode("ascii"))
+        chunk = bytes(cast(bytes, arguments[position]))
+        chunks.append(chunk + (b" " + b" ".join(suffix) if suffix else b""))
+    setattr(server, "literal", _SearchLiterals(chunks).send)
+    return (*arguments[:first], f"{{{len(cast(bytes, arguments[first]))}}}")
+
+
 def search_command(
     server: imaplib.IMAP4,
     arguments: tuple[str | bytes | None, ...],
     expect_ok: Callable[[str, Any, str], None],
 ) -> Any:
     """Classify tagged BAD, which stdlib raises rather than returning."""
+    arguments = _search_arguments(server, arguments)
     try:
         status, data = server.uid("SEARCH", *arguments)  # type: ignore[arg-type]
     except imaplib.IMAP4.abort:
@@ -131,5 +176,8 @@ def search_command(
         # text. Only the allowlisted charset code is needed on this path.
         _, charset = server.response("BADCHARSET")
         status, data = "BAD", ([b"[BADCHARSET]"] if charset != [None] else [])
+    finally:
+        # Tagged rejection may arrive before a prepared literal is consumed.
+        server.literal = None
     expect_ok(status, data, "search messages")
     return data

@@ -34,6 +34,7 @@ from .fetch import (
 )
 from .mailbox import IMAPMailbox, parse_list_mailboxes
 from .wire import quote_imap_string, validate_imap_string
+from .criteria import normalize_search, search_criteria
 from .search import (
     SearchWindow,
     latest_search_uids,
@@ -197,23 +198,38 @@ class IMAPClient:
             return self._fetch_message_bytes(server, uid)
 
     def search_messages(
-        self, *, folder: str, query: str, limit: int, offset: int = 0
+        self,
+        *,
+        folder: str,
+        query: str | None = None,
+        limit: int,
+        offset: int = 0,
+        from_text: str | None = None,
+        to_text: str | None = None,
+        cc_text: str | None = None,
+        subject: str | None = None,
+        body: str | None = None,
+        since: str | None = None,
+        before: str | None = None,
     ) -> IMAPMessagePage:
         validate_imap_string(folder, argument="folder")
-        quoted_query = self._quote_search_text(query)
+        values = normalize_search(
+            {
+                "query": query,
+                "from_text": from_text,
+                "to_text": to_text,
+                "cc_text": cc_text,
+                "subject": subject,
+                "body": body,
+                "since": since,
+                "before": before,
+            }
+        )
         with self._session() as server:
             self._select_folder(server, folder, readonly=True)
-            # imaplib appends a synchronizing literal after the last argument.
-            # UTF8=ACCEPT forbids CHARSET; we do not enable it ourselves.
-            criteria: tuple[str | bytes, ...] = ("TEXT", quoted_query)
-            if not query.isascii():
-                if getattr(server, "utf8_enabled", False):
-                    # stdlib wraps literals in APPEND-only UTF8 syntax in this
-                    # mode; UTF8=ACCEPT permits a UTF-8 quoted search string.
-                    criteria = ("TEXT", quoted_query.encode("utf-8"))
-                else:
-                    setattr(server, "literal", query.encode("utf-8"))
-                    criteria = ("CHARSET", "UTF-8", "TEXT")
+            criteria = search_criteria(
+                values, utf8_enabled=getattr(server, "utf8_enabled", False)
+            )
             window = self._latest_uids(server, limit, *criteria, offset=offset)
             return IMAPMessagePage(
                 self._fetch_summaries(server, window.uids),
@@ -483,8 +499,6 @@ class IMAPClient:
                     details={"stage": "search_messages"},
                 ) from exc
         if offset:
-            # No SEARCH will consume a prepared UTF-8 literal on this path.
-            server.literal = None
             raise OperationError(
                 "upstream_rejected",
                 "The upstream IMAP server does not support result-window pagination.",
@@ -966,9 +980,6 @@ class IMAPClient:
         if isinstance(item, tuple) and item and isinstance(item[0], bytes):
             return item[0]
         return None
-
-    def _quote_search_text(self, query: str) -> str:
-        return quote_imap_string(query, argument="query")
 
     def _quote_mailbox(self, folder: str) -> str:
         return quote_imap_string(folder, argument="folder")

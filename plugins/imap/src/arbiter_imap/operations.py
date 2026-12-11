@@ -122,7 +122,12 @@ class SearchMessagesInput:
     account: str = field(
         metadata={"description": "Configured IMAP account name."},
     )
-    query: str = field(metadata={"description": "IMAP TEXT search query."})
+    query: str | None = field(
+        default=None,
+        metadata={
+            "description": "Optional native IMAP TEXT substring. Supply a query or at least one filter. All supplied criteria combine with AND."
+        },
+    )
     folder: str | None = field(
         default=None,
         metadata={
@@ -150,6 +155,43 @@ class SearchMessagesInput:
             ),
             "minimum": 0,
             "maximum": 4294967295,
+        },
+    )
+
+    from_text: str | None = field(
+        default=None,
+        metadata={
+            "description": "Native IMAP FROM substring in sender display name or address."
+        },
+    )
+    to_text: str | None = field(
+        default=None,
+        metadata={
+            "description": "Native IMAP TO substring in recipient display name or address."
+        },
+    )
+    cc_text: str | None = field(
+        default=None,
+        metadata={
+            "description": "Native IMAP CC substring in copied recipient display name or address."
+        },
+    )
+    subject: str | None = field(
+        default=None, metadata={"description": "Native IMAP SUBJECT substring."}
+    )
+    body: str | None = field(
+        default=None, metadata={"description": "Native IMAP BODY substring."}
+    )
+    since: str | None = field(
+        default=None,
+        metadata={
+            "description": "Inclusive IMAP internal calendar date in YYYY-MM-DD format; no time or timezone."
+        },
+    )
+    before: str | None = field(
+        default=None,
+        metadata={
+            "description": "Exclusive IMAP internal calendar date in YYYY-MM-DD format; no time or timezone."
         },
     )
 

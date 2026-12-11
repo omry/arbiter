@@ -199,10 +199,22 @@ class FakeIMAPClient:
         )
 
     def search_messages(
-        self, *, folder: str, query: str, limit: int, offset: int = 0
+        self,
+        *,
+        folder: str,
+        query: str | None = None,
+        limit: int,
+        offset: int = 0,
+        **filters: object,
     ) -> IMAPMessagePage:
         self.search_calls.append(
-            {"folder": folder, "query": query, "limit": limit, "offset": offset}
+            {
+                "folder": folder,
+                "query": query,
+                "limit": limit,
+                "offset": offset,
+                **{name: value for name, value in filters.items() if value is not None},
+            }
         )
         return IMAPMessagePage(
             self.messages[offset : offset + limit], len(self.messages), True
@@ -552,6 +564,13 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
                 "folder": None,
                 "limit": 20,
                 "offset": 0,
+                "from_text": None,
+                "to_text": None,
+                "cc_text": None,
+                "subject": None,
+                "body": None,
+                "since": None,
+                "before": None,
             },
         ),
         (
@@ -1294,13 +1313,16 @@ def test_imap_artifact_operations_require_artifact_store(operation: str) -> None
         plugin.invoke_operation(operation, arguments, context)
 
 
-def test_search_messages_requires_policy_permission() -> None:
+@pytest.mark.parametrize(
+    "criteria", [{"query": "invoice"}, {"subject": "invoice", "since": "2026-01-01"}]
+)
+def test_search_messages_requires_policy_permission(criteria) -> None:
     runtime = _imap_runtime(
         policies={"personal": _imap_policy(search=IMAPOperationDecision.deny)}
     )
 
     with pytest.raises(ValueError, match="search_messages is not allowed"):
-        runtime.search_messages(account="personal", query="invoice")
+        runtime.search_messages(account="personal", **criteria)
 
 
 def test_move_message_requires_policy_permission() -> None:
@@ -1883,3 +1905,24 @@ def test_invalid_imap_result_offset_does_not_contact_upstream(
     with pytest.raises(ValueError, match="offset"):
         getattr(runtime, operation)(**arguments)
     assert factory.clients == []
+
+
+def test_field_only_search_forwards_all_native_filters_and_pagination() -> None:
+    factory = RecordingIMAPClientFactory()
+    runtime = _imap_runtime(imap_client_factory=factory)
+    filters = {
+        "from_text": "sender",
+        "to_text": "recipient",
+        "cc_text": "copy",
+        "subject": "invoice",
+        "body": "screen",
+        "since": "2026-01-01",
+        "before": "2027-01-01",
+    }
+    result = runtime.search_messages(account="personal", limit=1, offset=1, **filters)
+    assert factory.clients[0].search_calls == [
+        {"folder": "INBOX", "query": None, "limit": 1, "offset": 1, **filters}
+    ]
+    assert result["query"] is None
+    assert all(result[key] == value for key, value in filters.items())
+    assert result["matched_count"] == 1 and result["messages"] == []

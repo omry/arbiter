@@ -88,7 +88,7 @@ def test_operation_schemas_describe_imap_inputs() -> None:
         "get_message": ["account", "message_id"],
         "get_raw_message": ["account", "message_id"],
         "get_attachment": ["account", "message_id", "attachment_id"],
-        "search_messages": ["account", "query"],
+        "search_messages": ["account"],
         "move_message": ["account", "message_id", "destination_folder"],
         "mark_message_read": ["account", "message_id"],
         "get_message_flags": ["account", "message_id"],
@@ -632,9 +632,10 @@ class LiveCheckRecordingIMAPClient:
         self,
         *,
         folder: str,
-        query: str,
+        query: str | None = None,
         limit: int,
         offset: int = 0,
+        **filters: object,
     ) -> IMAPMessagePage:
         raise AssertionError("search_messages should not be called")
 
@@ -711,9 +712,10 @@ def test_runtime_tests_configured_folders_read_only() -> None:
             self,
             *,
             folder: str,
-            query: str,
+            query: str | None = None,
             limit: int,
             offset: int = 0,
+            **filters: object,
         ) -> IMAPMessagePage:
             raise AssertionError("search_messages should not be called")
 
@@ -1006,9 +1008,10 @@ def test_runtime_live_check_scopes_probe_to_metadata_patterns() -> None:
             self,
             *,
             folder: str,
-            query: str,
+            query: str | None = None,
             limit: int,
             offset: int = 0,
+            **filters: object,
         ) -> IMAPMessagePage:
             raise AssertionError("search_messages should not be called")
 
@@ -1115,9 +1118,10 @@ def test_runtime_skips_folder_probe_when_no_folders_are_configured() -> None:
             self,
             *,
             folder: str,
-            query: str,
+            query: str | None = None,
             limit: int,
             offset: int = 0,
+            **filters: object,
         ) -> IMAPMessagePage:
             raise AssertionError("search_messages should not be called")
 
@@ -1206,9 +1210,10 @@ def test_runtime_sanitizes_byte_authentication_failures() -> None:
             self,
             *,
             folder: str,
-            query: str,
+            query: str | None = None,
             limit: int,
             offset: int = 0,
+            **filters: object,
         ) -> IMAPMessagePage:
             raise AssertionError("search_messages should not be called")
 
