@@ -19,6 +19,7 @@ but they do not provide IMAP credentials or transport settings.
 | `imap:list_messages` | List messages in a folder. |
 | `imap:search_messages` | Search messages in a folder. |
 | `imap:get_message` | Read one message and its attachment inventory. |
+| `imap:get_raw_message` | Export original message bytes as a one-time `.eml` artifact with SHA-256 and fetch metadata. |
 | `imap:get_attachment` | Materialize one attachment as an Arbiter artifact when HTTP artifact delivery is available. |
 | `imap:move_message` | Move a message to an allowed destination. |
 | `imap:delete_message` | Delete a message, normally by moving it to TRASH. |

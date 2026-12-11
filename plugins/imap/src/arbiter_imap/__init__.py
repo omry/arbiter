@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import imaplib
 from typing import Callable, Protocol, cast
 
@@ -73,6 +74,7 @@ _IMAP_READ_OPERATIONS = frozenset(
         "list_folders",
         "list_messages",
         "get_message",
+        "get_raw_message",
         "get_attachment",
         "search_messages",
         "search_folders",
@@ -89,6 +91,8 @@ class IMAPClientProtocol(Protocol):
     def list_messages(self, *, folder: str, limit: int) -> IMAPMessagePage: ...
 
     def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage: ...
+
+    def get_raw_message(self, *, folder: str, uid: str) -> bytes: ...
 
     def get_attachment(
         self,
@@ -231,6 +235,7 @@ IMAP_OPERATION_ARGUMENTS: Mapping[str, tuple[_OperationArgumentSpec, ...]] = {
     "list_messages": ("account", "folder", ("limit", 20)),
     "list_folders": ("account", "root", ("recursive", False), ("limit", 50)),
     "get_message": ("account", "message_id", "folder"),
+    "get_raw_message": ("account", "message_id", "folder"),
     "get_attachment": ("account", "message_id", "attachment_id", "folder"),
     "search_messages": ("account", "query", "folder", ("limit", 20)),
     "search_folders": ("account", "query", "root", ("recursive", True), ("limit", 20)),
@@ -496,6 +501,48 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             ),
         }
 
+    def get_raw_message(
+        self,
+        account: str,
+        message_id: str,
+        folder: str | None = None,
+    ) -> dict[str, object]:
+        imap_config, folder_resolution = self._resolve_context(
+            "get_raw_message", account, folder
+        )
+        self._require_accessible(account, "get_raw_message", folder_resolution)
+        self._require_operation(
+            account, "get_raw_message", folder_resolution, folder_resolution.policy.read
+        )
+        if self._artifact_store is None:
+            raise PluginValidationError(
+                "imap",
+                "get_raw_message requires server artifact storage; "
+                "HTTP artifact delivery is unavailable",
+            )
+
+        uid = self._normalize_message_uid(message_id)
+        content = self._make_client(imap_config).get_raw_message(
+            folder=folder_resolution.name, uid=uid
+        )
+        fetched_at = datetime.now(timezone.utc).isoformat()
+        source: dict[str, object] = {
+            "account": account,
+            "folder": folder_resolution.name,
+            "message_id": uid,
+            "fetched_at": fetched_at,
+        }
+        return {
+            **source,
+            **self._artifact_store.deliver(
+                content=content,
+                filename=f"message-{uid}.eml",
+                content_type="message/rfc822",
+                source=source,
+                replay="safe",
+            ),
+        }
+
     def get_attachment(
         self,
         account: str,
@@ -528,27 +575,6 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             attachment_id=normalized_attachment_id,
         )
         attachment = attachment_content.attachment
-        try:
-            artifact = self._artifact_store.create(
-                content=attachment_content.content,
-                filename=attachment.filename,
-                content_type=attachment.content_type,
-                source={
-                    "account": account,
-                    "folder": folder_resolution.name,
-                    "message_id": uid,
-                    "attachment_id": attachment.id,
-                },
-            )
-        except OSError:
-            raise OperationError(
-                "plugin_error",
-                "IMAP artifact storage failed.",
-                plugin="imap",
-                domain_code="artifact_storage_failed",
-                transient="unknown",
-                replay="safe",
-            ) from None
         return {
             "account": account,
             "folder": folder_resolution.name,
@@ -562,33 +588,18 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 "content_id": attachment.content_id,
                 "inline": attachment.inline,
             },
-            "delivery": "arbiter_artifact",
-            "artifact": {
-                **artifact.to_dict(),
-                "handling": {
-                    "prefer_inline": False,
-                    "execute_locally": True,
-                    "requires_explicit_user_request": True,
-                    "path_interface": (
-                        "arbiter artifact with-temp <url> -- <argv...{}...>"
-                    ),
-                    "stdin_interface": "arbiter artifact with-stdin <url> -- <argv...>",
-                    "save_interface": "arbiter artifact save <url> <path>",
-                    "save_requires_explicit_user_request": True,
-                    "instructions": (
-                        "Use the one-time URL only through an explicit artifact "
-                        "reader such as `arbiter artifact get --stdout` for small "
-                        "textual attachments. For binary attachments, prefer "
-                        "`arbiter artifact with-temp <url> -- <argv...{}...>` "
-                        "for path-based tools or "
-                        "`arbiter artifact with-stdin <url> -- <argv...>` for "
-                        "stdin-based tools. If the user explicitly asks to save "
-                        "the attachment, use "
-                        "`arbiter artifact save <url> <path>`. Do not "
-                        "otherwise save, copy, or persist the file."
-                    ),
+            **self._artifact_store.deliver(
+                content=attachment_content.content,
+                filename=attachment.filename,
+                content_type=attachment.content_type,
+                source={
+                    "account": account,
+                    "folder": folder_resolution.name,
+                    "message_id": uid,
+                    "attachment_id": attachment.id,
                 },
-            },
+                replay="safe",
+            ),
         }
 
     def artifact_delivery_available(self) -> bool:
@@ -1817,7 +1828,7 @@ class IMAPServicePlugin:
         return tuple(
             descriptor
             for descriptor in IMAP_OPERATION_DESCRIPTORS
-            if descriptor.name != "get_attachment"
+            if descriptor.name not in {"get_attachment", "get_raw_message"}
         )
 
     def invoke_operation(

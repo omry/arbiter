@@ -85,6 +85,7 @@ MAILBOX_OPERATIONS: list[tuple[str, dict[str, Any], str]] = [
     ("test_connection", {"folders": ["INBOX"]}, "folders"),
     ("list_messages", {"folder": "INBOX", "limit": 1}, "folder"),
     ("get_message", {"folder": "INBOX", "uid": "42"}, "folder"),
+    ("get_raw_message", {"folder": "INBOX", "uid": "42"}, "folder"),
     (
         "get_attachment",
         {"folder": "INBOX", "uid": "42", "attachment_id": "part-1"},

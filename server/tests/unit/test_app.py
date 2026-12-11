@@ -172,6 +172,9 @@ class FakeIMAPClient:
         self.get_calls.append({"folder": folder, "uid": uid})
         return self.messages[0]
 
+    def get_raw_message(self, *, folder: str, uid: str) -> bytes:
+        return b"From: sender@example.com\r\n\r\nOriginal body\r\n"
+
     def get_attachment(
         self,
         *,
@@ -259,8 +262,9 @@ class RecordingIMAPClientFactory:
         return client
 
 
-class FakeArtifactStore:
+class FakeArtifactStore(PluginArtifactStore):
     def __init__(self) -> None:
+        self._plugin = "imap"
         self.create_calls: list[dict[str, object]] = []
 
     def create(
@@ -499,6 +503,16 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
             {"account": "personal", "message_id": "42"},
             {
                 "operation": "get_message",
+                "account": "personal",
+                "message_id": "42",
+                "folder": None,
+            },
+        ),
+        (
+            "get_raw_message",
+            {"account": "personal", "message_id": "42"},
+            {
+                "operation": "get_raw_message",
                 "account": "personal",
                 "message_id": "42",
                 "folder": None,
@@ -1223,38 +1237,10 @@ def test_get_attachment_returns_one_time_artifact_descriptor() -> None:
         "inline": False,
     }
     assert result["delivery"] == "arbiter_artifact"
-    assert result["artifact"] == {
-        "id": "art-1",
-        "url": "http://127.0.0.1:8000/_arbiter/artifacts/art-1?nonce=nonce-1",
-        "filename": "contract.pdf",
-        "content_type": "application/pdf",
-        "size": 3,
-        "sha256": "sha256",
-        "created_at": "2026-06-09T00:00:00+00:00",
-        "expires_after_idle_seconds": 600,
-        "one_time": True,
-        "handling": {
-            "prefer_inline": False,
-            "execute_locally": True,
-            "requires_explicit_user_request": True,
-            "path_interface": "arbiter artifact with-temp <url> -- <argv...{}...>",
-            "stdin_interface": "arbiter artifact with-stdin <url> -- <argv...>",
-            "save_interface": "arbiter artifact save <url> <path>",
-            "save_requires_explicit_user_request": True,
-            "instructions": (
-                "Use the one-time URL only through an explicit artifact reader "
-                "such as `arbiter artifact get --stdout` for small textual "
-                "attachments. For binary attachments, prefer "
-                "`arbiter artifact with-temp <url> -- <argv...{}...>` for "
-                "path-based tools or "
-                "`arbiter artifact with-stdin <url> -- <argv...>` for "
-                "stdin-based tools. If the user explicitly asks to save the "
-                "attachment, use "
-                "`arbiter artifact save <url> <path>`. Do not otherwise "
-                "save, copy, or persist the file."
-            ),
-        },
-    }
+    artifact = cast(dict[str, object], result["artifact"])
+    assert artifact["filename"] == "contract.pdf"
+    assert artifact["content_type"] == "application/pdf"
+    assert artifact["size"] == 3
     assert factory.clients[0].get_attachment_calls == [
         {
             "folder": "INBOX",
@@ -1277,7 +1263,8 @@ def test_get_attachment_returns_one_time_artifact_descriptor() -> None:
     ]
 
 
-def test_imap_get_attachment_is_hidden_without_artifact_store() -> None:
+@pytest.mark.parametrize("operation", ["get_attachment", "get_raw_message"])
+def test_imap_artifact_operations_require_artifact_store(operation: str) -> None:
     runtime = _imap_runtime()
     plugin = IMAPServicePlugin()
     context = ServicePluginContext(runtimes=RuntimeRegistry({"imap": runtime}))
@@ -1287,7 +1274,12 @@ def test_imap_get_attachment_is_hidden_without_artifact_store() -> None:
     }
 
     assert "get_message" in operation_names
-    assert "get_attachment" not in operation_names
+    assert operation not in operation_names
+    arguments = {"account": "personal", "message_id": "42"}
+    if operation == "get_attachment":
+        arguments["attachment_id"] = "part-1"
+    with pytest.raises(ValueError, match="requires server artifact storage"):
+        plugin.invoke_operation(operation, arguments, context)
 
 
 def test_search_messages_requires_policy_permission() -> None:

@@ -1327,6 +1327,44 @@ def test_native_http_protocol_returns_artifact_metadata_and_streamed_content(
     assert content.headers["x-arbiter-artifact-sha256"] == metadata_payload["sha256"]
 
 
+@pytest.mark.parametrize(
+    "content_type", ["text/plain", "message/rfc822", "application/octet-stream"]
+)
+def test_generic_delivery_keeps_small_artifacts_out_of_operation_results(
+    tmp_path, content_type
+):
+    class DeliveringPlugin(FakePlugin):
+        def invoke_operation(self, operation, arguments, context):
+            runtime = context.runtimes.require("echo", FakeRuntime)
+            assert runtime.artifact_store is not None
+            return runtime.artifact_store.deliver(
+                content=b"private original bytes",
+                filename="result.bin",
+                content_type=content_type,
+                source={"operation": "echo:make_artifact"},
+            )
+
+    client = _client(tmp_path, plugin=DeliveringPlugin())
+    response = client.post(
+        "/api/v1/operations/echo:make_artifact", json={"args": {"content": "seed"}}
+    )
+    assert response.status_code == 200
+    operation = response.json()
+    artifact = operation["artifacts"][0]
+    assert "inline" not in artifact
+    assert "private original bytes" not in response.content.decode()
+    assert (
+        operation["result"]["artifact"]["handling"][
+            "save_requires_explicit_user_request"
+        ]
+        is True
+    )
+    content = client.get(artifact["content_url"])
+    assert content.status_code == 200
+    assert content.content == b"private original bytes"
+    assert content.headers["x-arbiter-artifact-sha256"] == artifact["sha256"]
+
+
 @pytest.mark.parametrize("cap_delta", [0, -1], ids=["exact-cap", "below-usage"])
 def test_native_http_protocol_keeps_legacy_artifact_access_at_lowered_quota(
     tmp_path, cap_delta
