@@ -73,6 +73,7 @@ def test_operation_schemas_describe_imap_inputs() -> None:
         "get_raw_message",
         "get_attachment",
         "search_messages",
+        "search_messages_in_folders",
         "move_message",
         "mark_message_read",
         "get_message_flags",
@@ -89,6 +90,7 @@ def test_operation_schemas_describe_imap_inputs() -> None:
         "get_raw_message": ["account", "message_id"],
         "get_attachment": ["account", "message_id", "attachment_id"],
         "search_messages": ["account"],
+        "search_messages_in_folders": ["account"],
         "move_message": ["account", "message_id", "destination_folder"],
         "mark_message_read": ["account", "message_id"],
         "get_message_flags": ["account", "message_id"],
@@ -113,6 +115,14 @@ def test_operation_schemas_describe_imap_inputs() -> None:
     assert defaults("list_folders") == {"recursive": False}
     assert defaults("list_messages") == {"limit": 20, "offset": 0}
     assert defaults("search_messages") == {"limit": 20, "offset": 0}
+    assert all(
+        "gmail_query" in cast(dict[str, object], schemas[name]["properties"])
+        for name in ["search_messages", "search_messages_in_folders"]
+    )
+    assert defaults("search_messages_in_folders") == {
+        "limit_per_folder": 20,
+        "all_folders": False,
+    }
     assert defaults("mark_message_read") == {"read": True}
     assert defaults("update_message_flags") == {"add_flags": [], "remove_flags": []}
     assert defaults("append_message") == {"flags": ["SEEN"]}
