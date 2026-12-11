@@ -183,6 +183,14 @@ class IMAPClient:
             attachment_id=attachment_id,
         )
 
+    def get_raw_message(self, *, folder: str, uid: str) -> bytes:
+        """Fetch the original message octets without parsing or changing flags."""
+        validate_imap_string(folder, argument="folder")
+        self._validate_uid(uid)
+        with self._session() as server:
+            self._select_folder(server, folder, readonly=True)
+            return self._fetch_message_bytes(server, uid)
+
     def search_messages(
         self, *, folder: str, query: str, limit: int
     ) -> IMAPMessagePage:
@@ -733,16 +741,34 @@ class IMAPClient:
         status, data = server.uid("FETCH", uid, "(RFC822.SIZE)")
         self._expect_ok(status, data, "fetch message size")
         sizes = []
+        requested_response = False
         for item in data:
             raw = self._raw_fetch_item(item)
             if raw is None:
                 continue
             # Ignore unsolicited size responses for another UID.
-            if [
+            response_uids = [
                 str(value) for value in self._fetch_numeric_attributes(raw, b"UID")
-            ] != [wanted_uid]:
+            ]
+            if not response_uids:
+                if self._fetch_numeric_attributes(raw, b"RFC822.SIZE"):
+                    raise IMAPOperationError("IMAP fetch returned an ambiguous UID")
+                # Independent unsolicited flag updates need not include a UID.
                 continue
+            if wanted_uid in response_uids and response_uids != [wanted_uid]:
+                raise IMAPOperationError("IMAP fetch returned an ambiguous UID")
+            if response_uids != [wanted_uid]:
+                continue
+            requested_response = True
             sizes.extend(self._fetch_numeric_attributes(raw, b"RFC822.SIZE"))
+        if not requested_response:
+            raise IMAPOperationError(
+                "Requested message no longer exists",
+                code="not_found",
+                domain_code="message_not_found",
+                transient="no",
+                replay="safe",
+            )
         if len(sizes) != 1:
             raise IMAPOperationError(
                 f"IMAP fetch for UID {uid} did not return one valid RFC822.SIZE"

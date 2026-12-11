@@ -121,8 +121,8 @@ The IMAP policy gates:
 - standard flag visibility and mutation
 - configured user flag visibility and mutation
 
-When exposed, `imap:get_attachment` is read-only and is governed by the
-effective `read` decision for the selected folder.
+When exposed, `imap:get_attachment` and `imap:get_raw_message` are read-only
+and governed by the effective `read` decision for the selected folder.
 
 Use `op check` to ask why a specific operation payload is allowed or denied
 without calling the upstream IMAP server:
