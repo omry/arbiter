@@ -10,7 +10,7 @@ import imaplib
 import re
 import socket
 import threading
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -1491,6 +1491,72 @@ def test_native_field_search_uses_only_requested_scope(
 
 
 @pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("whole_account", [False, True])
+def test_batch_search_reuses_native_folder_searches_and_reports_missing_folder(
+    imap_server_factory, partial, whole_account, monkeypatch
+):
+    from arbiter_imap import IMAPRuntime
+    from arbiter_imap.config import (
+        IMAPAccessPolicyConfig,
+        IMAPFolderAccessConfig,
+        IMAPFolderAccessRuleConfig,
+    )
+
+    server = imap_server_factory(
+        support_partial_search=partial,
+        selectable_mailboxes={"INBOX", "Sent"},
+        search_uids=("41", "42"),
+    )
+    original_response = server.stop._response
+
+    def response(tag, command, rest):
+        if command == "LIST":
+            return (
+                b'* LIST () "." "INBOX"\r\n'
+                b'* LIST () "." "Missing"\r\n'
+                b'* LIST () "." "Sent"\r\n' + f"{tag} OK LIST complete\r\n".encode()
+            )
+        return original_response(tag, command, rest)
+
+    monkeypatch.setattr(server.stop, "_response", response)
+    runtime = IMAPRuntime(
+        accounts={"test": _client(server)._config},
+        imap_client_factory=IMAPClient,
+        policies={
+            "bot": IMAPAccessPolicyConfig(
+                folder_access=IMAPFolderAccessConfig(
+                    rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+                )
+            )
+        },
+    )
+    search = runtime.search_account if whole_account else runtime.search_messages
+    arguments: dict[str, Any] = (
+        {"limit_per_folder": 1}
+        if whole_account
+        else {"folder": ["INBOX", "Missing", "Sent"], "limit": 1}
+    )
+    result = search(account="test", from_text="sender", body="invoice", **arguments)
+    pages = cast(dict[str, dict[str, Any]], result["results"])
+    assert list(pages) == ["INBOX", "Missing", "Sent"]
+    first, missing, last = pages.values()
+    for page, folder in [(first, "INBOX"), (last, "Sent")]:
+        assert page["account"] == "test" and page["folder"] == folder
+        assert [message["uid"] for message in page["messages"]] == ["42"]
+        assert page["matched_count"] == 2 and page["truncated"] is True
+        assert page["offset"] == 0 and page["pagination_supported"] is partial
+    assert missing["folder"] == "Missing" and "error" in missing
+    searches = [command for command in server.commands if "UID SEARCH" in command]
+    assert (
+        sum(command.endswith('FROM "sender" BODY "invoice"') for command in searches)
+        == 2
+    )
+    assert sum("LOGOUT" in command for command in server.commands) == 3 + whole_account
+    # Missing-mailbox diagnosis also uses LIST on that folder's connection.
+    assert sum(" LIST " in command for command in server.commands) == 1 + whole_account
+
+
+@pytest.mark.parametrize("partial", [False, True])
 def test_native_unicode_combined_filters_preserve_each_literal_and_date_tail(
     imap_server_factory, partial
 ):
@@ -1555,7 +1621,11 @@ def test_gmail_native_search_uses_post_login_capability_and_truthful_count(
     assert [m.uid for m in page.messages] == ["42", "41"]
     assert page.matched_count == 3
     assert not page.pagination_supported
-    assert sum("CAPABILITY" in c for c in server.commands) == 2
+    login_index = next(i for i, c in enumerate(server.commands) if " LOGIN " in c)
+    search_index = next(i for i, c in enumerate(server.commands) if " UID SEARCH " in c)
+    assert any(
+        " CAPABILITY" in c for c in server.commands[login_index + 1 : search_index]
+    )
     searches = [c for c in server.commands if "UID SEARCH" in c]
     assert len(searches) == 1 and "X-GM-RAW" in searches[0]
     assert "RETURN" not in searches[0] and "TEXT" not in searches[0]
