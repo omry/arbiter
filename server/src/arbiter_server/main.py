@@ -58,6 +58,7 @@ from .config import (
     register_configs,
     service_accounts_for,
     service_policies_for,
+    set_config_dir,
 )
 from .file_protection import ensure_runtime_config_permissions
 from .errors import ERROR_STATUS, OperationError, log_unexpected
@@ -2960,7 +2961,9 @@ def _configured_env_file(
     config_file = config_dir / f"{config_name}.yaml"
     if not _display_path_exists(config_file, label="config file"):
         return None
-    env_file = OmegaConf.select(_load_config_file(config_file), ENV_FILE_CONFIG_KEY)
+    root = _load_config_file(config_file)
+    set_config_dir(root, config_dir)
+    env_file = OmegaConf.select(root, ENV_FILE_CONFIG_KEY)
     if env_file in (None, ""):
         return None
     if not isinstance(env_file, str):
@@ -3025,10 +3028,12 @@ def compose_config(
         selected_service_names(
             config_name=config_name, overrides=_strip_arg_separator(overrides)
         )
-        return compose(
+        cfg = compose(
             config_name=config_name,
             overrides=list(_strip_arg_separator(overrides)),
         )
+    set_config_dir(cfg, config_dir_path)
+    return cfg
 
 
 def _env_block_for_path(path: Sequence[str]) -> str:
@@ -3147,6 +3152,7 @@ def _compose_config_for_env_command(
             config_name=config_name,
             overrides=list(_strip_arg_separator(overrides)),
         )
+    set_config_dir(cfg, config_dir_path)
     return config_dir_path, env_file, cfg, collect_env_references(cfg)
 
 
