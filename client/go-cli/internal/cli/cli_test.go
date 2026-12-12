@@ -370,10 +370,11 @@ func TestConfigURLPrintsClientConfigSource(t *testing.T) {
 
 func TestResolveClientConfigUsesTLSCAFile(t *testing.T) {
 	env := testutil.NewCLIEnvironment(t)
+	caPath := filepath.Join(t.TempDir(), "arbiter-local.crt")
 	configPath := env.WriteClientConfig(
 		"arbiter:\n" +
 			"  url: 'https://config.test'\n" +
-			"  tls_ca_file: '/tmp/arbiter-local.crt'\n",
+			fmt.Sprintf("  tls_ca_file: '%s'\n", caPath),
 	)
 
 	resolved, err := cli.ResolveClientConfig(nil, env.LookupEnv, env.HomeDir)
@@ -387,7 +388,7 @@ func TestResolveClientConfigUsesTLSCAFile(t *testing.T) {
 	if resolved.Source != configPath {
 		t.Fatalf("unexpected source: %q", resolved.Source)
 	}
-	if resolved.TLSCAFile != "/tmp/arbiter-local.crt" {
+	if resolved.TLSCAFile != caPath {
 		t.Fatalf("unexpected TLS CA file: %q", resolved.TLSCAFile)
 	}
 }

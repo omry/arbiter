@@ -91,6 +91,61 @@ service-specific config shape.
 At startup, `arbiter-server serve` composes the active config, validates it
 against server and plugin schemas, and only then exposes tools.
 
+## Filesystem paths
+
+Filesystem settings use one selected filesystem config directory, regardless of
+which YAML file, imported group, or package contributes a value. The server's
+default directory is `conf/`; `--config-dir` selects another location.
+
+- Ordinary relative paths start at that selected directory.
+- A path beginning with `@/` starts at its parent: the deployment root.
+- Absolute filesystem paths keep their existing targets.
+
+For example, with `/srv/arbiter/conf` selected:
+
+```yaml
+arbiter:
+  env_file: "@/.arbiter.env"
+  server:
+    tls:
+      cert_file: "@/certs/server.crt"
+      key_file: "@/certs/server.key"
+  storage:
+    server_data_dir: "@/data/server"
+    plugin_data_dir: local-plugin-data
+```
+
+The certificates are under `/srv/arbiter/certs/`, server data is under
+`/srv/arbiter/data/server`, and plugin data is under
+`/srv/arbiter/conf/local-plugin-data`. Quote YAML strings that begin with `@`.
+The root is always the parent of the selected directory, even when that
+directory is named something other than `conf`. No marker file, directory
+search, or Reploy installation metadata is needed.
+
+These rules apply to the client `arbiter.tls_ca_file`, server TLS `cert_file`
+and `key_file`, storage `server_data_dir` and `plugin_data_dir`, root
+`arbiter.env_file`, and `${secret_file:...}` arguments. URLs and ordinary
+strings retain their existing meanings. The `@/` prefix selects a path base;
+it is not a filesystem sandbox.
+
+All imported and packaged configurations use the same selected directory and
+root. Moving the deployment directory together with its config and relative
+files preserves those relationships. Interpolated path settings stay lazy:
+relative environment-variable results use the selected config directory, `@/`
+results use the deployment root, and absolute results keep their targets.
+Secret-file contents remain redacted in config display. Keep `arbiter.env_file`
+in the root config because the server loads it before composing other files.
+
+Command-line value overrides retain their existing working-directory-relative
+behavior for ordinary relative paths. An explicit `@/` in a filesystem value
+selects the deployment root. Command-line input and output paths, such as
+explicit artifact destinations, retain their existing behavior.
+
+Previously, most relative YAML paths used the process working directory. When
+upgrading, update values to use the selected config directory, use `@/` for
+files beneath the deployment root, or use absolute paths for external files.
+Paths in imported configs no longer depend on the imported file's location.
+
 ## Command-line overrides
 
 Commands that compose config accept Hydra/OmegaConf-style overrides. Use
@@ -256,13 +311,13 @@ somewhere else.
 
 Use `CERT_FILES` when you already have certificate files:
 
-```yaml
+```yaml title="conf/arbiter-server.yaml"
 arbiter:
   server:
     tls:
       source: CERT_FILES
-      cert_file: /etc/arbiter/tls/arbiter.crt
-      key_file: /etc/arbiter/tls/arbiter.key
+      cert_file: tls/arbiter.crt
+      key_file: tls/arbiter.key
 ```
 
 The private key file must not be group- or world-readable on Unix-like
@@ -341,9 +396,9 @@ arbiter:
   env_file: ../.arbiter.env
 ```
 
-Relative env file paths are resolved from the config directory. With the staged
-deployment layout, `../.arbiter.env` resolves from `conf/` to `.arbiter.env` at
-the deployment root.
+Relative env file paths are resolved from the root config file's directory.
+With the staged deployment layout, `../.arbiter.env` resolves from `conf/` to
+`.arbiter.env` at the deployment root.
 
 ```bash
 arbiter-server --config-dir ./arbiter-deployment/conf env bootstrap
