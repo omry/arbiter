@@ -25,6 +25,7 @@ from arbiter_server.errors import (
 )
 from arbiter_server.version import distribution_version
 
+from .archive import ArchiveTarget, active_archive, unavailable
 from .config import (
     IMAPAccessPolicyConfig,
     IMAPConfig,
@@ -121,6 +122,8 @@ class IMAPClientProtocol(Protocol):
         before: str | None = None,
         gmail_query: str | None = None,
     ) -> IMAPMessagePage: ...
+
+    def archive_message(self, *, target: ArchiveTarget, uid: str) -> str: ...
 
     def move_message(
         self,
@@ -258,6 +261,7 @@ IMAP_OPERATION_ARGUMENTS: Mapping[str, tuple[_OperationArgumentSpec, ...]] = {
     ),
     "search_account": ("account", ("limit_per_folder", 20), *SEARCH_FIELDS),
     "search_folders": ("account", "query", "root", ("recursive", True)),
+    "archive_message": ("account", "message_id", "folder"),
     "move_message": ("account", "message_id", "destination_folder", "folder"),
     "mark_message_read": ("account", "message_id", "folder", ("read", True)),
     "get_message_flags": ("account", "message_id", "folder"),
@@ -340,6 +344,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         self._artifact_store = artifact_store
         for account in self._accounts.values():
             validate_imap_limits(account.limits)
+            active_archive(account)
         self._validate_policy_references()
 
     def account_summaries(self) -> dict[str, object]:
@@ -819,6 +824,47 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 domain_code=decision.failed_gate or "operation_denied",
             )
 
+    def _prepare_archive(
+        self,
+        account: str,
+        message_id: str,
+        folder: str | None,
+    ) -> tuple[IMAPConfig, ArchiveTarget, str]:
+        config, source = self._resolve_context("archive_message", account, folder)
+        uid = self._normalize_message_uid(message_id)
+        self._require_decision(
+            self._folder_operation_decision(
+                account,
+                "archive_message",
+                source,
+                source.policy.archive,
+                operation_label="archive",
+            ).evaluate()
+        )
+        template = active_archive(config)
+        if template is None:
+            raise unavailable("Archiving requires a configured ACTIVE_ARCHIVE folder.")
+        target = ArchiveTarget(source.name, template, self._resolver(config))
+        if not target.yearly:
+            target.destination({})
+        return config, target, uid
+
+    def archive_message(
+        self,
+        account: str,
+        message_id: str,
+        folder: str | None = None,
+    ) -> dict[str, object]:
+        config, target, uid = self._prepare_archive(account, message_id, folder)
+        destination = self._make_client(config).archive_message(target=target, uid=uid)
+        return {
+            "ok": True,
+            "account": account,
+            "source_folder": target.source,
+            "destination_folder": destination,
+            "message_id": uid,
+        }
+
     def move_message(
         self,
         account: str,
@@ -994,6 +1040,21 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     "folders": [
                         {"folder": folder, "check": check} for folder, check in checks
                     ],
+                }
+            if operation == "archive_message":
+                _, target, _ = self._prepare_archive(
+                    account,
+                    cast(str, arguments.get("message_id")),
+                    cast(str | None, arguments.get("folder")),
+                )
+                return {
+                    "operation": operation_id,
+                    "allowed": True,
+                    "evidence": {
+                        "source_folder": target.source,
+                        "archive_template": target.template,
+                        "destination_policy_pending": target.yearly,
+                    },
                 }
             if operation == "move_message":
                 return self._check_move_message(operation_id, account, arguments)
@@ -1434,6 +1495,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     if isinstance(imap_policy.operation_defaults.move, bool)
                     else {"allowed": imap_policy.operation_defaults.move.allowed}
                 ),
+                "archive": imap_policy.operation_defaults.archive.value,
                 "mark_read": imap_policy.operation_defaults.mark_read.value,
                 "delete": imap_policy.operation_defaults.delete.value,
                 "folder_append": imap_policy.operation_defaults.folder_append.value,
@@ -1721,8 +1783,8 @@ folders:
   Drafts:
     description: Draft messages.
     kind: DRAFTS
-    # Optional folder kind: INBOX, ALL, ARCHIVE, DRAFTS, FLAGGED, JUNK, SENT, or TRASH.
-    # These map to IMAP special-use mailbox attributes.
+    # Optional folder kind: INBOX, ALL, ARCHIVE, ACTIVE_ARCHIVE, DRAFTS, FLAGGED, JUNK, SENT, or TRASH.
+    # ACTIVE_ARCHIVE selects the destination for archive_message.
 """
 
 
@@ -1755,6 +1817,7 @@ operation_defaults:
   read: allow
   search: allow
   move: false
+  archive: deny
   mark_read: deny
   delete: deny
   folder_append: deny
@@ -1869,6 +1932,7 @@ class IMAPServicePlugin:
         for account_name, imap_config in sorted(imap_accounts.items()):
             try:
                 validate_imap_limits(imap_config.limits)
+                active_archive(imap_config)
             except ValueError as exc:
                 errors.append(ConfigCheckIssue(message=str(exc), account=account_name))
                 continue
