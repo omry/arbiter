@@ -49,8 +49,7 @@ List folders, then list messages in one folder:
 ```bash
 arbiter op run imap:list_folders --args '{
   "account": "bot",
-  "recursive": false,
-  "limit": 10
+  "recursive": false
 }'
 
 arbiter op run imap:list_messages --args '{

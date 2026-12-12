@@ -38,6 +38,20 @@ returns `folder_not_selectable`. Folder names, including leading and trailing
 spaces, are preserved for selection and policy decisions. Pass the exact
 returned name as `folder`, `destination_folder`, or `root`.
 
+`root` is an exact server folder name, not a name prefix or wildcard. When it is
+provided, results contain its descendants and exclude the root itself. For
+example, with a `/` delimiter, `root: "Archive"` can include `Archive/2026`
+but not `Archive` or `Archived`. Omit `root` to browse from the account root.
+`imap:list_folders` defaults to `recursive: false`, returning only immediate
+children; `imap:search_folders` defaults to `recursive: true`, searching all
+descendants. In a flat namespace (`delimiter: null`), all folders are top-level
+and have no descendants.
+
+`imap:search_folders` applies a case-insensitive substring match to the server
+folder name, configured description, or configured kind. It does not search
+message subjects, bodies, or other message contents. A server folder does not
+need a configured metadata entry to appear or match by name.
+
 Folder list and search return every accessible match in exact-name alphabetical order;
 they have no folder-count limit or pagination. The former `limit` input and
 `limit`/`truncated` response fields have been removed from these two operations.
