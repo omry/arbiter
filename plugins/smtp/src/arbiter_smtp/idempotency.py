@@ -15,6 +15,8 @@ class SMTPIdempotencyResult:
     recipient_count: int
     sent_copy: dict[str, object] | None = None
     sent_copy_message_bytes: bytes | None = None
+    source: dict[str, str] | None = None
+    mark_answered: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,8 @@ def _encode_record(record: SMTPIdempotencyRecord) -> str:
                 None
                 if record.result is None
                 else {
+                    "source": record.result.source,
+                    "mark_answered": record.result.mark_answered,
                     "message_id": record.result.message_id,
                     "recipient_count": record.result.recipient_count,
                     "sent_copy": record.result.sent_copy,
@@ -100,6 +104,13 @@ def _decode_record(raw_record: str) -> SMTPIdempotencyRecord:
         return SMTPIdempotencyRecord(payload_hash=payload_hash)
     if not isinstance(raw_result, dict):
         raise ValueError("SMTP idempotency cache contains an invalid result")
+    for key in ("source", "mark_answered"):
+        value = raw_result.get(key)
+        if value is not None and (
+            not isinstance(value, dict)
+            or not all(isinstance(v, str) for v in value.values())
+        ):
+            raise ValueError("Invalid SMTP reply record")
     message_id = raw_result.get("message_id")
     recipient_count = raw_result.get("recipient_count")
     sent_copy = raw_result.get("sent_copy")
@@ -124,6 +135,8 @@ def _decode_record(raw_record: str) -> SMTPIdempotencyRecord:
     return SMTPIdempotencyRecord(
         payload_hash=payload_hash,
         result=SMTPIdempotencyResult(
+            source=raw_result.get("source"),
+            mark_answered=raw_result.get("mark_answered"),
             message_id=message_id,
             recipient_count=recipient_count,
             sent_copy=sent_copy,

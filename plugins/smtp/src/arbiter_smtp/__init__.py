@@ -3,19 +3,15 @@ from __future__ import annotations
 from _thread import LockType
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from dataclasses import asdict, dataclass, replace
 from email import policy as email_policy
-from email.message import EmailMessage
-from email.utils import format_datetime, formataddr, make_msgid
 import hashlib
-import json
 import secrets
 import smtplib
 import sqlite3
 import threading
 from time import monotonic
-from typing import Callable, Protocol, cast
+from typing import Any, Callable, Protocol, cast
 
 from hydra.core.config_store import ConfigStore
 from diskcache import Timeout as DiskCacheTimeout
@@ -43,6 +39,13 @@ from .config import (
 )
 from .idempotency import SMTPIdempotencyResult, SMTPIdempotencyStore
 from .errors import SMTPPreSubmissionError, smtp_operation_error
+from .composition import Composed, Mailbox, compose, digest, mailbox_address
+from .inputs import (
+    COMPOSE_OPERATIONS,
+    PreviewEmailInput,
+    PreviewReplyInput,
+    SendEmailInput,
+)
 from .runtime_policy import _SMTPRuntimePolicyMixin
 
 SERVER_API_VERSION = "0.9"
@@ -55,6 +58,8 @@ class SendEmailResult:
     recipient_count: int
     sent_copy: dict[str, object] | None = None
     idempotency_replayed: bool = False
+    source: dict[str, str] | None = None
+    mark_answered: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +82,11 @@ class SMTPSentCopyError(OperationError, RuntimeError):
                 "steps": {
                     "smtp_submission": "succeeded",
                     "sent_copy": "unknown" if uncertain else "failed",
+                    **(
+                        {"mark_answered": result.mark_answered["status"]}
+                        if result.mark_answered
+                        else {}
+                    ),
                 }
             },
             replay=(
@@ -170,43 +180,6 @@ def _smtp_live_auth_error(smtp_config: SMTPConfig) -> str | None:
             "SMTP account missing username and password for live authentication check"
         )
     return None
-
-
-@dataclass(frozen=True)
-class SendEmailInput:
-    account: str = field(
-        metadata={"description": "Configured SMTP account name."},
-    )
-    to: list[str] = field(
-        metadata={"description": "Primary recipient email addresses."},
-    )
-    subject: str = field(metadata={"description": "Email subject line."})
-    text_body: str | None = field(
-        default=None,
-        metadata={"description": "Plain text body."},
-    )
-    html_body: str | None = field(
-        default=None,
-        metadata={"description": "HTML body."},
-    )
-    cc: list[str] | None = field(
-        default=None,
-        metadata={"description": "CC recipient email addresses."},
-    )
-    bcc: list[str] | None = field(
-        default=None,
-        metadata={"description": "BCC recipient email addresses."},
-    )
-    idempotency_key: str | None = field(
-        default=None,
-        metadata={
-            "description": (
-                "Optional retry token for this logical email send. Generate a "
-                "unique stable key for a send attempt and reuse it only when "
-                "retrying the same account, recipients, subject, and body."
-            )
-        },
-    )
 
 
 class SMTPRuntime(_SMTPRuntimePolicyMixin):
@@ -311,6 +284,142 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
             }
         return results
 
+    def _compose(
+        self, request: PreviewEmailInput | PreviewReplyInput, imap: Mailbox | None
+    ) -> Composed:
+        config, _ = self._resolve_context(request.account)
+        mail = compose(config, request, imap)
+        return replace(
+            mail,
+            to=self._normalize_recipients("to", mail.to),
+            cc=self._normalize_recipients("cc", mail.cc),
+            bcc=self._normalize_recipients("bcc", mail.bcc),
+            subject=self._normalize_subject(mail.subject),
+        )
+
+    def _send_check(
+        self, mail: Composed, sent_copy: dict[str, object] | None
+    ) -> dict[str, object]:
+        _, policy = self._resolve_context(mail.account)
+        return self._check_send_decision(
+            operation_id="smtp:reply_email" if mail.source else "smtp:send_email",
+            account=mail.account,
+            smtp_policy=policy,
+            recipients=mail.policy_recipients,
+            sent_copy_result=sent_copy,
+        )
+
+    def _plan(
+        self, mail: Composed, imap: Mailbox | None, sent_copy: dict[str, object]
+    ) -> dict[str, Any]:
+        _, policy = self._resolve_context(mail.account)
+        answered: dict[str, object] = {"planned": False, "reason": "New message."}
+        if mail.source and imap:
+            check = imap.check_operation(
+                "update_message_flags",
+                {
+                    "account": mail.account,
+                    "folder": mail.source["folder"],
+                    "message_id": mail.source["message_id"],
+                    "add_flags": ["ANSWERED"],
+                },
+            )
+            answered = (
+                {"planned": True}
+                if check["allowed"]
+                else {
+                    "planned": False,
+                    "reason": "IMAP policy does not allow marking Answered.",
+                }
+            )
+        draft: dict[str, object] = {
+            "allowed": False,
+            "reason": "No matching IMAP draft support.",
+        }
+        if imap and hasattr(imap, "draft_destination"):
+            try:
+                folder = imap.draft_destination(mail.account)
+                draft = {
+                    "allowed": True,
+                    "account": mail.account,
+                    "folder": folder,
+                    "flags": ["DRAFT", "SEEN"],
+                    "on_repeat": "append",
+                }
+            except OperationError as exc:
+                draft = {
+                    "allowed": False,
+                    "reason": exc.message,
+                    "code": exc.domain_code,
+                }
+        copy = {
+            **sent_copy,
+            "planned": sent_copy["status"] == "resolved",
+            "on_failure": policy.sent_copy.on_failure.value,
+        }
+        if sent_copy["status"] == "disabled":
+            copy["reason"] = "Disabled by SMTP policy."
+        if copy["status"] == "skipped" and copy.get("error_type"):
+            copy["reason"] = "Sent-copy destination could not be resolved."
+        result = asdict(mail)
+        result["from"] = result.pop("sender")
+        result["in_reply_to"] = mail.source["rfc_message_id"] if mail.source else None
+        result["attachments"] = []
+        result["effects"] = {"sent_copy": copy, "mark_answered": answered}
+        check = self._send_check(mail, sent_copy)
+        if check.get("failed_gate") in (
+            "blocked_recipient",
+            "blocked_domain",
+            "allowed_recipients",
+            "max_recipients_per_message",
+        ):
+            draft = {"allowed": False, "reason": check["why_not"]}
+        result["draft"] = draft
+        # Do not bind volatile rate counters, timestamps, MIME boundaries or a new Message-ID.
+        result["preview_digest"] = digest(result)
+        result["send"] = {
+            k: v for k, v in check.items() if k in ("allowed", "why_not", "failed_gate")
+        }
+        return result
+
+    def _preview(self, mail: Composed, imap: Mailbox | None) -> dict[str, object]:
+        config, policy = self._resolve_context(mail.account)
+        copy = self._check_sent_copy_destination(
+            account=mail.account, smtp_config=config, smtp_policy=policy
+        )
+        return self._plan(mail, imap, copy)
+
+    @staticmethod
+    def _verify_preview(plan: Mapping[str, object], expected: str) -> None:
+        if expected != plan["preview_digest"]:
+            raise PluginValidationError(
+                "smtp",
+                "Preview changed. Review a new preview.",
+                code="conflict",
+                domain_code="preview_changed",
+            )
+
+    def _save_draft(
+        self, mail: Composed, imap: Mailbox | None, expected: str
+    ) -> dict[str, object]:
+        config, policy = self._resolve_context(mail.account)
+        self._enforce_policy(mail.account, policy, mail.policy_recipients)
+        if imap is None or not hasattr(imap, "draft_destination"):
+            raise PluginValidationError(
+                "smtp", "IMAP drafts unavailable", domain_code="draft_unavailable"
+            )
+        self._verify_preview(self._preview(mail, imap), expected)
+        message = mail.render(self._sender_domain(config), draft=True)
+        saved = imap.save_composed_draft(
+            mail.account, message.as_string(policy=email_policy.SMTP)
+        )
+        return {
+            **saved,
+            "status": "draft_saved",
+            "source": mail.source,
+            "submitted": False,
+        }
+
     def send_email(
         self,
         account: str,
@@ -322,39 +431,22 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
         bcc: list[str] | None = None,
         idempotency_key: str | None = None,
     ) -> SendEmailResult:
+        request = PreviewEmailInput(account, to, subject, text_body, html_body, cc, bcc)
+        return self._submit(self._compose(request, None), None, idempotency_key, None)
+
+    def _submit(
+        self,
+        mail: Composed,
+        imap: Mailbox | None,
+        idempotency_key: str | None,
+        preview_digest: str | None,
+    ) -> SendEmailResult:
+        account = mail.account
         smtp_config, smtp_policy = self._resolve_context(account)
-        recipients_to = self._normalize_recipients("to", to)
-        recipients_cc = self._normalize_recipients("cc", cc or [])
-        recipients_bcc = self._normalize_recipients("bcc", bcc or [])
-
-        if not text_body and not html_body:
-            raise PluginValidationError(
-                "smtp", "send_email requires text_body or html_body"
-            )
-
-        normalized_subject = self._normalize_subject(subject)
-
-        sender = formataddr((smtp_config.from_name, smtp_config.from_email))
-        message = EmailMessage()
-        message["From"] = sender
-        message["To"] = ", ".join(recipients_to)
-        if recipients_cc:
-            message["Cc"] = ", ".join(recipients_cc)
-        message["Subject"] = normalized_subject
-        message["Date"] = format_datetime(datetime.now(timezone.utc))
-        message["Message-ID"] = make_msgid(domain=self._sender_domain(smtp_config))
-
-        if text_body:
-            message.set_content(text_body)
-            if html_body:
-                message.add_alternative(html_body, subtype="html")
-        else:
-            message.set_content(html_body or "", subtype="html")
+        envelope_recipients = mail.envelope
+        self._enforce_policy(account, smtp_policy, mail.policy_recipients)
+        message = mail.render(self._sender_domain(smtp_config))
         message_bytes = message.as_bytes(policy=email_policy.SMTP)
-
-        envelope_recipients = recipients_to + recipients_cc + recipients_bcc
-        self._enforce_policy(account, smtp_policy, envelope_recipients)
-
         normalized_idempotency_key = self._normalize_idempotency_key(idempotency_key)
         payload_hash: str | None = None
         cache_key: str | None = None
@@ -364,13 +456,17 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
                 policy=smtp_config.policy,
                 sender=smtp_config.from_email,
                 sender_name=smtp_config.from_name,
-                to=recipients_to,
-                cc=recipients_cc,
-                bcc=recipients_bcc,
-                subject=normalized_subject,
-                text_body=text_body,
-                html_body=html_body,
+                to=mail.to,
+                cc=mail.cc,
+                bcc=mail.bcc,
+                subject=mail.subject,
+                text_body=mail.text_body,
+                html_body=mail.html_body,
             )
+            if mail.source or preview_digest is not None:
+                payload_hash = digest(
+                    [payload_hash, mail.source, mail.references, preview_digest]
+                )
             cache_key = self._idempotency_cache_key(
                 account=account,
                 idempotency_key=normalized_idempotency_key,
@@ -382,6 +478,7 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
                     smtp_config=smtp_config,
                     cache_key=cache_key,
                     payload_hash=payload_hash,
+                    preview_bound=preview_digest is not None,
                 )
             except (OSError, sqlite3.Error, DiskCacheTimeout):
                 # Prior submission state may be inaccessible; do not claim
@@ -424,6 +521,23 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
                     sent_copy_decision.why_not
                     or "send_email sent-copy preflight failed"
                 )
+            answered: dict[str, str] | None = None
+            if mail.source or preview_digest is not None:
+                copy = sent_copy_result
+                if sent_copy_destination:
+                    copy = self._sent_copy_outcome(
+                        "resolved",
+                        account=sent_copy_destination.account,
+                        folder=sent_copy_destination.folder,
+                    )
+                assert copy is not None
+                plan = self._plan(mail, imap, copy)
+                if preview_digest is not None:
+                    self._verify_preview(plan, preview_digest)
+                if mail.source:
+                    answered = {"status": "skipped"}
+                    if plan["effects"]["mark_answered"]["planned"]:
+                        answered = {"status": "planned"}
             self._consume_rate_limit(account, smtp_policy)
             smtp_client = self._smtp_client_factory(smtp_config)
             smtp_client.send(
@@ -459,8 +573,27 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
                 reason="sent copy destination was not resolved",
             )
 
+        if mail.source:
+            sent_copy_result["source"] = mail.source
+            if answered == {"status": "planned"} and imap:
+                try:
+                    imap.mark_answered(
+                        account,
+                        mail.source["folder"],
+                        mail.source["message_id"],
+                        mail.source["uid_validity"],
+                    )
+                    answered = {"status": "succeeded"}
+                except Exception:
+                    answered = {
+                        "status": "failed",
+                        "reason": "Could not confirm the Answered flag.",
+                    }
+
         result = SendEmailResult(
-            tool="send_email",
+            tool="reply_email" if mail.source else "send_email",
+            source=mail.source,
+            mark_answered=answered,
             message_id=str(message["Message-ID"]),
             recipient_count=len(envelope_recipients),
             sent_copy=sent_copy_result,
@@ -471,11 +604,17 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
                 cache_key=cache_key,
                 payload_hash=payload_hash,
                 result=SMTPIdempotencyResult(
+                    source=result.source,
+                    mark_answered=result.mark_answered,
                     message_id=result.message_id,
                     recipient_count=result.recipient_count,
                     sent_copy=result.sent_copy,
-                    sent_copy_message_bytes=self._sent_copy_retry_message_bytes(
-                        sent_copy_result, message_bytes
+                    sent_copy_message_bytes=(
+                        None
+                        if preview_digest is not None and sent_copy_destination is None
+                        else self._sent_copy_retry_message_bytes(
+                            sent_copy_result, message_bytes
+                        )
                     ),
                 ),
             )
@@ -488,55 +627,48 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
         self,
         operation: str,
         arguments: Mapping[str, object],
+        imap: Mailbox | None = None,
     ) -> dict[str, object]:
         operation_id = f"smtp:{operation}"
-        if operation != "send_email":
-            return {
-                "operation": operation_id,
-                "allowed": False,
-                "why_not": f"unknown SMTP operation: {operation}",
-            }
-        account = cast(str, arguments.get("account"))
         try:
-            smtp_config, smtp_policy = self._resolve_context(account)
-            recipients_to = self._normalize_recipients(
-                "to", cast(list[str], arguments.get("to"))
+            request = _request(operation, arguments)
+            config, policy = self._resolve_context(request.account)
+            if isinstance(request, PreviewReplyInput):
+                if imap is None or not hasattr(imap, "read_reply_source"):
+                    raise PluginValidationError("smtp", "IMAP reply unavailable")
+                if not request.text_body and not request.html_body:
+                    raise PluginValidationError(
+                        "smtp", "Reply requires text_body or html_body"
+                    )
+                read = imap.check_operation("get_message", arguments)
+                if not read["allowed"]:
+                    return {**read, "operation": operation_id}
+                if operation == "save_reply_draft":
+                    imap.draft_destination(request.account)
+                return {
+                    "operation": operation_id,
+                    "allowed": True,
+                    "evidence": {
+                        "source_read_allowed": True,
+                        "composition_pending": True,
+                    },
+                }
+            mail = self._compose(request, imap)
+            if operation == "save_email_draft":
+                self._enforce_policy(mail.account, policy, mail.policy_recipients)
+                if imap is None:
+                    raise PluginValidationError("smtp", "IMAP draft unavailable")
+                return {
+                    "operation": operation_id,
+                    "allowed": True,
+                    "evidence": {"folder": imap.draft_destination(mail.account)},
+                }
+            if operation == "preview_email":
+                return {"operation": operation_id, "allowed": True}
+            copy = self._check_sent_copy_destination(
+                account=mail.account, smtp_config=config, smtp_policy=policy
             )
-            recipients_cc = self._normalize_recipients(
-                "cc", cast(list[str] | None, arguments.get("cc")) or []
-            )
-            recipients_bcc = self._normalize_recipients(
-                "bcc", cast(list[str] | None, arguments.get("bcc")) or []
-            )
-            text_body = cast(str | None, arguments.get("text_body"))
-            html_body = cast(str | None, arguments.get("html_body"))
-            if not text_body and not html_body:
-                raise PluginValidationError(
-                    "smtp", "send_email requires text_body or html_body"
-                )
-            self._normalize_subject(cast(str, arguments.get("subject")))
-
-            recipients = recipients_to + recipients_cc + recipients_bcc
-            send_decision = self._send_policy_decision(
-                account_name=account,
-                smtp_policy=smtp_policy,
-                recipients=recipients,
-            ).evaluate()
-            if not send_decision.allowed:
-                return self._decision_check_result(operation_id, send_decision)
-
-            sent_copy_result = self._check_sent_copy_destination(
-                account=account,
-                smtp_config=smtp_config,
-                smtp_policy=smtp_policy,
-            )
-            return self._check_send_decision(
-                operation_id=operation_id,
-                account=account,
-                smtp_policy=smtp_policy,
-                recipients=recipients,
-                sent_copy_result=sent_copy_result,
-            )
+            return self._send_check(mail, copy)
         except Exception as exc:
             return {
                 "operation": operation_id,
@@ -573,7 +705,7 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
         account: str,
         smtp_config: SMTPConfig,
         smtp_policy: SMTPServicePolicyConfig,
-    ) -> dict[str, object] | None:
+    ) -> dict[str, object]:
         if not smtp_policy.sent_copy.enabled:
             return self._sent_copy_outcome("disabled", account=account)
 
@@ -758,6 +890,7 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
         smtp_config: SMTPConfig,
         smtp_policy: SMTPServicePolicyConfig,
         result: SMTPIdempotencyResult,
+        preview_bound: bool,
     ) -> SendEmailResult:
         sent_copy_result = result.sent_copy
         if result.sent_copy_message_bytes is not None:
@@ -767,7 +900,17 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
                 smtp_policy=smtp_policy,
                 enforce_required=False,
             )
-            sent_copy_result = resolved_result
+            # A completed submission may be replayed after configuration changes.
+            # Only retry an approved append to its original destination.
+            if preview_bound and (
+                destination is None
+                or not result.sent_copy
+                or destination.folder != result.sent_copy.get("folder")
+                or destination.account != result.sent_copy.get("account")
+            ):
+                destination = None
+            else:
+                sent_copy_result = resolved_result
             if destination is not None:
                 sent_copy_result = self._append_sent_copy(
                     destination=destination,
@@ -779,8 +922,12 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
                 account=account,
                 reason="sent copy destination was not resolved",
             )
+        if result.source:
+            sent_copy_result["source"] = result.source
         replayed_result = SendEmailResult(
-            tool="send_email",
+            tool="reply_email" if result.source else "send_email",
+            source=result.source,
+            mark_answered=result.mark_answered,
             message_id=result.message_id,
             recipient_count=result.recipient_count,
             sent_copy=sent_copy_result,
@@ -811,6 +958,20 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
 
     def _validate_config(self) -> None:
         for account_name, smtp_config in sorted(self._accounts.items()):
+            for field_name, values in (
+                ("from_email", (smtp_config.from_email,)),
+                ("aliases", smtp_config.aliases),
+            ):
+                for value in values:
+                    try:
+                        mailbox_address(value)
+                    except PluginValidationError as exc:
+                        raise PluginValidationError(
+                            "smtp",
+                            "SMTP account "
+                            f"{account_name} {field_name} must contain "
+                            "one valid ASCII mailbox per entry.",
+                        ) from exc
             if smtp_config.policy not in self._policies:
                 raise PluginValidationError(
                     "smtp",
@@ -994,10 +1155,7 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
             "text_body": text_body,
             "html_body": html_body,
         }
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
-            "utf-8"
-        )
-        return hashlib.sha256(encoded).hexdigest()
+        return digest(payload)
 
     def _idempotency_cache_key(self, *, account: str, idempotency_key: str) -> str:
         return f"smtp:{account}:{idempotency_key}"
@@ -1027,6 +1185,7 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
         smtp_config: SMTPConfig,
         cache_key: str,
         payload_hash: str,
+        preview_bound: bool,
     ) -> SendEmailResult | None:
         # Serialize completed-record recovery as well as reservation so
         # concurrent same-key retries cannot both append a failed sent copy.
@@ -1076,12 +1235,15 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
                     smtp_config=smtp_config,
                     smtp_policy=smtp_policy,
                     result=record.result,
+                    preview_bound=preview_bound,
                 )
                 self._store_submitted_result(
                     smtp_policy,
                     cache_key=cache_key,
                     payload_hash=payload_hash,
                     result=SMTPIdempotencyResult(
+                        source=replayed_result.source,
+                        mark_answered=replayed_result.mark_answered,
                         message_id=replayed_result.message_id,
                         recipient_count=replayed_result.recipient_count,
                         sent_copy=replayed_result.sent_copy,
@@ -1096,7 +1258,9 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
                 )
                 return replayed_result
             replayed_result = SendEmailResult(
-                tool="send_email",
+                tool="reply_email" if record.result.source else "send_email",
+                source=record.result.source,
+                mark_answered=record.result.mark_answered,
                 message_id=record.result.message_id,
                 recipient_count=record.result.recipient_count,
                 sent_copy=record.result.sent_copy,
@@ -1125,6 +1289,8 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
         except Exception:
             sent_copy_status = (result.sent_copy or {}).get("status")
             steps = {"smtp_submission": "succeeded", "idempotency_record": "failed"}
+            if result.mark_answered:
+                steps["mark_answered"] = result.mark_answered["status"]
             if sent_copy_status in {"saved", "failed", "unknown"}:
                 steps["sent_copy"] = (
                     "succeeded"
@@ -1282,6 +1448,8 @@ password: ${{oc.env:SMTP_{env_suffix}_PASSWORD}}
 # Sender identity used in message headers.
 from_email: agent@example.com
 from_name: Arbiter
+# Other addresses to exclude from inferred reply recipients.
+aliases: []
 
 # TLS mode: starttls, implicit, or none.
 tls: starttls
@@ -1327,6 +1495,19 @@ sent_copy:
   enabled: true
   on_failure: warn
 """
+
+
+def _request(
+    operation: str, arguments: Mapping[str, object]
+) -> PreviewEmailInput | PreviewReplyInput:
+    values = dict(arguments)
+    values.pop("preview_digest", None)
+    values.pop("idempotency_key", None)
+    if operation in ("reply_email", "preview_reply", "save_reply_draft"):
+        return PreviewReplyInput(**cast(dict[str, Any], values))
+    if operation in ("send_email", "preview_email", "save_email_draft"):
+        return PreviewEmailInput(**cast(dict[str, Any], values))
+    raise PluginValidationError("smtp", f"unknown SMTP operation: {operation}")
 
 
 class SMTPServicePlugin:
@@ -1458,7 +1639,7 @@ class SMTPServicePlugin:
     ) -> CapabilityDescriptor:
         return CapabilityDescriptor(
             name=self.name,
-            description="Send email through configured SMTP accounts.",
+            description="Preview and send email, compose threaded replies and save IMAP drafts.",
         )
 
     def describe_operations(
@@ -1471,6 +1652,12 @@ class SMTPServicePlugin:
                 description=SEND_EMAIL_DESCRIPTION,
                 input_schema=SendEmailInput,
             ),
+            *(
+                op
+                for op in COMPOSE_OPERATIONS
+                if op.name == "preview_email"
+                or hasattr(context.runtimes.runtimes.get("imap"), "read_reply_source")
+            ),
         )
 
     def invoke_operation(
@@ -1479,37 +1666,27 @@ class SMTPServicePlugin:
         arguments: Mapping[str, object],
         context: ServicePluginContext,
     ) -> object:
-        if operation != "send_email":
-            raise PluginValidationError("smtp", f"unknown SMTP operation: {operation}")
-
         runtime = context.runtimes.require(self.name, SMTPRuntime)
+        imap = cast(Mailbox | None, context.runtimes.runtimes.get("imap"))
+        mail = runtime._compose(_request(operation, arguments), imap)
+        if operation in ("preview_email", "preview_reply"):
+            return runtime._preview(mail, imap)
+        if operation in ("save_email_draft", "save_reply_draft"):
+            return runtime._save_draft(
+                mail, imap, cast(str, arguments["preview_digest"])
+            )
         try:
-            result = runtime.send_email(
-                account=cast(str, arguments.get("account")),
-                to=cast(list[str], arguments.get("to")),
-                subject=cast(str, arguments.get("subject")),
-                text_body=cast(str | None, arguments.get("text_body")),
-                html_body=cast(str | None, arguments.get("html_body")),
-                cc=cast(list[str] | None, arguments.get("cc")),
-                bcc=cast(list[str] | None, arguments.get("bcc")),
-                idempotency_key=cast(str | None, arguments.get("idempotency_key")),
+            result = runtime._submit(
+                mail,
+                imap,
+                cast(str | None, arguments.get("idempotency_key")),
+                cast(str | None, arguments.get("preview_digest")),
             )
         except (smtplib.SMTPException, OSError) as exc:
-            recipients = (
-                runtime._normalize_recipients(
-                    "to", cast(list[str], arguments.get("to"))
-                )
-                + runtime._normalize_recipients(
-                    "cc", cast(list[str], arguments.get("cc") or [])
-                )
-                + runtime._normalize_recipients(
-                    "bcc", cast(list[str], arguments.get("bcc") or [])
-                )
-            )
             raise smtp_operation_error(
                 exc,
-                recipient_count=len(recipients),
-                attempted_recipients=recipients,
+                recipient_count=len(mail.envelope),
+                attempted_recipients=mail.envelope,
             ) from None
         return {
             "ok": True,
@@ -1517,6 +1694,15 @@ class SMTPServicePlugin:
             "recipient_count": result.recipient_count,
             "sent_copy": result.sent_copy,
             "idempotency_replayed": result.idempotency_replayed,
+            **(
+                {
+                    "source": result.source,
+                    "mark_answered": result.mark_answered,
+                    "submitted": True,
+                }
+                if result.source
+                else {}
+            ),
         }
 
     def check_operation(
@@ -1526,7 +1712,11 @@ class SMTPServicePlugin:
         context: ServicePluginContext,
     ) -> dict[str, object]:
         runtime = context.runtimes.require(self.name, SMTPRuntime)
-        return runtime.check_operation(operation, arguments)
+        return runtime.check_operation(
+            operation,
+            arguments,
+            cast(Mailbox | None, context.runtimes.runtimes.get("imap")),
+        )
 
 
 def plugin() -> SMTPServicePlugin:

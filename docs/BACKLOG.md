@@ -106,15 +106,6 @@ This file is the day-to-day queue for design and implementation gaps.
       APIs do not overlap confusingly; update operation schema and docs if the
       change is accepted; and add tests covering bounded recent-message lists.
 
-- [ ] `P2` Provide a simple draft-message API.
-      `save_draft` should be as straightforward for agents as `send_email`.
-      Agents should not need to compose RFC message bytes for the common draft
-      creation flow. Acceptance checks: design a high-level draft operation with
-      fields such as recipients, subject, body, attachments, and flags; reuse
-      the message-building path where appropriate; keep a low-level append path
-      for advanced callers if still needed; and add operation schema and runtime
-      tests for the common draft workflow.
-
 - [ ] `P2` Consider returning operation timing information to clients.
       Agents and operators should be able to tell how long Arbiter waited on
       upstream services, especially when mail providers are slow or timeouts are
@@ -251,21 +242,6 @@ This file is the day-to-day queue for design and implementation gaps.
       workflows for attaching files; and add unit/integration coverage for
       attachment MIME construction, policy failures, retry behavior, and
       Sent-copy preservation.
-
-- [ ] `P2` Add SMTP reply-message support.
-      SMTP can send a new message, but agents also need a controlled way to
-      send a response that is explicitly linked to the message being replied
-      to. Acceptance checks: define the reply input contract, including a
-      stable replied-to identifier such as source plugin, account, folder, UID,
-      and/or RFC 5322 `Message-ID`; generate correct `In-Reply-To` and
-      `References` headers when the original message id is available; preserve
-      the replied-to identifier in operation results, Sent-copy metadata, and
-      idempotency records; decide whether reply support is part of
-      `smtp:send_email` or a separate `smtp:reply_email` operation; enforce
-      recipient and sender policy before SMTP submission; document the
-      IMAP-to-SMTP reply workflow; and add tests for header construction,
-      missing or ambiguous original-message ids, retries, and Sent-copy
-      preservation.
 
 - [ ] `P2` Add per-account service smoke tests. Each service plugin should be
       able to register a quick stateless account test that uses the configured

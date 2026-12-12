@@ -14,6 +14,10 @@ class SizeAwareServer:
         self.calls: list[tuple[str, tuple[object, ...]]] = []
         self.selected: list[bool] = []
 
+    def response(self, code):
+        assert code == "UIDVALIDITY"
+        return code, [b"17"]
+
     def select(self, mailbox, readonly=False):
         self.selected.append(readonly)
         return "OK", [b"1"]
@@ -36,7 +40,8 @@ class SizeAwareServer:
 
 
 @pytest.mark.parametrize(
-    "operation", ["get_message", "get_attachment", "get_raw_message"]
+    "operation",
+    ["get_message", "get_attachment", "get_raw_message", "read_reply_source"],
 )
 def test_default_message_limit_rejects_before_mime_parsing(monkeypatch, operation):
     oversized = b"x" * (50 * 1024 * 1024 + 1)
@@ -48,7 +53,12 @@ def test_default_message_limit_rejects_before_mime_parsing(monkeypatch, operatio
         lambda **kwargs: pytest.fail("oversized content must not be parsed"),
     )
     arguments: dict[str, object] = {"folder": "INBOX"}
-    if operation in {"get_message", "get_attachment", "get_raw_message"}:
+    if operation in {
+        "get_message",
+        "get_attachment",
+        "get_raw_message",
+        "read_reply_source",
+    }:
         arguments["uid"] = "42"
     if operation == "get_attachment":
         arguments["attachment_id"] = "part-1"

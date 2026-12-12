@@ -1024,9 +1024,8 @@ def test_arbiter_clients_op_list(
     smtp_desc = json.loads(smtp_desc_result.stdout)
     assert smtp_desc["kind"] == "plugin"
     assert smtp_desc["id"] == "smtp"
-    assert [operation["id"] for operation in smtp_desc["operations"]] == [
-        "smtp:send_email"
-    ]
+    expected = ["smtp:preview_email", "smtp:send_email"]
+    assert [operation["id"] for operation in smtp_desc["operations"]] == expected
 
     smtp_result = server.run_client(
         "op",
@@ -1040,7 +1039,7 @@ def test_arbiter_clients_op_list(
     smtp_ops = json.loads(smtp_result.stdout)
     assert smtp_ops["kind"] == "ops"
     assert smtp_ops["plugin"] == "smtp"
-    assert list(smtp_ops["operations"]) == ["smtp:send_email"]
+    assert list(smtp_ops["operations"]) == expected
     assert "id" not in smtp_ops["operations"]["smtp:send_email"]
 
     smtp_yaml_result = server.run_client(
@@ -1057,7 +1056,7 @@ def test_arbiter_clients_op_list(
     assert isinstance(smtp_yaml, dict)
     assert smtp_yaml["kind"] == "ops"
     assert smtp_yaml["plugin"] == "smtp"
-    assert list(smtp_yaml["operations"]) == ["smtp:send_email"]
+    assert list(smtp_yaml["operations"]) == expected
     assert "id: smtp:send_email\n" not in smtp_yaml_result.stdout
 
 

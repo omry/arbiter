@@ -204,6 +204,45 @@ class IMAPClient:
             attachment_id=attachment_id,
         )
 
+    @staticmethod
+    def _uid_validity(server: imaplib.IMAP4) -> str:
+        _, values = server.response("UIDVALIDITY")
+        if (
+            len(values) != 1
+            or not isinstance(values[0], bytes)
+            or not re.fullmatch(rb"[1-9][0-9]{0,9}", values[0])
+            or int(values[0]) > 4294967295
+        ):
+            raise IMAPOperationError("Missing or ambiguous IMAP UIDVALIDITY")
+        return values[0].decode("ascii")
+
+    def read_reply_source(self, *, folder: str, uid: str) -> tuple[bytes, str]:
+        with self._session() as server:
+            self._select_folder(server, folder, readonly=True)
+            validity = self._uid_validity(server)
+            return self._fetch_message_bytes(server, uid), validity
+
+    def mark_answered(self, *, folder: str, uid: str, uid_validity: str) -> None:
+        self._validate_uid(uid)
+        with self._session() as server:
+            self._select_folder(server, folder, readonly=False)
+            if self._uid_validity(server) != uid_validity:
+                raise IMAPOperationError("Reply source mailbox changed")
+            # A successful STORE can match zero messages. Require the updated flags.
+            status, data = server.uid("STORE", uid, "+FLAGS", r"(\Answered)")
+            self._expect_ok(status, data, "mark answered")
+            try:
+                flags = fetch_attributes(data, uid, required_attribute=b"FLAGS")[
+                    b"FLAGS"
+                ]
+            except ValueError as exc:
+                raise IMAPOperationError("IMAP did not confirm Answered") from exc
+            if not isinstance(flags, list) or not any(
+                isinstance(flag, bytes) and flag.lower() == b"\\answered"
+                for flag in flags
+            ):
+                raise IMAPOperationError("IMAP did not confirm Answered")
+
     def get_raw_message(self, *, folder: str, uid: str) -> bytes:
         """Fetch the original message octets without parsing or changing flags."""
         validate_imap_string(folder, argument="folder")

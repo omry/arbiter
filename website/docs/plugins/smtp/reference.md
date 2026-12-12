@@ -38,6 +38,7 @@ class SMTPConfig(Policy):
     password: str = ""
     from_email: str = "agent@example.com"
     from_name: str = "Arbiter"
+    aliases: list[str] = field(default_factory=list)
     tls: MailTlsMode = MailTlsMode.starttls
     verify_peer: bool = True
     timeout_seconds: float = 30.0
@@ -96,8 +97,7 @@ The server enforces:
 - per-account per-process message rate limit
 - keyed idempotency replay/conflict handling
 - sent-copy idempotency, so a replay does not resend SMTP while the record is
-  valid, retries definitive failed or skipped copies, and does not repeat an
-  uncertain append
+  valid and never repeats an uncertain append
 - no caller override for SMTP host, TLS, credentials, sender identity, or
   `Reply-To`
 
@@ -121,9 +121,14 @@ failed according to `sent_copy.on_failure`.
 The operation result reports Sent-copy as `saved`, `skipped`, `failed`,
 `unknown`, or `disabled`. While the original retry record remains valid, a
 retry with the same `idempotency_key` and payload does not submit the SMTP
-message again. If SMTP submission succeeded but Sent-copy definitively failed
-or was skipped, the retry can retry only the IMAP Sent-copy step. While that
+message again. A retry can repeat only the IMAP Sent-copy step. While that
 retry is possible, the record can contain the submitted message bytes.
+
+- With a `preview_digest`, a definitive failure permits another append only
+  to the approved account and folder. A copy skipped in the approved plan
+  stays skipped even if a destination becomes available later.
+- Without a digest, a retry can resolve the destination again after a
+  definitive failure or a skipped copy.
 
 `unknown` means the IMAP append may have succeeded before its outcome was lost.
 Keyed replay preserves this outcome without repeating the append. Inspect the
