@@ -1096,6 +1096,18 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             "destination_folder": destination_folder,
         }
 
+    def check_sent_copy(self, *, account: str, folder: str) -> None:
+        """Check the internal SMTP copy destination without issuing IMAP commands."""
+        prepared = self._prepare_append_message(
+            account,
+            folder=folder,
+            flags=(IMAPSystemFlag.SEEN.name,),
+            tool_name="append_sent_message",
+            require_message=False,
+            managed_sent_copy=True,
+        )
+        self._require_decision(prepared.decision)
+
     def append_sent_message(
         self,
         *,
@@ -1109,6 +1121,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             message_bytes=message_bytes,
             flags=(IMAPSystemFlag.SEEN.name,),
             tool_name="append_sent_message",
+            managed_sent_copy=True,
         )
         self._require_decision(prepared.decision)
         self._make_client(prepared.imap_config).append_message(

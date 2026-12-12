@@ -4732,16 +4732,25 @@ def test_cert_files_tls_source_requires_existing_files(tmp_path: Path) -> None:
         _server_tls_files(cfg, generate_self_signed=False)
 
 
-def test_build_app_wires_smtp_sent_copy_to_matching_imap_account() -> None:
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize(
+    "public_append", [IMAPOperationDecision.deny, IMAPOperationDecision.allow]
+)
+def test_build_app_keeps_managed_sent_copy_and_public_append_independent(
+    enabled, public_append
+) -> None:
     smtp_sends: list[dict[str, object]] = []
     imap_appends: list[dict[str, object]] = []
     cfg = _app_config_with_smtp_imap()
+    cast(
+        SMTPServicePolicyConfig, cfg.arbiter.policy["smtp"]["bot"]
+    ).sent_copy.enabled = enabled
     cast(IMAPConfig, cfg.arbiter.account["imap"]["primary"]).folders["Sent"] = (
         IMAPFolderConfig(description="Sent mail", kind=IMAPFolderKind.SENT)
     )
     cast(IMAPAccessPolicyConfig, cfg.arbiter.policy["imap"]["bot"]).folders["Sent"] = (
         IMAPFolderOperationPolicyConfig(
-            folder_append=IMAPOperationDecision.allow,
+            folder_append=public_append,
             system_flags=IMAPSystemFlagsPolicyConfig(SEEN=IMAPFlagMode.read_write),
         )
     )
@@ -4797,15 +4806,195 @@ def test_build_app_wires_smtp_sent_copy_to_matching_imap_account() -> None:
     )
 
     assert len(smtp_sends) == 1
-    assert result.sent_copy == {
-        "status": "saved",
+    if enabled:
+        assert result.sent_copy == {
+            "status": "saved",
+            "account": "primary",
+            "folder": "Sent",
+        }
+        assert len(imap_appends) == 1
+        assert imap_appends[0]["folder"] == "Sent"
+        assert imap_appends[0]["flags"] == (r"\Seen",)
+        assert imap_appends[0]["message_bytes"] == smtp_sends[0]["message_bytes"]
+    else:
+        assert result.sent_copy == {"status": "disabled", "account": "primary"}
+        assert imap_appends == []
+
+    imap_runtime = app.runtime_registry.require("imap", IMAPRuntime)
+
+    def direct_append():
+        return imap_runtime.append_message(
+            account="primary",
+            folder="Sent",
+            message="Subject: Imported\r\n\r\nImported",
+        )
+
+    if public_append is IMAPOperationDecision.deny:
+        with pytest.raises(ValueError, match="folder_append is not allowed"):
+            direct_append()
+    else:
+        assert direct_append()["ok"] is True
+        assert imap_appends[-1]["message_bytes"] == b"Subject: Imported\r\n\r\nImported"
+    assert len(imap_appends) == int(enabled) + int(
+        public_append is IMAPOperationDecision.allow
+    )
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("failure_mode", ["warn", "fail"])
+@pytest.mark.parametrize("denial", ["access", "flag"])
+def test_sent_copy_preflights_access_and_flags_without_general_append(
+    enabled, failure_mode, denial
+):
+    from arbiter_smtp import SMTPSentCopyPreflightError
+    from arbiter_smtp.config import SMTPSentCopyFailureMode
+
+    cfg = _app_config_with_smtp_imap()
+    smtp_policy = cast(SMTPServicePolicyConfig, cfg.arbiter.policy["smtp"]["bot"])
+    smtp_policy.sent_copy.enabled = enabled
+    smtp_policy.sent_copy.on_failure = SMTPSentCopyFailureMode(failure_mode)
+    cast(IMAPConfig, cfg.arbiter.account["imap"]["primary"]).folders["Sent"] = (
+        IMAPFolderConfig(kind=IMAPFolderKind.SENT)
+    )
+    imap_policy = cast(IMAPAccessPolicyConfig, cfg.arbiter.policy["imap"]["bot"])
+    imap_policy.folders["Sent"] = IMAPFolderOperationPolicyConfig(
+        folder_append=IMAPOperationDecision.deny,
+        system_flags=IMAPSystemFlagsPolicyConfig(SEEN=IMAPFlagMode.read_write),
+    )
+    if denial == "access":
+        imap_policy.folder_access.rules = [IMAPFolderAccessRuleConfig(deny_glob="*")]
+    else:
+        imap_policy.folders["Sent"].system_flags = IMAPSystemFlagsPolicyConfig(
+            SEEN=IMAPFlagMode.read_only
+        )
+    smtp_sends = []
+
+    class FakeSMTPClient:
+        def send(self, *args, **kwargs):
+            smtp_sends.append(args)
+
+        def test_connection(self):
+            pass
+
+    def unexpected_imap_client(_config):
+        pytest.fail("denied or disabled copy opened an IMAP connection")
+
+    app = build_app(
+        cfg,
+        service_plugins=_test_service_plugins(),
+        runtime_dependencies={
+            "smtp_client_factory": lambda config: FakeSMTPClient(),
+            "imap_client_factory": unexpected_imap_client,
+        },
+    )
+    runtime = app.runtime_registry.require("smtp", SMTPRuntime)
+    arguments: dict[str, Any] = {
         "account": "primary",
-        "folder": "Sent",
+        "to": ["to@example.com"],
+        "subject": "Hello",
+        "text_body": "Body",
     }
-    assert len(imap_appends) == 1
-    assert imap_appends[0]["folder"] == "Sent"
-    assert imap_appends[0]["flags"] == (r"\Seen",)
-    assert b"Subject: Hello" in cast(bytes, imap_appends[0]["message_bytes"])
+    check = runtime.check_operation("send_email", arguments)
+    required_denial = enabled and failure_mode == "fail"
+    assert check["allowed"] is not required_denial
+    assert smtp_sends == []
+    if required_denial:
+        with pytest.raises(SMTPSentCopyPreflightError):
+            runtime.send_email(**arguments)
+        assert smtp_sends == []
+    else:
+        result = runtime.send_email(**arguments)
+        assert len(smtp_sends) == 1
+        assert result.sent_copy is not None
+        assert result.sent_copy["status"] == ("skipped" if enabled else "disabled")
+
+
+@pytest.mark.parametrize("failure_mode", ["warn", "fail"])
+@pytest.mark.parametrize("submission_fails", [True, False])
+def test_sent_copy_rechecks_policy_after_submission_and_retries_without_resending(
+    tmp_path, submission_fails, failure_mode
+):
+    from arbiter_smtp import SMTPSentCopyError
+    from arbiter_smtp.config import SMTPSentCopyFailureMode
+
+    cfg = _app_config_with_smtp_imap()
+    cast(
+        SMTPServicePolicyConfig, cfg.arbiter.policy["smtp"]["bot"]
+    ).sent_copy.on_failure = SMTPSentCopyFailureMode(failure_mode)
+    cfg.arbiter.storage.plugin_data_dir = str(tmp_path)
+    cast(IMAPConfig, cfg.arbiter.account["imap"]["primary"]).folders["Sent"] = (
+        IMAPFolderConfig(kind=IMAPFolderKind.SENT)
+    )
+    imap_policy = cast(IMAPAccessPolicyConfig, cfg.arbiter.policy["imap"]["bot"])
+    imap_policy.folders["Sent"] = IMAPFolderOperationPolicyConfig(
+        folder_append=IMAPOperationDecision.deny,
+        system_flags=IMAPSystemFlagsPolicyConfig(SEEN=IMAPFlagMode.read_write),
+    )
+    sent, appended = [], []
+
+    class FakeSMTPClient:
+        def send(self, message_bytes, **kwargs):
+            sent.append(message_bytes)
+            if submission_fails:
+                raise RuntimeError("test submission failed")
+            # Policy was valid at destination resolution, then changed during SMTP.
+            imap_policy.folders["Sent"].system_flags = IMAPSystemFlagsPolicyConfig(
+                SEEN=IMAPFlagMode.read_only
+            )
+
+        def test_connection(self):
+            pass
+
+    class FakeIMAPClient:
+        def append_message(self, **kwargs):
+            appended.append(kwargs["message_bytes"])
+
+    app = build_app(
+        cfg,
+        service_plugins=_test_service_plugins(),
+        runtime_dependencies={
+            "smtp_client_factory": lambda config: FakeSMTPClient(),
+            "imap_client_factory": lambda config: FakeIMAPClient(),
+        },
+    )
+    runtime = app.runtime_registry.require("smtp", SMTPRuntime)
+
+    def send():
+        return runtime.send_email(
+            account="primary",
+            to=["to@example.com"],
+            subject="Hello",
+            text_body="Body",
+            idempotency_key="boundary-retry",
+        )
+
+    if submission_fails:
+        with pytest.raises(RuntimeError, match="test submission failed"):
+            send()
+        assert len(sent) == 1 and appended == []
+        return
+    if failure_mode == "fail":
+        with pytest.raises(SMTPSentCopyError) as caught:
+            send()
+        result = caught.value.result
+        assert caught.value.replay == "same_idempotency_key"
+        assert cast(dict[str, Any], caught.value.to_dict()["error"]["details"])[
+            "steps"
+        ] == {
+            "smtp_submission": "succeeded",
+            "sent_copy": "failed",
+        }
+    else:
+        result = send()
+    assert result.sent_copy is not None and result.sent_copy["status"] == "failed"
+    assert len(sent) == 1 and appended == []
+    imap_policy.folders["Sent"].system_flags = IMAPSystemFlagsPolicyConfig(
+        SEEN=IMAPFlagMode.read_write
+    )
+    replayed = send()
+    assert replayed.sent_copy is not None and replayed.sent_copy["status"] == "saved"
+    assert replayed.idempotency_replayed is True
+    assert len(sent) == 1 and appended == sent
 
 
 def test_build_app_sent_copy_does_not_infer_folder_from_different_account() -> None:
@@ -4972,7 +5161,7 @@ def test_sent_copy_pre_append_failure_allows_copy_only_retry(
     cast(IMAPAccessPolicyConfig, cfg.arbiter.policy["imap"]["bot"]).folders[
         sent_folder
     ] = IMAPFolderOperationPolicyConfig(
-        folder_append=IMAPOperationDecision.allow,
+        folder_append=IMAPOperationDecision.deny,
         system_flags=IMAPSystemFlagsPolicyConfig(SEEN=IMAPFlagMode.read_write),
     )
 

@@ -1891,30 +1891,72 @@ def test_save_draft_requires_draft_flag_write_access() -> None:
         )
 
 
-def test_append_sent_message_requires_folder_append_policy() -> None:
+def test_managed_sent_copy_does_not_grant_public_append() -> None:
     factory = RecordingIMAPClientFactory()
-    runtime = _imap_runtime(
-        policies={
-            "personal": IMAPAccessPolicyConfig(
-                folder_access=IMAPFolderAccessConfig(
-                    rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
-                ),
-                operation_defaults=IMAPFolderPolicyDefaultsConfig(
-                    read=IMAPOperationDecision.allow,
-                    search=IMAPOperationDecision.allow,
-                    folder_append=IMAPOperationDecision.deny,
-                ),
-            )
-        },
-        imap_client_factory=factory,
+    policy = _imap_policy()
+    policy.folders["Sent"].folder_append = IMAPOperationDecision.deny
+    runtime = _imap_runtime(policies={"personal": policy}, imap_client_factory=factory)
+    payload = "Subject: Hello\r\n\r\nBody"
+
+    runtime.check_sent_copy(account="personal", folder="Sent")
+    assert factory.clients == []
+    runtime.append_sent_message(
+        account="personal", folder="Sent", message_bytes=payload.encode()
     )
+    assert factory.clients[0].append_calls[0]["message_bytes"] == payload.encode()
 
     with pytest.raises(ValueError, match="folder_append is not allowed"):
-        runtime.append_sent_message(
+        runtime.append_message(account="personal", folder="Sent", message=payload)
+    assert len(factory.clients) == 1
+
+    from arbiter_server.services import OperationCatalog
+
+    app = OperationCatalog(
+        [IMAPServicePlugin()],
+        ServicePluginContext(runtimes=RuntimeRegistry({"imap": runtime})),
+        max_account_preview_limit=10,
+        max_operation_preview_limit=10,
+    )
+    with pytest.raises(ValueError, match="unknown argument"):
+        app.invoke_operation(
+            "imap:append_message",
+            {
+                "account": "personal",
+                "folder": "Sent",
+                "message": payload,
+                "managed_sent_copy": True,
+            },
+        )
+    for operation in ("append_sent_message", "check_sent_copy"):
+        with pytest.raises(ValueError, match="unknown operation"):
+            app.invoke_operation(
+                "imap:" + operation, {"account": "personal", "folder": "Sent"}
+            )
+    assert len(factory.clients) == 1
+
+
+@pytest.mark.parametrize("denial", ["access", "flag"])
+def test_managed_sent_copy_preserves_access_and_flag_checks(denial) -> None:
+    factory = RecordingIMAPClientFactory()
+    policy = _imap_policy()
+    policy.folders["Sent"].folder_append = IMAPOperationDecision.deny
+    if denial == "access":
+        policy.folder_access.rules = [IMAPFolderAccessRuleConfig(deny_glob="*")]
+    else:
+        policy.folders["Sent"].system_flags = IMAPSystemFlagsPolicyConfig(
+            SEEN=IMAPFlagMode.read_only
+        )
+    runtime = _imap_runtime(policies={"personal": policy}, imap_client_factory=factory)
+    for action in (
+        lambda: runtime.check_sent_copy(account="personal", folder="Sent"),
+        lambda: runtime.append_sent_message(
             account="personal",
             folder="Sent",
             message_bytes=b"Subject: Hello\r\n\r\nBody",
-        )
+        ),
+    ):
+        with pytest.raises(ValueError):
+            action()
     assert factory.clients == []
 
 

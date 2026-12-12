@@ -913,7 +913,12 @@ class _IMAPSentMessageAppender:
         account: str,
         folder: str | None,
     ) -> _SentCopyDestination:
-        return self._destination_from_config(account=account, folder=folder)
+        destination = self._destination_from_config(account=account, folder=folder)
+        check_sent_copy = getattr(self._imap_runtime, "check_sent_copy", None)
+        if not callable(check_sent_copy):
+            raise RuntimeError("IMAP runtime does not support sent-copy checks")
+        check_sent_copy(account=destination.account, folder=destination.folder)
+        return destination
 
     def resolve_destination(
         self,
@@ -921,7 +926,7 @@ class _IMAPSentMessageAppender:
         account: str,
         folder: str | None,
     ) -> _SentCopyDestination:
-        return self._destination_from_config(account=account, folder=folder)
+        return self.check_destination(account=account, folder=folder)
 
     def append_sent_message(
         self,
