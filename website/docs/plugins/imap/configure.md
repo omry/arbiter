@@ -193,6 +193,33 @@ folders:
       DRAFT: read_write
 ```
 
+### Managed drafts
+
+To let Arbiter replace or remove drafts, configure the account's actual
+Drafts and Trash folder names with kinds `DRAFTS` and `TRASH`. Grant access to
+both. Add these fields to the existing Drafts policy above, preserving
+`folder_append` and the `DRAFT` and `SEEN` permissions.
+
+```yaml
+folders:
+  Drafts:
+    update_draft: allow
+    delete_draft: allow
+    delete: deny
+```
+
+Both new permissions default to `deny`. Enable either independently.
+The general `delete` permission covers unmarked messages and permits permanent
+deletion, so keep it denied for managed-only access. Reserve `arbiter-managed`
+for Arbiter. Do not include it in `user_flags`.
+
+Run `arbiter-server config check --live` to see which operations are available
+on each account, how drafts are marked and where originals go. If the server
+does not advertise persistent keywords or UIDPLUS, keep draft creation enabled
+and leave management off. Some servers omit writable flags during read-only
+checks. A save verifies the marker when the writable folder advertises support.
+See [managed draft behavior](./behavior#managed-drafts) for limitations.
+
 After editing account and policy files, activate the account:
 
 ```bash

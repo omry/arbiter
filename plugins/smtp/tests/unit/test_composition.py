@@ -641,3 +641,24 @@ def test_approved_skip_stays_skipped_when_sent_folder_becomes_available(mail):
     mail.copy.append_sent_message.assert_not_called()
     mail.smtp.send.assert_called_once()
     mail.client.mark_answered.assert_called_once()
+
+
+@pytest.mark.parametrize("kind,args", [("email", NEW), ("reply", REPLY)])
+def test_managed_draft_identity_survives_composition(mail, kind, args):
+    mail.imap_policy.operation_defaults.update_draft = IMAPOperationDecision.allow
+    mail.client.save_managed_draft.return_value = {
+        "managed": True,
+        "message_id": "123",
+        "uid_validity": "7",
+    }
+    plan = mail.run("preview_" + kind, args)
+    result = mail.run(
+        "save_" + kind + "_draft", {**args, "preview_digest": plan["preview_digest"]}
+    )
+    assert result["managed"] and (result["message_id"], result["uid_validity"]) == (
+        "123",
+        "7",
+    )
+    mail.client.save_managed_draft.assert_called_once()
+    mail.client.append_message.assert_not_called()
+    mail.no_delivery()

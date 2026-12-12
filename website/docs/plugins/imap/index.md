@@ -29,6 +29,8 @@ but they do not provide IMAP credentials or transport settings.
 | `imap:update_message_flags` | Add or remove message flags allowed by policy. |
 | `imap:append_message` | Append a message to an allowed folder. |
 | `imap:save_draft` | Save a draft message to the account's Drafts folder. |
+| [`imap:update_draft`](./behavior#managed-drafts) | Save a replacement and move the original managed draft to Trash. |
+| [`imap:delete_draft`](./behavior#managed-drafts) | Move a managed draft to Trash. |
 
 ## Use
 

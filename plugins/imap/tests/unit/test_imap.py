@@ -81,6 +81,8 @@ def test_operation_schemas_describe_imap_inputs() -> None:
         "update_message_flags",
         "append_message",
         "save_draft",
+        "update_draft",
+        "delete_draft",
         "search_folders",
         "delete_message",
     ]
@@ -99,6 +101,8 @@ def test_operation_schemas_describe_imap_inputs() -> None:
         "update_message_flags": ["account", "message_id"],
         "append_message": ["account"],
         "save_draft": ["account", "message"],
+        "update_draft": ["account", "message_id", "uid_validity", "message"],
+        "delete_draft": ["account", "message_id", "uid_validity"],
         "search_folders": ["account", "query"],
         "delete_message": ["account", "message_id"],
     }
@@ -631,6 +635,15 @@ def test_connection_probe_quotes_mailbox_names_with_spaces(
 
 
 class _NoReplyCalls:
+    def read_draft_flags(self, **kwargs: object) -> tuple[list[str], str]:
+        raise AssertionError("unexpected managed draft read")
+
+    def save_managed_draft(self, **kwargs: object) -> dict[str, object]:
+        raise AssertionError("unexpected managed draft creation")
+
+    def change_managed_draft(self, **kwargs: object) -> dict[str, object]:
+        raise AssertionError("unexpected managed draft change")
+
     def read_reply_source(self, *, folder: str, uid: str) -> tuple[bytes, str]:
         raise AssertionError("unexpected reply read")
 

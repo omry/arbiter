@@ -10,6 +10,7 @@ from omegaconf import OmegaConf
 from omegaconf.errors import MissingMandatoryValue, OmegaConfBaseException
 
 from .config import (
+    MANAGED_DRAFT_FLAG,
     IMAPAccessPolicyConfig,
     IMAPFlagMode,
     IMAPFolderAccessRuleConfig,
@@ -43,6 +44,8 @@ OPERATION_POLICY_FIELDS = (
     "archive",
     "mark_read",
     "delete",
+    "update_draft",
+    "delete_draft",
     "folder_append",
 )
 
@@ -84,9 +87,15 @@ class IMAPResolvedFolderPolicy:
     archive: IMAPOperationDecision
     mark_read: IMAPOperationDecision
     delete: IMAPOperationDecision
+    update_draft: IMAPOperationDecision
+    delete_draft: IMAPOperationDecision
     folder_append: IMAPOperationDecision
     system_flags: dict[IMAPSystemFlag, IMAPFlagMode]
     user_flags: dict[str, IMAPFlagMode]
+
+    @property
+    def manages_drafts(self) -> bool:
+        return IMAPOperationDecision.allow in (self.update_draft, self.delete_draft)
 
     def operation_summary(self) -> dict[str, object]:
         return {
@@ -500,6 +509,8 @@ def _validate_user_flags(
 ) -> None:
     for flag_name in user_flags or {}:
         try:
+            if flag_name.lower() == MANAGED_DRAFT_FLAG:
+                raise ValueError(f"{MANAGED_DRAFT_FLAG} is reserved for managed drafts")
             validate_user_flag_name(flag_name)
         except ValueError as exc:
             raise ValueError(f"IMAP {context} has invalid user flag: {exc}") from exc

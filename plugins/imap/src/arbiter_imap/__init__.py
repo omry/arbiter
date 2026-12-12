@@ -27,6 +27,7 @@ from arbiter_server.version import distribution_version
 
 from .archive import ArchiveTarget, active_archive, unavailable
 from .config import (
+    MANAGED_DRAFT_FLAG,
     IMAPAccessPolicyConfig,
     IMAPConfig,
     IMAPFlagMode,
@@ -48,6 +49,7 @@ from .policy import (
     validate_imap_policy,
 )
 from .errors import imap_operation_error
+from .drafts import draft_guidance, is_managed
 from .wire import validate_imap_string
 from .criteria import SEARCH_FIELDS, normalize_search
 from .discovery import public_account_config, public_policy_config
@@ -86,7 +88,26 @@ _IMAP_READ_OPERATIONS = frozenset(
 
 
 class IMAPClientProtocol(Protocol):
-    def test_connection(self, *, folders: Sequence[str]) -> None: ...
+    def test_connection(
+        self, *, folders: Sequence[str]
+    ) -> dict[str, str | None] | None: ...
+
+    def read_draft_flags(self, *, folder: str, uid: str) -> tuple[list[str], str]: ...
+
+    def change_managed_draft(
+        self,
+        *,
+        folder: str,
+        uid: str,
+        uid_validity: str,
+        trash: str,
+        replacement: bytes | None,
+        flags: Sequence[str],
+    ) -> dict[str, object]: ...
+
+    def save_managed_draft(
+        self, *, folder: str, message_bytes: bytes, flags: Sequence[str]
+    ) -> dict[str, object]: ...
 
     def list_folders(self) -> list[IMAPMailbox]: ...
 
@@ -225,6 +246,14 @@ def _delete_may_require_trash(
     return bool(_delete_allowed_folders(resolver, folder_names))
 
 
+def _has_trash_pattern(imap_config: IMAPConfig) -> bool:
+    # Access to a pattern's literal spelling says nothing about live matches.
+    return any(
+        config.kind == IMAPFolderKind.TRASH and ("*" in name or "{" in name)
+        for name, config in imap_config.folders.items()
+    )
+
+
 def _draft_folder_names(imap_config: IMAPConfig) -> list[str]:
     return [
         folder_name
@@ -283,6 +312,8 @@ IMAP_OPERATION_ARGUMENTS: Mapping[str, tuple[_OperationArgumentSpec, ...]] = {
         ("flags", (IMAPSystemFlag.SEEN.name,)),
     ),
     "save_draft": ("account", "message", "folder"),
+    "update_draft": ("account", "message_id", "uid_validity", "message", "folder"),
+    "delete_draft": ("account", "message_id", "uid_validity", "folder"),
     "delete_message": ("account", "message_id", "folder", ("permanent", False)),
 }
 
@@ -388,7 +419,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     mailbox.name for mailbox in server_mailboxes if mailbox.selectable
                 ]
                 folders = self._test_folders(account_name, imap_config, server_folders)
-                client.test_connection(folders=folders)
+                support = client.test_connection(folders=folders)
                 (
                     trash_checked,
                     delete_warning,
@@ -418,7 +449,12 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     "status": "skipped",
                     "stage": "connect_auth_noop",
                     "checks": ["connect", "noop"],
-                    "reason": "no accessible IMAP folders to examine read-only",
+                    "reason": "no accessible IMAP folders to examine read-only"
+                    + (
+                        ". Draft management unavailable. Configure an accessible, selectable DRAFTS folder."
+                        if support is not None
+                        else ""
+                    ),
                 }
                 continue
             warning_messages = [
@@ -426,23 +462,32 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 for warning in (delete_warning, save_draft_warning)
                 if warning is not None
             ]
-            if warning_messages:
-                results[account_name] = {
-                    "status": "warning",
-                    "stage": "connect_auth_noop_examine",
-                    "checks": [
-                        "connect",
-                        "noop",
-                        "examine",
-                        *(["trash_destination"] if trash_checked else []),
-                        *(["save_draft_destination"] if save_draft_checked else []),
-                    ],
-                    "folders": folders,
-                    "message": "; ".join(warning_messages),
-                }
-                continue
+            guidance: list[str] = []
+            if support is not None:
+                resolver = self._resolver(imap_config)
+                trashes = _accessible_trash_folders(resolver, server_folders)
+                trash = trashes[0].name if trashes else None
+                for name, problem in support.items():
+                    warn, hint = draft_guidance(
+                        resolver.resolve_folder(name), trash, problem
+                    )
+                    (warning_messages if warn else guidance).append(hint)
+                if not support:
+                    reason = "configure a folder with kind DRAFTS"
+                    configured = _draft_folder_names(imap_config)
+                    if configured:
+                        name = _preferred_draft_folder_name(configured)
+                        if not resolver.accessible(name):
+                            reason = f"allow folder access to {name}"
+                        elif name not in server_folders:
+                            reason = f"ensure {name} exists and is selectable"
+                        else:
+                            reason = f"check the effective DRAFTS kind on {name}"
+                    guidance.append(f"Draft management unavailable. Please {reason}.")
+            messages = warning_messages + guidance
             results[account_name] = {
-                "status": "ok",
+                "status": "warning" if warning_messages else "ok",
+                **({"message": "; ".join(messages)} if messages else {}),
                 "stage": "connect_auth_noop_examine",
                 "checks": [
                     "connect",
@@ -450,6 +495,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     "examine",
                     *(["trash_destination"] if trash_checked else []),
                     *(["save_draft_destination"] if save_draft_checked else []),
+                    *(["draft_management"] if support is not None else []),
                 ],
                 "folders": folders,
             }
@@ -971,11 +1017,20 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         )
 
         uid = self._normalize_message_uid(message_id)
-        flags = self._make_client(imap_config).get_message_flags(
-            folder=folder_resolution.name,
-            uid=uid,
-        )
+        client = self._make_client(imap_config)
+        extra: dict[str, object] = {}
+        if (
+            folder_resolution.metadata.kind == IMAPFolderKind.DRAFTS
+            and folder_resolution.policy.manages_drafts
+        ):
+            flags, validity = client.read_draft_flags(
+                folder=folder_resolution.name, uid=uid
+            )
+            extra = {"uid_validity": validity, "managed": is_managed(flags)}
+        else:
+            flags = client.get_message_flags(folder=folder_resolution.name, uid=uid)
         return {
+            **extra,
             "account": account,
             "folder": folder_resolution.name,
             "message_id": uid,
@@ -1099,6 +1154,23 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     read=cast(bool, arguments.get("read", True)),
                 )
                 return self._decision_check_result(operation_id, prepared.decision)
+            if operation in ("update_draft", "delete_draft"):
+                prepared = self._prepare_draft_change(
+                    operation,
+                    account,
+                    cast(str, arguments.get("message_id")),
+                    cast(str, arguments.get("uid_validity")),
+                    cast(str | None, arguments.get("folder")),
+                    cast(str | None, arguments.get("message")),
+                )
+                return {
+                    "operation": operation_id,
+                    "allowed": True,
+                    "folder": prepared.folder.name,
+                    "managed_draft_check_pending": True,
+                    "trash_check_pending": True,
+                    "permanent": False,
+                }
             if operation == "delete_message":
                 prepared = self._prepare_delete_message(
                     account=account,
@@ -1277,16 +1349,137 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             folder=folder,
         )
         self._require_decision(prepared.decision)
-        self._make_client(prepared.imap_config).append_message(
+        client = self._make_client(prepared.imap_config)
+        message_bytes = cast(bytes, prepared.message_bytes)
+        result: dict[str, object] = {
+            "ok": True,
+            "account": account,
+            "folder": prepared.folder.name,
+            "flags": list(prepared.flags),
+        }
+        if (
+            prepared.folder.metadata.kind == IMAPFolderKind.DRAFTS
+            and prepared.folder.policy.manages_drafts
+        ):
+            result.update(
+                client.save_managed_draft(
+                    folder=prepared.folder.name,
+                    message_bytes=message_bytes,
+                    flags=prepared.flags,
+                )
+            )
+        else:
+            client.append_message(
+                folder=prepared.folder.name,
+                message_bytes=message_bytes,
+                flags=prepared.flags,
+            )
+        return result
+
+    def _prepare_draft_change(
+        self,
+        operation: str,
+        account: str,
+        message_id: str,
+        uid_validity: str,
+        folder: str | None,
+        message: str | None,
+    ) -> _PreparedAppend:
+        for name, value in (("message_id", message_id), ("uid_validity", uid_validity)):
+            if not isinstance(value, str) or not (
+                value.isascii()
+                and value.isdigit()
+                and len(value) <= 10
+                and not value.startswith("0")
+                and int(value) <= 4294967295
+            ):
+                raise PluginValidationError(
+                    "imap", f"{name} must be a positive IMAP identifier"
+                )
+        update = operation == "update_draft"
+        prepared = self._prepare_save_draft(
+            account=account,
+            folder=folder,
+            message=message,
+            require_message=update,
+            tool_name=operation,
+        )
+        source = prepared.folder
+        self._require_accessible(account, operation, source)
+        if source.metadata.kind != IMAPFolderKind.DRAFTS:
+            raise PluginPolicyError(
+                "imap",
+                "Managed drafts require a DRAFTS folder",
+                domain_code="draft_folder_required",
+            )
+        self._require_operation(
+            account,
+            operation,
+            source,
+            source.policy.update_draft if update else source.policy.delete_draft,
+        )
+        if update:
+            self._require_decision(prepared.decision)
+        if not _has_trash_pattern(prepared.imap_config):
+            trash = self._configured_trash_decision(
+                account=account, imap_config=prepared.imap_config
+            )
+            self._require_decision(trash.evaluate())
+        return prepared
+
+    def update_draft(
+        self,
+        account: str,
+        message_id: str,
+        uid_validity: str,
+        message: str,
+        folder: str | None = None,
+    ) -> dict[str, object]:
+        prepared = self._prepare_draft_change(
+            "update_draft", account, message_id, uid_validity, folder, message
+        )
+        return self._change_draft(account, prepared, message_id, uid_validity)
+
+    def delete_draft(
+        self,
+        account: str,
+        message_id: str,
+        uid_validity: str,
+        folder: str | None = None,
+    ) -> dict[str, object]:
+        prepared = self._prepare_draft_change(
+            "delete_draft", account, message_id, uid_validity, folder, None
+        )
+        return self._change_draft(account, prepared, message_id, uid_validity)
+
+    def _change_draft(
+        self, account: str, prepared: _PreparedAppend, uid: str, validity: str
+    ) -> dict[str, object]:
+        trash = self._resolve_trash_destination(account, prepared.imap_config)
+        if trash is None:
+            raise OperationError(
+                "conflict",
+                "Managed drafts require an accessible Trash folder.",
+                plugin="imap",
+                domain_code="draft_trash_unavailable",
+                replay="safe",
+            )
+        result = self._make_client(prepared.imap_config).change_managed_draft(
             folder=prepared.folder.name,
-            message_bytes=cast(bytes, prepared.message_bytes),
+            uid=uid,
+            uid_validity=validity,
+            trash=trash.name,
+            replacement=prepared.message_bytes,
             flags=prepared.flags,
         )
         return {
             "ok": True,
             "account": account,
             "folder": prepared.folder.name,
-            "flags": list(prepared.flags),
+            "uid_validity": validity,
+            "destination_folder": trash.name,
+            "permanent": False,
+            **result,
         }
 
     def _check_save_draft(
@@ -1316,10 +1509,11 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         message: str | None,
         folder: str | None,
         require_message: bool = True,
+        tool_name: str = "save_draft",
     ) -> _PreparedAppend:
-        imap_config = self._resolve_account_config("save_draft", account)
+        imap_config = self._resolve_account_config(tool_name, account)
         draft_folder = self._resolve_draft_folder(
-            "save_draft",
+            tool_name,
             account,
             imap_config,
             folder,
@@ -1330,7 +1524,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             message=message,
             flags=IMAP_DRAFT_FLAGS,
             require_message=require_message,
-            tool_name="save_draft",
+            tool_name=tool_name,
         )
 
     def _resolve_context(
@@ -1545,6 +1739,8 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 "archive": imap_policy.operation_defaults.archive.value,
                 "mark_read": imap_policy.operation_defaults.mark_read.value,
                 "delete": imap_policy.operation_defaults.delete.value,
+                "update_draft": imap_policy.operation_defaults.update_draft.value,
+                "delete_draft": imap_policy.operation_defaults.delete_draft.value,
                 "folder_append": imap_policy.operation_defaults.folder_append.value,
                 "flags": self._flag_summary(imap_policy),
             },
@@ -1735,6 +1931,8 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             stripped = flag.strip()
             if not stripped:
                 raise PluginValidationError("imap", "IMAP flag names must be non-empty")
+            if stripped.lower() == MANAGED_DRAFT_FLAG:
+                raise PluginValidationError("imap", "Reserved managed draft flag")
             normalized_flag = normalize_imap_flag_name(stripped)
             if resolve_system_flag(normalized_flag) is None:
                 try:
@@ -2036,6 +2234,31 @@ class IMAPServicePlugin:
                         policy=imap_config.policy,
                     )
                 )
+            for name in configured_folder_names:
+                folder = resolver.resolve_folder(name)
+                if (
+                    folder.metadata.kind != IMAPFolderKind.DRAFTS
+                    or not folder.policy.manages_drafts
+                ):
+                    continue
+                if folder.policy.delete == IMAPOperationDecision.allow:
+                    warnings.append(
+                        ConfigCheckWarning(
+                            message=f"{name}: set delete to deny to protect unmanaged drafts from general deletion.",
+                            account=account_name,
+                            policy=imap_config.policy,
+                        )
+                    )
+                if not _has_trash_pattern(
+                    imap_config
+                ) and not _accessible_trash_folders(resolver, configured_folder_names):
+                    warnings.append(
+                        ConfigCheckWarning(
+                            message=f"{name}: managed draft changes require an accessible TRASH folder. Draft creation is separate.",
+                            account=account_name,
+                            policy=imap_config.policy,
+                        )
+                    )
             warnings.extend(
                 self._save_draft_config_warnings(
                     account_name=account_name,
