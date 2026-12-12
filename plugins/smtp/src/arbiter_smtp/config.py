@@ -60,6 +60,7 @@ class SMTPConfig(Policy):
     password: str = ""
     from_email: str = "agent@example.com"
     from_name: str = "Arbiter"
+    aliases: list[str] = field(default_factory=list)
     tls: MailTlsMode = MailTlsMode.starttls
     verify_peer: bool = True
     timeout_seconds: float = 30.0
