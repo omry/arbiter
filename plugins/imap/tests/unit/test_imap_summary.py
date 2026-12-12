@@ -95,6 +95,33 @@ def test_summaries_keep_oversized_messages_visible_and_do_not_fetch_attachments(
     ]
 
 
+@pytest.mark.parametrize("operation", ["list_messages", "search_messages"])
+@pytest.mark.parametrize("named", [True, False])
+def test_summaries_flag_deleted_placeholders_without_fetching_content(
+    monkeypatch, operation, named
+):
+    deleted = ATTACHMENT.replace(b'"PLAIN"', b'"X-MOZ-DELETED"')
+    if not named:
+        deleted = deleted.replace(b'("ATTACHMENT" ("FILENAME" "secret.txt"))', b"NIL")
+    server = SummaryServer(b"(" + PLAIN + b" " + deleted + b' "MIXED")')
+    client = make_client(monkeypatch, server)
+    arguments = {"folder": "INBOX", "limit": 1}
+    if operation == "search_messages":
+        arguments["query"] = "invoice"
+
+    message = getattr(client, operation)(**arguments).messages[0]
+
+    assert message.attachments[0].id == "part-2"
+    assert message.attachments[0].deleted is True
+    assert message.attachments[0].content_type == "text/x-moz-deleted"
+    assert message.snippet == "message preview"
+    assert server.selected == [True]
+    assert [args[1] for command, args in server.calls if command == "FETCH"] == [
+        "(ENVELOPE FLAGS BODYSTRUCTURE)",
+        "(BODY.PEEK[1]<0.16384>)",
+    ]
+
+
 def test_preview_budget_is_shared_across_plain_and_html_fallback(monkeypatch):
     server = SummaryServer(
         b"(" + PLAIN + b" " + HTML + b' "ALTERNATIVE")',

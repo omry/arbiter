@@ -65,6 +65,7 @@ class IMAPAttachment:
     disposition: str | None
     content_id: str | None
     inline: bool
+    deleted: bool = False
 
 
 @dataclass(frozen=True)
@@ -648,10 +649,12 @@ class IMAPClient:
         for index, part in enumerate(parts, start=1):
             headers = part.headers
             disposition = headers.get_content_disposition()
+            deleted = self._attachment_is_deleted(headers)
             if (
                 disposition in {"attachment", "inline"}
                 or headers.get_filename() is not None
                 or headers.get("Content-ID") is not None
+                or deleted
             ):
                 attachments.append(
                     IMAPAttachment(
@@ -662,6 +665,7 @@ class IMAPClient:
                         disposition=disposition,
                         content_id=headers.get("Content-ID"),
                         inline=disposition == "inline",
+                        deleted=deleted,
                     )
                 )
         # Prefer the first plain-text body, then HTML only if that yields no
@@ -1024,6 +1028,8 @@ class IMAPClient:
                     continue
                 if email_part.get_content_disposition() == "attachment":
                     continue
+                if self._attachment_is_deleted(email_part):
+                    continue
                 content_type = email_part.get_content_type()
                 if content_type == "text/plain" and text_body is None:
                     text_body = self._part_content(email_part)
@@ -1031,6 +1037,8 @@ class IMAPClient:
                     html_body = self._part_content(email_part)
             return text_body, html_body
 
+        if self._attachment_is_deleted(message):
+            return None, None
         content_type = message.get_content_type()
         if content_type == "text/html":
             return None, self._part_content(message)
@@ -1065,6 +1073,18 @@ class IMAPClient:
             attachment = self._attachment_metadata(part, index)
             if attachment is None or attachment.id != attachment_id:
                 continue
+            if attachment.deleted:
+                raise IMAPOperationError(
+                    "attachment content was deleted",
+                    code="not_found",
+                    domain_code="attachment_deleted",
+                    transient="no",
+                    replay="safe",
+                    message=(
+                        "This attachment was deleted from the stored message. "
+                        "Its original content is unavailable."
+                    ),
+                )
             content = self._part_payload_bytes(part)
             return IMAPAttachmentContent(
                 attachment=attachment,
@@ -1083,6 +1103,13 @@ class IMAPClient:
             ),
         )
 
+    def _attachment_is_deleted(self, part: EmailMessage) -> bool:
+        altered = str(part.get("X-Mozilla-Altered", ""))
+        return (
+            part.get_content_type() == "text/x-moz-deleted"
+            or altered.partition(";")[0].strip().casefold() == "attachmentdeleted"
+        )
+
     def _attachment_metadata(
         self,
         part: EmailMessage,
@@ -1091,10 +1118,12 @@ class IMAPClient:
         disposition = part.get_content_disposition()
         filename = part.get_filename()
         content_id = part.get("Content-ID")
+        deleted = self._attachment_is_deleted(part)
         if (
             disposition not in {"attachment", "inline"}
             and filename is None
             and content_id is None
+            and not deleted
         ):
             return None
         return IMAPAttachment(
@@ -1105,6 +1134,7 @@ class IMAPClient:
             disposition=disposition,
             content_id=content_id,
             inline=disposition == "inline",
+            deleted=deleted,
         )
 
     def _iter_leaf_parts(self, message: EmailMessage) -> list[EmailMessage]:

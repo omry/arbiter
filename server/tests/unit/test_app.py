@@ -1123,6 +1123,7 @@ def test_list_messages_uses_account_policy_and_folder_config() -> None:
                     "disposition": "attachment",
                     "content_id": None,
                     "inline": False,
+                    "deleted": False,
                 }
             ],
         }
@@ -1272,6 +1273,7 @@ def test_get_message_includes_body() -> None:
             "disposition": "attachment",
             "content_id": None,
             "inline": False,
+            "deleted": False,
         }
     ]
     assert factory.clients[0].get_calls == [{"folder": "INBOX", "uid": "42"}]
@@ -1302,6 +1304,7 @@ def test_get_attachment_returns_one_time_artifact_descriptor() -> None:
         "disposition": "attachment",
         "content_id": None,
         "inline": False,
+        "deleted": False,
     }
     assert result["delivery"] == "arbiter_artifact"
     artifact = cast(dict[str, object], result["artifact"])

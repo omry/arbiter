@@ -998,6 +998,69 @@ def test_imap_client_fetches_attachment_content(
     assert attachment_content.content == b"ignored attachment"
 
 
+@pytest.mark.parametrize(
+    ("content_type", "altered", "payload", "deleted"),
+    [
+        (
+            "text/x-moz-deleted",
+            "AttachmentDeleted; date=Fri Dec 12",
+            b"placeholder",
+            True,
+        ),
+        ("text/x-moz-deleted", None, b"", True),
+        ("application/octet-stream", "AttachmentDeleted", b"placeholder", True),
+        ("text/plain", " attachmentdeleted ; date=Fri Dec 12", b"placeholder", True),
+        ("application/octet-stream", "AttachmentDetached", b"", False),
+        ("application/octet-stream", "AttachmentDeletedExtra", b"original", False),
+        ("application/octet-stream", None, b"", False),
+        ("application/octet-stream", None, b"original", False),
+    ],
+)
+def test_imap_client_preserves_deleted_inventory_and_refuses_placeholder_downloads(
+    imap_server_factory: Callable[..., LocalIMAPServer],
+    content_type: str,
+    altered: str | None,
+    payload: bytes,
+    deleted: bool,
+) -> None:
+    message = EmailMessage()
+    message.set_content("Original message body")
+    maintype, subtype = content_type.split("/")
+    message.add_attachment(
+        payload, maintype=maintype, subtype=subtype, filename="private.bin"
+    )
+    part = list(message.iter_attachments())[0]
+    if altered is not None:
+        part["X-Mozilla-Altered"] = altered
+    server = imap_server_factory(messages={"42": message.as_bytes()})
+    client = _client(server)
+
+    attachment = client.get_message(folder="INBOX", uid="42").attachments[0]
+
+    assert attachment.id == "part-2"
+    assert attachment.filename == "private.bin"
+    assert attachment.size == len(payload)
+    assert attachment.deleted is deleted
+    if deleted:
+        with pytest.raises(IMAPOperationError) as caught:
+            client.get_attachment(folder="INBOX", uid="42", attachment_id=attachment.id)
+        assert caught.value.to_dict() == {
+            "error": {
+                "code": "not_found",
+                "message": "This attachment was deleted from the stored message. Its original content is unavailable.",
+                "plugin": "imap",
+                "domain_code": "attachment_deleted",
+                "retry": {"transient": "no", "replay": "safe"},
+            }
+        }
+    else:
+        result = client.get_attachment(
+            folder="INBOX", uid="42", attachment_id=attachment.id
+        )
+        assert result.content == payload
+        assert result.attachment.deleted is False
+
+
 def test_imap_client_reports_attachment_not_found_without_echoing_id(
     imap_server_factory: Callable[..., LocalIMAPServer],
 ) -> None:

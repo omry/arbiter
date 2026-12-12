@@ -318,8 +318,20 @@ to `imap:get_attachment` with the same folder and message id.
 
 `imap:get_message` returns the message body plus an `attachments` inventory.
 Each attachment entry includes a MIME-part id, filename, content type, decoded
-size, disposition, content id, and whether it is inline. Attachment bodies are
+size, disposition, content id, and the `inline` and `deleted` flags. Attachment bodies are
 not returned by `imap:get_message`.
+
+Thunderbird deleted-attachment placeholders remain in the inventory with
+`deleted: true`. List/search summaries recognize the `text/x-moz-deleted` MIME
+type from server metadata. Full message reads and attachment downloads also
+recognize `X-Mozilla-Altered: AttachmentDeleted` (including its optional date).
+Summaries do not fetch individual MIME headers, so a nonstandard placeholder
+with only that header is identified when its full content is requested.
+Downloading a deleted attachment fails with `code: not_found`,
+`domain_code: attachment_deleted`, and a message that its original content is
+unavailable. Arbiter does not deliver the placeholder bytes. A zero-byte size
+alone does not mark an attachment as deleted; valid empty attachments remain
+downloadable.
 
 Fetch attachment content with `imap:get_attachment` when HTTP artifact delivery
 is available. The operation materializes the attachment in the server's IMAP
