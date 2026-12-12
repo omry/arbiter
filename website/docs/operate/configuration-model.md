@@ -91,6 +91,35 @@ service-specific config shape.
 At startup, `arbiter-server serve` composes the active config, validates it
 against server and plugin schemas, and only then exposes tools.
 
+## Server directory resolvers
+
+Use two OmegaConf resolvers to make server paths independent of the working
+directory. If you start the server with `--config-dir /srv/arbiter/conf`,
+`${arbiter.config_dir:}` returns `/srv/arbiter/conf` and `${arbiter.root:}`
+returns its parent, `/srv/arbiter`.
+
+```yaml title="conf/arbiter-server.yaml"
+arbiter:
+  env_file: ${arbiter.root:}/.arbiter.env
+  server:
+    tls:
+      source: CERT_FILES
+      cert_file: ${arbiter.root:}/certs/server.crt
+      key_file: ${arbiter.root:}/certs/server.key
+  storage:
+    server_data_dir: ${arbiter.root:}/data
+    plugin_data_dir: ${arbiter.config_dir:}/plugins
+```
+
+The server uses the same directories for imported groups, packaged configs,
+and nested config names. You can also use these expressions in plugin settings
+or inside another resolver, such as `${secret_file:${arbiter.root:}/secrets/token}`.
+Keep `env_file` in the main YAML file so the server can read it before composition.
+
+Bare relative paths for TLS, storage, and `secret_file` still use the server's
+working directory. A bare relative `env_file` still uses the selected config
+directory. Absolute paths keep their existing targets.
+
 ## Command-line overrides
 
 Commands that compose config accept Hydra/OmegaConf-style overrides. Use

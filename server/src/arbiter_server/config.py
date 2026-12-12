@@ -196,6 +196,27 @@ def _read_secret_file(path: str) -> str:
         raise ValueError(f"failed to read secret file: {secret_path}") from exc
 
 
+def _config_dir(*, _root_: DictConfig) -> str:
+    directory = getattr(_root_._metadata, "arbiter_config_dir", None)
+    if directory is None:
+        raise ValueError("no Arbiter config directory was selected")
+    return str(directory)
+
+
+def _deployment_root(*, _root_: DictConfig) -> str:
+    return str(Path(_config_dir(_root_=_root_)).parent)
+
+
+def set_config_dir(cfg: DictConfig, directory: Path) -> None:
+    # OmegaConf copies root metadata with the config, including for redacted
+    # display. Keep the directory out of YAML and independent across compositions.
+    setattr(cfg._metadata, "arbiter_config_dir", directory)
+    if not OmegaConf.has_resolver("arbiter.config_dir"):
+        OmegaConf.register_resolver("arbiter.config_dir", _config_dir)
+    if not OmegaConf.has_resolver("arbiter.root"):
+        OmegaConf.register_resolver("arbiter.root", _deployment_root)
+
+
 def _register_resolvers() -> None:
     global _RESOLVERS_REGISTERED
     if _RESOLVERS_REGISTERED:
