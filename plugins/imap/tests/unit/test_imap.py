@@ -630,7 +630,15 @@ def test_connection_probe_quotes_mailbox_names_with_spaces(
     ]
 
 
-class LiveCheckRecordingIMAPClient:
+class _NoReplyCalls:
+    def read_reply_source(self, *, folder: str, uid: str) -> tuple[bytes, str]:
+        raise AssertionError("unexpected reply read")
+
+    def mark_answered(self, *, folder: str, uid: str, uid_validity: str) -> None:
+        raise AssertionError("unexpected Answered update")
+
+
+class LiveCheckRecordingIMAPClient(_NoReplyCalls):
     def __init__(self, folders: Sequence[str]) -> None:
         self._folders = list(folders)
         self.tested_folders: list[str] | None = None
@@ -711,7 +719,7 @@ class LiveCheckRecordingIMAPClient:
 
 
 def test_runtime_tests_configured_folders_read_only() -> None:
-    class RecordingIMAPClient:
+    class RecordingIMAPClient(_NoReplyCalls):
         def __init__(self) -> None:
             self.tested_folders: list[str] | None = None
 
@@ -1003,7 +1011,7 @@ def test_runtime_live_check_accepts_configured_drafts_folder() -> None:
 
 
 def test_runtime_live_check_scopes_probe_to_metadata_patterns() -> None:
-    class RecordingIMAPClient:
+    class RecordingIMAPClient(_NoReplyCalls):
         def __init__(self) -> None:
             self.tested_folders: list[str] | None = None
 
@@ -1126,7 +1134,7 @@ def test_runtime_live_check_scopes_probe_to_metadata_patterns() -> None:
 
 
 def test_runtime_skips_folder_probe_when_no_folders_are_configured() -> None:
-    class RecordingIMAPClient:
+    class RecordingIMAPClient(_NoReplyCalls):
         def test_connection(self, *, folders: Sequence[str]) -> None:
             assert folders == []
 
@@ -1221,7 +1229,7 @@ def test_runtime_skips_folder_probe_when_no_folders_are_configured() -> None:
 
 
 def test_runtime_sanitizes_byte_authentication_failures() -> None:
-    class FailingIMAPClient:
+    class FailingIMAPClient(_NoReplyCalls):
         def test_connection(self, *, folders: Sequence[str]) -> None:
             raise AssertionError("test_connection should not be called")
 

@@ -31,6 +31,7 @@ username: ${oc.env:SMTP_BOT_ACCOUNT_USERNAME}
 password: ${oc.env:SMTP_BOT_ACCOUNT_PASSWORD}
 from_email: agent@example.com
 from_name: Arbiter
+aliases: [other@example.com]
 tls: starttls
 verify_peer: true
 ```
@@ -56,6 +57,8 @@ limits:
 - `host`, `port`, `tls`, and `verify_peer` define the SMTP transport.
 - `authenticate`, `username`, and `password` define authentication.
 - `from_email` and `from_name` define the sender identity.
+- `aliases` lists additional addresses that belong to this account. Replies exclude
+  these addresses and `from_email` from inferred recipients. The default is `[]`.
 - `sent_copy.folder` optionally names the IMAP Sent folder to use for saved
   copies.
 

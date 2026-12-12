@@ -7,6 +7,126 @@ caller selects a configured account and message payload; Arbiter supplies the
 transport, credentials, sender identity, recipient checks, rate limits, and
 safe retry handling from deployment config.
 
+## Preview and choose an action
+
+Start with `arbiter op list smtp` and `arbiter op desc smtp:preview_reply`.
+For example, to reply to UID `42` in the personal account's inbox, run
+
+```bash
+arbiter op run smtp:preview_reply --args '{
+  "account": "personal", "folder": "INBOX", "message_id": "42",
+  "text_body": "Sounds good!"
+}'
+```
+
+The preview reads the original with IMAP read permission and leaves flags
+unchanged. It uses no send quota or retry key. An abbreviated result might be
+
+```json
+{
+  "from": "Arbiter <agent@example.com>",
+  "to": ["support@example.org"],
+  "cc": ["bob@example.org"],
+  "bcc": [],
+  "subject": "Re: Dinner",
+  "text_body": "Sounds good!\n\nalice@example.org wrote:\n> Dinner at 7?",
+  "html_body": null,
+  "in_reply_to": "<original@example.org>",
+  "references": ["<original@example.org>"],
+  "attachments": [],
+  "send": {"allowed": true},
+  "effects": {
+    "sent_copy": {"planned": true, "account": "personal", "folder": "Sent", "on_failure": "warn"},
+    "mark_answered": {"planned": false, "reason": "IMAP policy does not allow marking Answered."}
+  },
+  "draft": {"allowed": true, "account": "personal", "folder": "Drafts", "on_repeat": "append"},
+  "warnings": ["Reply-To differs from From (alice@example.org)."],
+  "preview_digest": "<digest from this preview>"
+}
+```
+
+Review the complete bodies and every recipient, including Bcc. The
+`recipients` list explains the role and origin of each reply address.
+`send.allowed` checks the current envelope, rate limit and required Sent
+destination. A denial includes `why_not` and `failed_gate`. Planned effects
+describe what Arbiter will attempt after successful submission. The preview
+cannot predict provider-side actions or guarantee delivery.
+
+Choose **one** action. Repeat the preview inputs unchanged with the returned
+`preview_digest`. For example, to leave final sending to a person, run
+
+```bash
+arbiter op run smtp:save_reply_draft --args '{
+  "account": "personal", "folder": "INBOX", "message_id": "42",
+  "text_body": "Sounds good!", "preview_digest": "<digest from this preview>"
+}'
+```
+
+- **Draft** — `save_reply_draft` requires the digest. It appends the composed
+  message, including Bcc and threading headers, to the matching account's
+  configured `DRAFTS` folder. It requires the same access, `folder_append`,
+  `DRAFT` and `SEEN` permissions as [IMAP drafts](../imap/behavior).
+  SMTP recipient and count restrictions apply. Send rate and Sent-copy
+  readiness do not block a draft. The result includes `status: draft_saved`,
+  `submitted: false` and the destination folder. There is no SMTP submission,
+  Sent copy or Answered update. Open the draft in your mail client to edit
+  or send it. Each call appends another draft. Check the folder before
+  repeating a save with an uncertain outcome.
+- **Send** — Use `smtp:reply_email` with the preview inputs, digest and a
+  unique `idempotency_key`. The digest is optional for sending. Supply it to
+  reject changes to content, source, recipients or planned effects before
+  submission. On `preview_changed`, preview again and review the changes.
+  Arbiter always rechecks current policy. A digest does not grant permission.
+
+For a new message, use `smtp:preview_email` with the message fields of
+`smtp:send_email` (account, To, subject, at least one body, optional Cc and
+Bcc). Choose `smtp:save_email_draft` or `smtp:send_email` in the same way.
+Preview operations accept neither retry keys nor digests.
+
+## Reply rules
+
+- `message_id` is an IMAP UID. Arbiter reads the named folder of the
+  same account. The result's `source` includes the UID, folder, account,
+  mailbox UID validity, original message fingerprint and RFC Message-ID.
+  Static operation checks leave composition pending. Use a preview to
+  check the actual recipients.
+- By default, `reply_all: true` uses Reply-To or From, then original To
+  and Cc in their respective roles. It excludes the sender identity and
+  configured aliases and keeps the first occurrence of each address,
+  ignoring case. It never infers Bcc. With `reply_all: false` only the
+  direct target remains. For mail from your own identity, the direct
+  targets are the original To recipients. Reply-all also includes Cc.
+- `remove` drops addresses from all inferred roles. Then `add_to`, `add_cc`
+  and `add_bcc` add explicit recipients in that order. Each field takes a
+  list of individual addresses. To move an address, remove it and add it
+  in the desired role. Keep at least one To recipient. Watch for warnings
+  about redirects, lists and sharing quoted history.
+- Supply `text_body`, `html_body` or both. By default Arbiter quotes the
+  original below the reply with attribution. It prefers plain text and
+  extracts text from HTML when needed. HTML replies escape the quoted
+  text inside a block quote. Use `quote: false` to omit it. Original
+  attachments are excluded. Outgoing attachments are not supported yet.
+- Leading `Re:`, `AW:`, `FW:`, `Fwd:` and `WG:` markers collapse to one
+  `Re:`. For example, `AW: Fwd: WG: Dinner` becomes `Re: Dinner`.
+  `Forward planning` becomes `Re: Forward planning`.
+- Arbiter requires one valid original Message-ID in `<local@domain>`
+  dot-atom form. A missing, malformed or duplicate ID stops composition
+  with `invalid_reply_message_id`. In-Reply-To uses that ID. References
+  preserves valid history and appends the parent once. If References is
+  absent, one valid In-Reply-To can supply the history. Invalid or
+  ambiguous history produces a warning and only the parent is retained.
+
+After submission, the reply result reports `submitted: true`, the new
+`message_id`, `source`, `sent_copy` and `mark_answered`. Arbiter attempts
+the Answered update only with writable `ANSWERED` permission. It checks
+mailbox UID validity again before writing. A skipped or failed update does
+not undo submission. A required Sent-copy failure reports both steps
+separately. Reuse the same key, digest and arguments for retries. The
+source must remain readable. A changed source or composed payload conflicts
+with the key. A replay does not submit again or repeat the flag update.
+With a digest, a retry can only append to the previously approved Sent
+destination. A skipped copy in the approved plan stays skipped.
+
 ## Sent Copies
 
 By default, SMTP attempts to save a copy of successfully submitted messages to
@@ -96,7 +216,7 @@ same key and payload until the retry record expires.
 
 While the original retry record remains valid, a retry with the same
 `idempotency_key` and payload does not submit the message through SMTP again.
-After a definitive Sent-copy failure or a skipped copy, Arbiter reuses the
+After a definitive Sent-copy failure or a skipped copy without a digest, Arbiter reuses the
 stored submitted message bytes and retries only the IMAP Sent copy. Until that
 retry succeeds or the record expires, the record can contain the submitted
 message bytes.
