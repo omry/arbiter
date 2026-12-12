@@ -74,6 +74,7 @@ def test_operation_schemas_describe_imap_inputs() -> None:
         "get_attachment",
         "search_messages",
         "search_account",
+        "archive_message",
         "move_message",
         "mark_message_read",
         "get_message_flags",
@@ -91,6 +92,7 @@ def test_operation_schemas_describe_imap_inputs() -> None:
         "get_attachment": ["account", "message_id", "attachment_id"],
         "search_messages": ["account"],
         "search_account": ["account"],
+        "archive_message": ["account", "message_id"],
         "move_message": ["account", "message_id", "destination_folder"],
         "mark_message_read": ["account", "message_id"],
         "get_message_flags": ["account", "message_id"],
@@ -134,6 +136,11 @@ def test_operation_schemas_describe_imap_inputs() -> None:
     assert "folders" not in cast(
         dict[str, object], schemas["search_account"]["properties"]
     )
+    assert set(cast(dict[str, object], schemas["archive_message"]["properties"])) == {
+        "account",
+        "folder",
+        "message_id",
+    }
     assert defaults("mark_message_read") == {"read": True}
     assert defaults("update_message_flags") == {"add_flags": [], "remove_flags": []}
     assert defaults("append_message") == {"flags": ["SEEN"]}
@@ -662,6 +669,9 @@ class LiveCheckRecordingIMAPClient:
     ) -> IMAPMessagePage:
         raise AssertionError("search_messages should not be called")
 
+    def archive_message(self, *, target: object, uid: str) -> str:
+        raise AssertionError("archive_message should not be called")
+
     def move_message(
         self,
         *,
@@ -741,6 +751,9 @@ def test_runtime_tests_configured_folders_read_only() -> None:
             **filters: object,
         ) -> IMAPMessagePage:
             raise AssertionError("search_messages should not be called")
+
+        def archive_message(self, *, target: object, uid: str) -> str:
+            raise AssertionError("archive_message should not be called")
 
         def move_message(
             self,
@@ -1038,6 +1051,9 @@ def test_runtime_live_check_scopes_probe_to_metadata_patterns() -> None:
         ) -> IMAPMessagePage:
             raise AssertionError("search_messages should not be called")
 
+        def archive_message(self, *, target: object, uid: str) -> str:
+            raise AssertionError("archive_message should not be called")
+
         def move_message(
             self,
             *,
@@ -1148,6 +1164,9 @@ def test_runtime_skips_folder_probe_when_no_folders_are_configured() -> None:
         ) -> IMAPMessagePage:
             raise AssertionError("search_messages should not be called")
 
+        def archive_message(self, *, target: object, uid: str) -> str:
+            raise AssertionError("archive_message should not be called")
+
         def move_message(
             self,
             *,
@@ -1239,6 +1258,9 @@ def test_runtime_sanitizes_byte_authentication_failures() -> None:
             **filters: object,
         ) -> IMAPMessagePage:
             raise AssertionError("search_messages should not be called")
+
+        def archive_message(self, *, target: object, uid: str) -> str:
+            raise AssertionError("archive_message should not be called")
 
         def move_message(
             self,

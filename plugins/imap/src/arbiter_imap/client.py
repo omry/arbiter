@@ -14,6 +14,7 @@ import quopri
 import ssl
 from typing import Any, cast
 
+from .archive import ArchiveTarget
 from .config import (
     IMAPConfig,
     IMAPSystemFlag,
@@ -144,10 +145,22 @@ class IMAPClient:
 
     def list_folders(self) -> list[IMAPMailbox]:
         with self._session() as server:
+            return self._list_folders(server)
+
+    def _list_folders(
+        self, server: imaplib.IMAP4, *, hierarchy_for: str | None = None
+    ) -> list[IMAPMailbox]:
+        if hierarchy_for is None:
             status, data = server.list()
-            self._expect_ok(status, data, "list folders")
+        else:
+            # LIST with an empty pattern returns the reference's hierarchy
+            # delimiter and root, which can be the empty string (RFC 3501 §6.3.8).
+            status, data = server.list(self._quote_mailbox(hierarchy_for), '""')
+        self._expect_ok(status, data, "list folders")
         try:
-            return parse_list_mailboxes(data)
+            return parse_list_mailboxes(
+                data, allow_empty_root=hierarchy_for is not None
+            )
         except (ValueError, UnicodeError) as exc:
             raise IMAPOperationError(
                 "Invalid IMAP LIST response", details={"stage": "list_folders"}
@@ -253,33 +266,88 @@ class IMAPClient:
                 window.pagination_supported,
             )
 
+    def archive_message(self, *, target: ArchiveTarget, uid: str) -> str:
+        self._validate_uid(uid)
+        with self._session() as server:
+            self._select_folder(server, target.source, readonly=False)
+            # Confirm the source UID before creating anything. Keep the same
+            # selection through MOVE so the UID stays scoped to this mailbox.
+            fields = "(UID ENVELOPE INTERNALDATE)" if target.yearly else "(UID)"
+            with metadata_literal_guard(server):
+                status, data = server.uid("FETCH", uid, fields)
+            self._expect_ok(status, data, "fetch archive metadata")
+            if not data or data == [None]:
+                raise PluginValidationError(
+                    "imap",
+                    "Message does not exist",
+                    code="not_found",
+                    domain_code="message_not_found",
+                )
+            try:
+                attributes = fetch_attributes(
+                    data,
+                    uid,
+                    required_attribute=(
+                        (b"ENVELOPE", b"INTERNALDATE") if target.yearly else b"UID"
+                    ),
+                )
+            except ValueError as exc:
+                raise IMAPOperationError(
+                    "Invalid archive metadata", replay="safe"
+                ) from exc
+            destination = target.destination(attributes)
+            mailboxes = self._list_folders(server)
+            if not target.exists(destination, mailboxes):
+                roots = self._list_folders(server, hierarchy_for=destination)
+                if len(roots) != 1:
+                    raise IMAPOperationError("Invalid archive hierarchy", replay="safe")
+                target.validate_creation(destination, mailboxes, roots[0].delimiter)
+                status, data = server.create(self._quote_mailbox(destination))
+                # A concurrent archive can create the same year between LIST and CREATE.
+                if not (
+                    status.upper() == "NO"
+                    and data
+                    and isinstance(data[0], bytes)
+                    and data[0].upper().startswith(b"[ALREADYEXISTS]")
+                    and target.exists(destination, self._list_folders(server))
+                ):
+                    self._expect_ok(status, data, "create archive folder")
+            self._move_selected(server, uid, destination)
+            return destination
+
     def move_message(
         self, *, source_folder: str, uid: str, destination_folder: str
     ) -> None:
         validate_imap_string(source_folder, argument="folder")
-        quoted_destination = self._quote_mailbox(destination_folder)
+        validate_imap_string(destination_folder, argument="destination_folder")
         self._validate_uid(uid)
         with self._session() as server:
             self._select_folder(server, source_folder, readonly=False)
-            try:
-                status, data = server.uid(
-                    "MOVE",
-                    uid,
-                    quoted_destination,
-                )
-            except imaplib.IMAP4.error as exc:
-                # imaplib raises for tagged BAD replies instead of returning them.
-                # A transport abort still leaves the write outcome uncertain.
-                diagnostic = str(exc)
-                if isinstance(exc, imaplib.IMAP4.abort) or not diagnostic.startswith(
-                    "UID command error: BAD "
-                ):
-                    raise
-                status, data = "BAD", [diagnostic]
-            if self._move_status_supports_fallback(status, data):
-                self._copy_then_delete(server, uid, destination_folder)
-                return
-            self._expect_ok(status, data, "move message")
+            self._move_selected(server, uid, destination_folder)
+
+    def _move_selected(
+        self, server: imaplib.IMAP4, uid: str, destination_folder: str
+    ) -> None:
+        quoted_destination = self._quote_mailbox(destination_folder)
+        try:
+            status, data = server.uid(
+                "MOVE",
+                uid,
+                quoted_destination,
+            )
+        except imaplib.IMAP4.error as exc:
+            # imaplib raises for tagged BAD replies instead of returning them.
+            # A transport abort still leaves the write outcome uncertain.
+            diagnostic = str(exc)
+            if isinstance(exc, imaplib.IMAP4.abort) or not diagnostic.startswith(
+                "UID command error: BAD "
+            ):
+                raise
+            status, data = "BAD", [diagnostic]
+        if self._move_status_supports_fallback(status, data):
+            self._copy_then_delete(server, uid, destination_folder)
+            return
+        self._expect_ok(status, data, "move message")
 
     def mark_message_read(self, *, folder: str, uid: str, read: bool) -> None:
         validate_imap_string(folder, argument="folder")
