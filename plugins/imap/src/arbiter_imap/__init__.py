@@ -625,6 +625,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 "disposition": attachment.disposition,
                 "content_id": attachment.content_id,
                 "inline": attachment.inline,
+                "deleted": attachment.deleted,
             },
             **self._artifact_store.deliver(
                 content=attachment_content.content,
@@ -1654,6 +1655,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 "disposition": attachment.disposition,
                 "content_id": attachment.content_id,
                 "inline": attachment.inline,
+                "deleted": attachment.deleted,
             }
             for attachment in message.attachments
         ]

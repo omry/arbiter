@@ -1845,6 +1845,74 @@ def test_imap_plugin_classifies_client_attachment_not_found_as_non_transient(
     assert "part-999-secret" not in str(caught.value.to_dict())
 
 
+@pytest.mark.parametrize(
+    "markers",
+    [
+        b"Content-Type: text/x-moz-deleted\r\n",
+        b"Content-Type: text/plain\r\nX-Mozilla-Altered: AttachmentDeleted; date=Fri Dec 12\r\n",
+    ],
+)
+def test_deleted_attachment_is_listed_but_never_delivered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, markers: bytes
+) -> None:
+    from arbiter_server.artifacts import ArtifactStore
+    from arbiter_server.errors import OperationError
+    from arbiter_server.services import RuntimeRegistry, ServicePluginContext
+
+    # Marker-only parts still need an inventory entry. Their explanatory body
+    # must not become the message body or a downloadable artifact.
+    monkeypatch.setattr(
+        __name__ + ".MESSAGE_BYTES", markers + b"\r\nprivate placeholder explanation"
+    )
+    client = IMAPClient(IMAPConfig())
+    monkeypatch.setattr(client, "_connect", lambda: FakeIMAPServer())
+    store = ArtifactStore(
+        root=tmp_path / "artifacts", base_url="http://localhost"
+    ).for_plugin("imap")
+    monkeypatch.setattr(
+        store,
+        "deliver",
+        lambda **kwargs: pytest.fail("deleted attachment was delivered"),
+    )
+    runtime = IMAPRuntime(
+        accounts={"primary": IMAPConfig()},
+        policies={"bot": _allow_all_policy()},
+        imap_client_factory=lambda config: client,
+        artifact_store=store,
+    )
+    message = runtime.get_message(account="primary", folder="INBOX", message_id="42")[
+        "message"
+    ]
+    assert isinstance(message, dict)
+    attachments = message["attachments"]
+    assert isinstance(attachments, list)
+    assert attachments[0]["id"] == "part-1"
+    assert attachments[0]["deleted"] is True
+    assert message["text_body"] is None and message["html_body"] is None
+
+    with pytest.raises(OperationError) as caught:
+        IMAPServicePlugin().invoke_operation(
+            "get_attachment",
+            {
+                "account": "primary",
+                "folder": "INBOX",
+                "message_id": "42",
+                "attachment_id": "part-1",
+            },
+            ServicePluginContext(runtimes=RuntimeRegistry({"imap": runtime})),
+        )
+
+    assert caught.value.to_dict() == {
+        "error": {
+            "code": "not_found",
+            "message": "This attachment was deleted from the stored message. Its original content is unavailable.",
+            "plugin": "imap",
+            "domain_code": "attachment_deleted",
+            "retry": {"transient": "no", "replay": "safe"},
+        }
+    }
+
+
 def test_imap_plugin_classifies_attachment_storage_failure_as_plugin_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
