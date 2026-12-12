@@ -1832,7 +1832,11 @@ def test_imap_plugin_classifies_client_attachment_not_found_as_non_transient(
     assert caught.value.to_dict() == {
         "error": {
             "code": "not_found",
-            "message": "IMAP operation failed.",
+            "message": (
+                "The requested attachment was not found in this message. "
+                "Use an attachment ID returned by imap:get_message for the same "
+                "account, folder, and message."
+            ),
             "plugin": "imap",
             "domain_code": "attachment_not_found",
             "retry": {"transient": "no", "replay": "safe"},

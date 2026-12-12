@@ -113,10 +113,11 @@ class IMAPOperationError(OperationError, RuntimeError):
         details: dict[str, object] | None = None,
         transient: Transient = "unknown",
         replay: Replay = "unknown",
+        message: str = "IMAP operation failed.",
     ) -> None:
         super().__init__(
             code,
-            "IMAP operation failed.",
+            message,
             plugin="imap",
             domain_code=domain_code,
             details=details,
@@ -1075,6 +1076,11 @@ class IMAPClient:
             domain_code="attachment_not_found",
             transient="no",
             replay="safe",
+            message=(
+                "The requested attachment was not found in this message. "
+                "Use an attachment ID returned by imap:get_message for the same "
+                "account, folder, and message."
+            ),
         )
 
     def _attachment_metadata(
