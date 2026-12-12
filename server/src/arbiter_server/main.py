@@ -60,6 +60,7 @@ from .config import (
     service_policies_for,
 )
 from .file_protection import ensure_runtime_config_permissions
+from .config_paths import use_declaring_file_paths
 from .errors import ERROR_STATUS, OperationError, log_unexpected
 from .plugins import discover_service_plugins, installed_service_names
 from .plugin_selection import selected_service_names
@@ -2968,7 +2969,7 @@ def _configured_env_file(
     env_file_path = Path(env_file).expanduser()
     if env_file_path.is_absolute():
         return env_file_path
-    return (config_dir / env_file_path).resolve(strict=False)
+    return (config_file.parent / env_file_path).resolve(strict=False)
 
 
 def _configure_default_env_file(
@@ -2988,14 +2989,14 @@ def _configure_default_env_file(
         if line.strip() == "arbiter:":
             lines[index + 1 : index + 1] = [env_line]
             _write_text_with_mode(config_file, "".join(lines), CONFIG_FILE_MODE)
-            return (config_dir / DEFAULT_ENV_FILE_NAME).resolve(strict=False)
+            return (config_file.parent / DEFAULT_ENV_FILE_NAME).resolve(strict=False)
     if lines and not lines[-1].endswith("\n"):
         lines[-1] = f"{lines[-1]}\n"
     if lines and lines[-1].strip():
         lines.append("\n")
     lines.extend(["arbiter:\n", env_line])
     _write_text_with_mode(config_file, "".join(lines), CONFIG_FILE_MODE)
-    return (config_dir / DEFAULT_ENV_FILE_NAME).resolve(strict=False)
+    return (config_file.parent / DEFAULT_ENV_FILE_NAME).resolve(strict=False)
 
 
 def compose_config(
@@ -3022,6 +3023,7 @@ def compose_config(
         config_dir=str(config_dir_path),
         job_name="arbiter-server",
     ):
+        use_declaring_file_paths()
         selected_service_names(
             config_name=config_name, overrides=_strip_arg_separator(overrides)
         )
@@ -3140,6 +3142,7 @@ def _compose_config_for_env_command(
         config_dir=str(config_dir_path),
         job_name="arbiter-server-env",
     ):
+        use_declaring_file_paths()
         selected_service_names(
             config_name=config_name, overrides=_strip_arg_separator(overrides)
         )

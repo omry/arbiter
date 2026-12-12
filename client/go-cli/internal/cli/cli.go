@@ -2020,6 +2020,9 @@ func readClientConfig(path string) (clientConfig, bool, error) {
 	}
 
 	config, ok, err := parseClientConfig(path, string(data))
+	if err == nil && config.TLSCAFile != "" && !filepath.IsAbs(config.TLSCAFile) {
+		config.TLSCAFile = filepath.Join(filepath.Dir(path), config.TLSCAFile)
+	}
 	return config, ok, err
 }
 

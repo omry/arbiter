@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -26,12 +27,13 @@ func TestClientTimeoutDefaults(t *testing.T) {
 
 func TestAnnotatedTimeoutConfigPreservesLiteralHashes(t *testing.T) {
 	env := testutil.NewCLIEnvironment(t)
-	env.WriteClientConfig("arbiter: # client\n  url: https://example.test/path#fragment # URL\n  tls_ca_file: '/tmp/ca # copy.crt' # certificate\n  timeout: 30s # response budget\n  plugins: # overrides\n    imap:\n      timeout: # map\n        default: '2m' # fallback\n        search_messages: \"5m\" # slow operation\n")
+	caPath := filepath.Join(t.TempDir(), "ca # copy.crt")
+	env.WriteClientConfig(fmt.Sprintf("arbiter: # client\n  url: https://example.test/path#fragment # URL\n  tls_ca_file: '%s' # certificate\n  timeout: 30s # response budget\n  plugins: # overrides\n    imap:\n      timeout: # map\n        default: '2m' # fallback\n        search_messages: \"5m\" # slow operation\n", caPath))
 	config, err := cli.ResolveClientConfig(nil, env.LookupEnv, env.HomeDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if config.URL != "https://example.test/path#fragment" || config.TLSCAFile != "/tmp/ca # copy.crt" || config.Timeout != 30*time.Second || config.PluginTimeouts["imap"].Default != 2*time.Minute || config.PluginTimeouts["imap"].Operations["search_messages"] != 5*time.Minute {
+	if config.URL != "https://example.test/path#fragment" || config.TLSCAFile != caPath || config.Timeout != 30*time.Second || config.PluginTimeouts["imap"].Default != 2*time.Minute || config.PluginTimeouts["imap"].Operations["search_messages"] != 5*time.Minute {
 		t.Fatalf("comments corrupted config: %+v", config)
 	}
 }
@@ -40,7 +42,8 @@ func TestTimeoutConfigSurvivesURLOverrides(t *testing.T) {
 	for _, source := range []string{"override", "environment"} {
 		t.Run(source, func(t *testing.T) {
 			env := testutil.NewCLIEnvironment(t)
-			env.WriteClientConfig("arbiter:\n  url: https://original.test\n  tls_ca_file: /tmp/ca.crt\n  timeout: 2m\n  connect_timeout: 15s\n  download_idle_timeout: 45s\n")
+			caPath := filepath.Join(t.TempDir(), "ca.crt")
+			env.WriteClientConfig(fmt.Sprintf("arbiter:\n  url: https://original.test\n  tls_ca_file: '%s'\n  timeout: 2m\n  connect_timeout: 15s\n  download_idle_timeout: 45s\n", caPath))
 			var args []string
 			if source == "override" {
 				args = []string{"arbiter.url=https://override.test"}
@@ -51,7 +54,7 @@ func TestTimeoutConfigSurvivesURLOverrides(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if config.URL != "https://override.test" || config.Timeout != 2*time.Minute || config.ConnectTimeout != 15*time.Second || config.DownloadIdleTimeout != 45*time.Second || config.TLSCAFile != "/tmp/ca.crt" {
+			if config.URL != "https://override.test" || config.Timeout != 2*time.Minute || config.ConnectTimeout != 15*time.Second || config.DownloadIdleTimeout != 45*time.Second || config.TLSCAFile != caPath {
 				t.Fatalf("URL override discarded independent settings: %+v", config)
 			}
 		})
