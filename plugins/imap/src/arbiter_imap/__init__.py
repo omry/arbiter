@@ -96,6 +96,10 @@ class IMAPClientProtocol(Protocol):
 
     def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage: ...
 
+    def read_reply_source(self, *, folder: str, uid: str) -> tuple[bytes, str]: ...
+
+    def mark_answered(self, *, folder: str, uid: str, uid_validity: str) -> None: ...
+
     def get_raw_message(self, *, folder: str, uid: str) -> bytes: ...
 
     def get_attachment(
@@ -543,6 +547,35 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 include_body=True,
             ),
         }
+
+    def read_reply_source(
+        self, account: str, folder: str, message_id: str
+    ) -> tuple[bytes, str]:
+        config, source = self._resolve_context("get_message", account, folder)
+        self._require_accessible(account, "get_message", source)
+        self._require_operation(account, "get_message", source, source.policy.read)
+        uid = self._normalize_message_uid(message_id)
+        return _invoke_imap_operation(
+            "get_message",
+            lambda: self._make_client(config).read_reply_source(
+                folder=source.name, uid=uid
+            ),
+        )
+
+    def mark_answered(
+        self, account: str, folder: str, message_id: str, uid_validity: str
+    ) -> None:
+        prepared = self._prepare_update_message_flags(
+            account=account,
+            folder=folder,
+            message_id=message_id,
+            add_flags=("ANSWERED",),
+            remove_flags=(),
+        )
+        self._require_decision(prepared.decision)
+        self._make_client(prepared.imap_config).mark_answered(
+            folder=prepared.folder.name, uid=prepared.uid, uid_validity=uid_validity
+        )
 
     def get_raw_message(
         self,
@@ -1219,6 +1252,18 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             "flags": list(prepared.flags),
         }
 
+    def draft_destination(self, account: str) -> str:
+        prepared = self._prepare_save_draft(
+            account=account, message=None, folder=None, require_message=False
+        )
+        self._require_decision(prepared.decision)
+        return prepared.folder.name
+
+    def save_composed_draft(self, account: str, message: str) -> dict[str, object]:
+        return _invoke_imap_operation(
+            "save_draft", lambda: self.save_draft(account=account, message=message)
+        )
+
     def save_draft(
         self,
         *,
@@ -1270,6 +1315,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         account: str,
         message: str | None,
         folder: str | None,
+        require_message: bool = True,
     ) -> _PreparedAppend:
         imap_config = self._resolve_account_config("save_draft", account)
         draft_folder = self._resolve_draft_folder(
@@ -1283,6 +1329,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             folder=draft_folder.name,
             message=message,
             flags=IMAP_DRAFT_FLAGS,
+            require_message=require_message,
             tool_name="save_draft",
         )
 

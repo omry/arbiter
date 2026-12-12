@@ -176,6 +176,12 @@ class FakeIMAPClient:
         self.get_calls.append({"folder": folder, "uid": uid})
         return self.messages[0]
 
+    def read_reply_source(self, *, folder: str, uid: str) -> tuple[bytes, str]:
+        raise AssertionError("unexpected reply read")
+
+    def mark_answered(self, *, folder: str, uid: str, uid_validity: str) -> None:
+        raise AssertionError("unexpected Answered update")
+
     def get_raw_message(self, *, folder: str, uid: str) -> bytes:
         return b"From: sender@example.com\r\n\r\nOriginal body\r\n"
 
