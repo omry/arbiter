@@ -21,6 +21,7 @@ but they do not provide IMAP credentials or transport settings.
 | `imap:get_message` | Read one message and its attachment inventory. |
 | `imap:get_raw_message` | Export original message bytes as a one-time `.eml` artifact with SHA-256 and fetch metadata. |
 | `imap:get_attachment` | Materialize one attachment as an Arbiter artifact when HTTP artifact delivery is available. |
+| [`imap:archive_message`](./behavior#archiving) | Archive a message in the configured folder or its message year folder. |
 | `imap:move_message` | Move a message to an allowed destination. |
 | `imap:delete_message` | Delete a message, normally by moving it to TRASH. |
 | `imap:mark_message_read` | Mark one message read or unread. |

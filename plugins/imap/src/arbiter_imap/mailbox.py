@@ -19,7 +19,9 @@ class IMAPMailbox:
         return not any(flag.lower() == "\\noselect" for flag in self.flags)
 
 
-def parse_list_mailboxes(data: Sequence[Any]) -> list[IMAPMailbox]:
+def parse_list_mailboxes(
+    data: Sequence[Any], *, allow_empty_root: bool = False
+) -> list[IMAPMailbox]:
     """Parse ordinary LIST grammar, including imaplib's split mailbox literals.
 
     A literal is opaque: it cannot supply flags, delimiters or response framing.
@@ -73,7 +75,7 @@ def parse_list_mailboxes(data: Sequence[Any]) -> list[IMAPMailbox]:
             name, position = _string(raw, position, allow_nil=False)
             if position != len(raw):
                 raise ValueError("Invalid LIST mailbox suffix")
-        if name is None or not name:
+        if name is None or (not name and not allow_empty_root):
             raise ValueError("Invalid LIST mailbox name")
         if any(ord(char) < 32 or ord(char) == 127 for char in name):
             raise ValueError("Invalid LIST mailbox control")

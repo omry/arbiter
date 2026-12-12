@@ -40,6 +40,7 @@ _POSITIONAL_CAPTURE_PREFIX = "__arbiter_pos_"
 OPERATION_POLICY_FIELDS = (
     "read",
     "search",
+    "archive",
     "mark_read",
     "delete",
     "folder_append",
@@ -80,6 +81,7 @@ class IMAPResolvedFolderPolicy:
     read: IMAPOperationDecision
     search: IMAPOperationDecision
     move: IMAPResolvedMovePolicy
+    archive: IMAPOperationDecision
     mark_read: IMAPOperationDecision
     delete: IMAPOperationDecision
     folder_append: IMAPOperationDecision
@@ -226,13 +228,21 @@ def validate_move_policy(move: IMAPMovePolicyConfig, *, context: str) -> None:
     )
 
 
+def _folder_captures(
+    pattern: str, config: IMAPFolderConfig, folder_name: str
+) -> dict[str, str] | None:
+    if config.kind is IMAPFolderKind.ACTIVE_ARCHIVE:
+        pattern = pattern.replace("{year}", "{[0-9][0-9][0-9][0-9]:year}")
+    return _match_metadata_pattern(pattern, folder_name)
+
+
 def resolve_folder_metadata(
     folder_metadata: Mapping[str, IMAPFolderConfig],
     folder_name: str,
 ) -> IMAPResolvedFolderMetadata:
     resolved = IMAPResolvedFolderMetadata()
     for pattern, config in folder_metadata.items():
-        captures = _match_metadata_pattern(pattern, folder_name)
+        captures = _folder_captures(pattern, config, folder_name)
         if captures is None:
             continue
         description = _format_description(config.description, captures)
@@ -248,8 +258,8 @@ def folder_metadata_matches(
     folder_name: str,
 ) -> bool:
     return any(
-        _match_metadata_pattern(pattern, folder_name) is not None
-        for pattern in folder_metadata
+        _folder_captures(pattern, config, folder_name) is not None
+        for pattern, config in folder_metadata.items()
     )
 
 

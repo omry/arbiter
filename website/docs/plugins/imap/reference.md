@@ -20,6 +20,7 @@ class IMAPFolderKind(str, Enum):
     INBOX = "INBOX"
     ALL = "ALL"
     ARCHIVE = "ARCHIVE"
+    ACTIVE_ARCHIVE = "ACTIVE_ARCHIVE"
     DRAFTS = "DRAFTS"
     FLAGGED = "FLAGGED"
     JUNK = "JUNK"
@@ -88,6 +89,9 @@ baseline policy.
 
 ## Folder Pattern Syntax
 
+When several entries match, [declaration order](./behavior#folder-metadata)
+determines which value wins for each field, even for exact folder names.
+
 Folder keys in account metadata can be literal names or patterns. Pattern
 matching covers the full folder name. `.` is a hard segment delimiter for the
 default matchers:
@@ -114,6 +118,7 @@ The IMAP policy gates:
 - read
 - search
 - move
+- [archive](./behavior#archiving), denied by default
 - delete
 - mark read/unread
 - append
@@ -150,6 +155,7 @@ Static IMAP checks:
 | policy has valid folder access rules and folder policy patterns | config check issue |
 | `default_folder` resolves through account metadata and policy | config check issue |
 | configured folder keys resolve through metadata and policy | config check issue |
+| at most one `ACTIVE_ARCHIVE` entry, with a literal name or one `{year}` placeholder | config check issue |
 | all configured folders are denied | warning |
 | delete is allowed but no accessible configured TRASH folder exists | warning; `delete_message` falls back to permanent deletion |
 | literal `Drafts` folder exists but is not marked `kind: DRAFTS` | warning |

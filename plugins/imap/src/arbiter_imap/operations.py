@@ -477,6 +477,15 @@ IMAP_OPERATION_DESCRIPTORS = (
         input_schema=SearchAccountInput,
     ),
     OperationDescriptor(
+        name="archive_message",
+        description=(
+            "Archive one message by IMAP UID in the account's ACTIVE_ARCHIVE. "
+            "Yearly archives use the message date and create the year folder if missing. "
+            "Returns the resolved destination. Requires archive permission."
+        ),
+        input_schema=GetMessageInput,
+    ),
+    OperationDescriptor(
         name="move_message",
         description=(
             "Move one message by IMAP UID from a configured source folder to a "
