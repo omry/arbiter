@@ -104,9 +104,9 @@ folders:
 
 ### Types
 
-Folder `kind` values map to IMAP special-use mailbox roles. They are useful for
+Folder `kind` values describe mailbox roles. They are useful for
 client display and service behavior such as SMTP Sent copies or IMAP
-delete-to-trash. Valid kinds are `INBOX`, `ALL`, `ARCHIVE`, `DRAFTS`,
+delete-to-trash. Valid kinds are `INBOX`, `ALL`, `ARCHIVE`, `ACTIVE_ARCHIVE`, `DRAFTS`,
 `FLAGGED`, `JUNK`, `SENT`, and `TRASH`.
 
 ### Patterns
@@ -116,6 +116,48 @@ Folder keys can be literal names or metadata patterns. Named captures, such as
 
 See [Folder Pattern Syntax](./reference#folder-pattern-syntax) for the full
 pattern reference.
+
+### Archive destination
+
+Set `kind: ACTIVE_ARCHIVE` on exactly one account entry to enable
+[archiving](./behavior#archiving). With no active entry, archiving is
+unavailable. Multiple active entries fail configuration validation.
+Ordinary `ARCHIVE` entries describe stored mail and never select a destination.
+
+For a single existing folder, set `kind: ACTIVE_ARCHIVE` on its exact name.
+For yearly archives, use one `{year}` placeholder in the folder name. Use the
+server's hierarchy delimiter, such as `Archives/{year}` or `Archives.{year}`.
+A flat name such as `archive_{year}` also works.
+
+```yaml title="arbiter/account/imap/bot.yaml"
+folders:
+  "Archives.{**:path}":
+    kind: ARCHIVE
+  "Archives.{year}":
+    kind: ACTIVE_ARCHIVE
+```
+
+The active entry matches four ASCII digits for `{year}`. Here,
+`Archives.2024` is active and `Archives.2020-2029.2024` remains an ordinary
+archive. Keep the active entry last if both patterns match. A later rule
+that changes the destination's kind prevents archiving there.
+
+Grant `archive` on the source folder. The policy must also permit access to
+both folders. This example limits folder access to the inbox and active archives.
+
+```yaml title="arbiter/policy/imap/bot_policy.yaml"
+folder_access:
+  rules:
+    - deny_glob: "*"
+    - allow_exact: INBOX
+    - allow_kind: ACTIVE_ARCHIVE
+operation_defaults:
+  move: false
+  archive: deny
+folders:
+  INBOX:
+    archive: allow
+```
 
 ## Policy Shape
 
@@ -130,6 +172,7 @@ operation_defaults:
   read: allow
   search: allow
   move: false
+  archive: deny
   mark_read: deny
   delete: deny
   folder_append: deny

@@ -220,6 +220,9 @@ class FakeIMAPClient:
             self.messages[offset : offset + limit], len(self.messages), True
         )
 
+    def archive_message(self, *, target: object, uid: str) -> str:
+        raise AssertionError("archive_message should not be called")
+
     def move_message(
         self, *, source_folder: str, uid: str, destination_folder: str
     ) -> None:
@@ -441,6 +444,7 @@ def _expected_imap_operations(
         "move": {"allowed": False},
         "mark_read": "deny",
         "delete": "deny",
+        "archive": "deny",
         "folder_append": folder_append,
         "system_flags": {
             "SEEN": seen,
@@ -623,6 +627,16 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
             },
         ),
         (
+            "archive_message",
+            {"account": "personal", "message_id": "42"},
+            {
+                "operation": "archive_message",
+                "account": "personal",
+                "message_id": "42",
+                "folder": None,
+            },
+        ),
+        (
             "move_message",
             {
                 "account": "personal",
@@ -738,6 +752,7 @@ def test_list_accounts_returns_service_grouped_summaries() -> None:
                         "move": False,
                         "mark_read": "deny",
                         "delete": "deny",
+                        "archive": "deny",
                         "folder_append": "deny",
                         "flags": {
                             "SEEN": "read_only",

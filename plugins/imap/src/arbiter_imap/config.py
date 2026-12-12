@@ -34,6 +34,7 @@ class IMAPFolderKind(str, Enum):
     INBOX = "INBOX"
     ALL = "ALL"
     ARCHIVE = "ARCHIVE"
+    ACTIVE_ARCHIVE = "ACTIVE_ARCHIVE"
     DRAFTS = "DRAFTS"
     FLAGGED = "FLAGGED"
     JUNK = "JUNK"
@@ -145,6 +146,7 @@ class IMAPFolderOperationPolicyConfig:
     read: IMAPOperationDecision | None = None
     search: IMAPOperationDecision | None = None
     move: Any = None
+    archive: IMAPOperationDecision | None = None
     mark_read: IMAPOperationDecision | None = None
     delete: IMAPOperationDecision | None = None
     folder_append: IMAPOperationDecision | None = None
@@ -157,6 +159,7 @@ class IMAPFolderPolicyDefaultsConfig:
     read: IMAPOperationDecision = IMAPOperationDecision.allow
     search: IMAPOperationDecision = IMAPOperationDecision.allow
     move: Any = False
+    archive: IMAPOperationDecision = IMAPOperationDecision.deny
     mark_read: IMAPOperationDecision = IMAPOperationDecision.deny
     delete: IMAPOperationDecision = IMAPOperationDecision.deny
     folder_append: IMAPOperationDecision = IMAPOperationDecision.deny

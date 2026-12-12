@@ -27,6 +27,25 @@ IMAP server. They can add descriptions and `kind` metadata, and they can match
 literal folder names or patterns. They do not create upstream folders and do
 not grant access by themselves.
 
+Arbiter applies every matching entry in declaration order. Each field keeps
+its last supplied value. An omitted or null `kind` and an empty `description`
+leave earlier values in place. Exact names and more specific patterns have
+no automatic priority. Put exceptions after broader patterns.
+
+```yaml
+folders:
+  "Archives.{**:path}":
+    kind: ARCHIVE
+    description: Archived mail
+  "Archives.2026":
+    description: Mail from 2026
+```
+
+Here, `Archives.2026` keeps the `ARCHIVE` kind and gets the description
+`Mail from 2026`. Reversing the entries changes its description to
+`Archived mail`. A literal `Archives` entry alone would match only the parent
+folder. Use a pattern to cover its descendants.
+
 `imap:list_folders` and `imap:search_folders` query the upstream server, overlay
 matching account folder metadata, and hide folders denied by policy. Folder
 results include `name`, `description`, `kind`, `default`, effective
@@ -58,6 +77,42 @@ they have no folder-count limit or pagination. The former `limit` input and
 Each call obtains a fresh upstream listing, so folder or policy changes appear
 on the next call. Existing upstream response byte limits still apply: an oversized
 LIST response fails explicitly instead of returning a partial folder inventory.
+
+## Archiving
+
+Use `imap:archive_message` with a source message UID. Omit `folder` to use
+the account default. Arbiter selects the [configured destination](./configure#archive-destination).
+Callers cannot supply a year or a destination.
+
+```bash
+arbiter op run imap:archive_message --args '{
+  "account": "bot",
+  "folder": "INBOX",
+  "message_id": "42"
+}'
+```
+
+For yearly archives, Arbiter reads the message's `Date` from the IMAP envelope
+and uses the calendar year in the Arbiter server's local time zone. If the
+date is absent or invalid, it uses IMAP `INTERNALDATE`. If neither date is
+usable, the operation fails. Archiving a 2024 message in 2026 still selects
+the 2024 folder.
+
+The source needs `archive: allow`. Check `operations.archive` on the source
+folder and the account's `ACTIVE_ARCHIVE` entry. An offline `arbiter op check`
+can verify the source policy and configuration. For a yearly destination,
+`destination_policy_pending: true` means Arbiter must read the message date
+before it can check access to the exact folder.
+
+Only an authorized archive operation can create a missing yearly destination.
+The year must be in the final folder component and any parent must already
+exist. Literal destinations must exist. Denied access, an unavailable
+destination, or a rejected creation leaves the source message in place.
+Archive permission grants neither general folder creation nor arbitrary moves.
+
+Success returns `ok`, `account`, `source_folder`, `destination_folder`, and the
+original `message_id`. The UID belongs to the source folder. Creation and
+moving are separate IMAP commands, so a failed move can leave an empty folder.
 
 ## Search and List Performance
 
