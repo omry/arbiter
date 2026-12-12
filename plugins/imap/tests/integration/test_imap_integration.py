@@ -998,6 +998,37 @@ def test_imap_client_fetches_attachment_content(
     assert attachment_content.content == b"ignored attachment"
 
 
+def test_imap_client_reports_attachment_not_found_without_echoing_id(
+    imap_server_factory: Callable[..., LocalIMAPServer],
+) -> None:
+    imap_server = imap_server_factory(
+        messages={"43": _multipart_message_bytes("43")},
+    )
+    client = _client(imap_server)
+
+    with pytest.raises(IMAPOperationError) as caught:
+        client.get_attachment(
+            folder="INBOX",
+            uid="43",
+            attachment_id="part-999-private-value",
+        )
+
+    assert caught.value.to_dict() == {
+        "error": {
+            "code": "not_found",
+            "message": (
+                "The requested attachment was not found in this message. "
+                "Use an attachment ID returned by imap:get_message for the same "
+                "account, folder, and message."
+            ),
+            "plugin": "imap",
+            "domain_code": "attachment_not_found",
+            "retry": {"transient": "no", "replay": "safe"},
+        }
+    }
+    assert "private-value" not in str(caught.value.to_dict())
+
+
 def test_raw_message_wire_preserves_bytes_and_uses_readonly_peek(
     imap_server_factory: Callable[..., LocalIMAPServer], monkeypatch
 ) -> None:
