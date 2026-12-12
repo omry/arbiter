@@ -16,15 +16,18 @@ class ListFoldersInput:
         default=None,
         metadata={
             "description": (
-                "Exact server folder name to browse or search beneath. "
-                "Omit to start at the account root."
+                "Exact server folder name whose descendants to list; the root "
+                "itself is excluded. Omit to start at the account root."
             ),
         },
     )
     recursive: bool = field(
         default=False,
         metadata={
-            "description": "Whether to include all server-delimited descendants under root."
+            "description": (
+                "Include all descendants when true, or only immediate children "
+                "when false (default). Uses each server folder's hierarchy delimiter."
+            )
         },
     )
 
@@ -353,21 +356,29 @@ class SearchFoldersInput:
         metadata={"description": "Configured IMAP account name."},
     )
     query: str = field(
-        metadata={"description": "Text to match against configured folder metadata."},
+        metadata={
+            "description": (
+                "Case-insensitive substring to match against the server folder "
+                "name, configured description, or kind; not message contents."
+            )
+        },
     )
     root: str | None = field(
         default=None,
         metadata={
             "description": (
-                "Exact server folder name to browse or search beneath. "
-                "Omit to start at the account root."
+                "Exact server folder name whose descendants to search; the root "
+                "itself is excluded. Omit to start at the account root."
             ),
         },
     )
     recursive: bool = field(
         default=True,
         metadata={
-            "description": "Whether to include all server-delimited descendants under root."
+            "description": (
+                "Include all descendants when true (default), or only immediate "
+                "children when false. Uses each server folder's hierarchy delimiter."
+            )
         },
     )
 
@@ -402,8 +413,10 @@ IMAP_OPERATION_DESCRIPTORS = (
     OperationDescriptor(
         name="list_folders",
         description=(
-            "List all accessible server folders under an optional exact root, "
-            "using server hierarchy delimiters and configured metadata."
+            "List policy-accessible server folders with configured metadata. "
+            "Return immediate children by default, or all descendants with "
+            "recursive=true, beneath an optional exact root. No folder-count "
+            "limit or pagination; upstream response byte limits still apply."
         ),
         input_schema=ListFoldersInput,
     ),
@@ -501,8 +514,11 @@ IMAP_OPERATION_DESCRIPTORS = (
     OperationDescriptor(
         name="search_folders",
         description=(
-            "Return all accessible server folders matching the folder name, "
-            "configured description, or kind."
+            "Search policy-accessible server folder names, configured descriptions, "
+            "and kinds using case-insensitive substring matching, not message "
+            "contents. Search recursively by default beneath an optional exact "
+            "root. No folder-count limit or pagination; upstream response byte "
+            "limits still apply."
         ),
         input_schema=SearchFoldersInput,
     ),
