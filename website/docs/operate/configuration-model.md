@@ -91,6 +91,36 @@ service-specific config shape.
 At startup, `arbiter-server serve` composes the active config, validates it
 against server and plugin schemas, and only then exposes tools.
 
+## Filesystem paths
+
+Relative filesystem paths in YAML start at the directory containing the file
+that declares the value. This applies to the client `arbiter.tls_ca_file`,
+server TLS `cert_file` and `key_file`, server storage `server_data_dir` and
+`plugin_data_dir`, root `arbiter.env_file`, and `${secret_file:...}` arguments.
+Absolute paths keep their existing targets. URLs and ordinary strings retain
+their existing meanings.
+
+Each imported YAML file uses its own directory, including files selected with
+Hydra defaults, package remapping, group overrides, or filesystem search paths.
+For example, `cert_file: cert.pem` declared in `conf/profiles/tls.yaml` refers
+to `conf/profiles/cert.pem`. A value declared in `conf/arbiter-server.yaml`
+starts at `conf/`. Moving the configuration directory together with its
+relative files preserves these relationships.
+
+Interpolated path settings stay lazy. If an environment variable supplies a
+relative path, it uses the directory of the YAML setting that references it.
+An absolute interpolation result keeps its target. Secret-file contents remain
+redacted in config display. Keep `arbiter.env_file` in the root config: the
+server loads it before composing the other files.
+
+Command-line value overrides have no declaring YAML file and retain their
+working-directory-relative behavior. Command-line input and output paths, such
+as explicit artifact destinations, also retain that behavior.
+
+Previously, most relative YAML paths used the process working directory. When
+upgrading, move referenced files beside their declaring YAML, update the
+relative values, or use absolute paths to preserve an existing external target.
+
 ## Command-line overrides
 
 Commands that compose config accept Hydra/OmegaConf-style overrides. Use
@@ -256,13 +286,13 @@ somewhere else.
 
 Use `CERT_FILES` when you already have certificate files:
 
-```yaml
+```yaml title="conf/arbiter-server.yaml"
 arbiter:
   server:
     tls:
       source: CERT_FILES
-      cert_file: /etc/arbiter/tls/arbiter.crt
-      key_file: /etc/arbiter/tls/arbiter.key
+      cert_file: tls/arbiter.crt
+      key_file: tls/arbiter.key
 ```
 
 The private key file must not be group- or world-readable on Unix-like
@@ -341,9 +371,9 @@ arbiter:
   env_file: ../.arbiter.env
 ```
 
-Relative env file paths are resolved from the config directory. With the staged
-deployment layout, `../.arbiter.env` resolves from `conf/` to `.arbiter.env` at
-the deployment root.
+Relative env file paths are resolved from the root config file's directory.
+With the staged deployment layout, `../.arbiter.env` resolves from `conf/` to
+`.arbiter.env` at the deployment root.
 
 ```bash
 arbiter-server --config-dir ./arbiter-deployment/conf env bootstrap

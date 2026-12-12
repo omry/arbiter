@@ -1343,7 +1343,7 @@ def test_compose_config_loads_env_file_before_composing(
     )
 
     assert cfg.arbiter.server.name == "from-env-file"
-    assert cfg.arbiter.env_file == "local.env"
+    assert cfg.arbiter.env_file == str(tmp_path / "local.env")
 
 
 def test_load_env_file_keeps_existing_process_env(

@@ -60,6 +60,7 @@ from .config import (
     service_policies_for,
 )
 from .file_protection import ensure_runtime_config_permissions
+from .config_paths import interpolation_resolvers, use_declaring_file_paths
 from .errors import ERROR_STATUS, OperationError, log_unexpected
 from .plugins import discover_service_plugins, installed_service_names
 from .plugin_selection import selected_service_names
@@ -99,7 +100,6 @@ CLI_COMMANDS = {
 BOOTSTRAP_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 ENV_FILE_CONFIG_KEY = "arbiter.env_file"
-ENV_REFERENCE_PATTERN = re.compile(r"\$\{oc\.env:(?P<name>[^,}\s]+)(?:,[^}]*)?\}")
 ENV_REFERENCE_FULL_VALUE_PATTERN = re.compile(
     r"^\$\{oc\.env:(?P<name>[^,}\s]+)(?:,[^}]*)?\}$"
 )
@@ -2968,7 +2968,7 @@ def _configured_env_file(
     env_file_path = Path(env_file).expanduser()
     if env_file_path.is_absolute():
         return env_file_path
-    return (config_dir / env_file_path).resolve(strict=False)
+    return (config_file.parent / env_file_path).resolve(strict=False)
 
 
 def _configure_default_env_file(
@@ -2988,14 +2988,14 @@ def _configure_default_env_file(
         if line.strip() == "arbiter:":
             lines[index + 1 : index + 1] = [env_line]
             _write_text_with_mode(config_file, "".join(lines), CONFIG_FILE_MODE)
-            return (config_dir / DEFAULT_ENV_FILE_NAME).resolve(strict=False)
+            return (config_file.parent / DEFAULT_ENV_FILE_NAME).resolve(strict=False)
     if lines and not lines[-1].endswith("\n"):
         lines[-1] = f"{lines[-1]}\n"
     if lines and lines[-1].strip():
         lines.append("\n")
     lines.extend(["arbiter:\n", env_line])
     _write_text_with_mode(config_file, "".join(lines), CONFIG_FILE_MODE)
-    return (config_dir / DEFAULT_ENV_FILE_NAME).resolve(strict=False)
+    return (config_file.parent / DEFAULT_ENV_FILE_NAME).resolve(strict=False)
 
 
 def compose_config(
@@ -3022,6 +3022,7 @@ def compose_config(
         config_dir=str(config_dir_path),
         job_name="arbiter-server",
     ):
+        use_declaring_file_paths()
         selected_service_names(
             config_name=config_name, overrides=_strip_arg_separator(overrides)
         )
@@ -3094,12 +3095,21 @@ def _collect_env_references_from_value(
         return
     if not isinstance(value, str):
         return
-    for match in ENV_REFERENCE_PATTERN.finditer(value):
-        name = match.group("name")
+    for expression in interpolation_resolvers(value):
+        resolver = expression.resolverName()
+        sequence = expression.sequence()
+        if resolver is None or resolver.getText() != "oc.env" or sequence is None:
+            continue
+        elements = sequence.element()
+        if not elements:
+            continue
+        name = elements[0].getText()
         if not ENV_NAME_PATTERN.fullmatch(name):
             raise ValueError(f"invalid env variable reference: {name}")
         block = _env_block_for_path(path)
-        default = _env_reference_default_from_omegaconf(value, name=name)
+        assert expression.start is not None and expression.stop is not None
+        raw = value[expression.start.start : expression.stop.stop + 1]
+        default = _env_reference_default_from_omegaconf(raw, name=name)
         existing = references.get(name)
         if existing is None:
             references[name] = EnvReference(name=name, block=block, default=default)
@@ -3140,6 +3150,7 @@ def _compose_config_for_env_command(
         config_dir=str(config_dir_path),
         job_name="arbiter-server-env",
     ):
+        use_declaring_file_paths()
         selected_service_names(
             config_name=config_name, overrides=_strip_arg_separator(overrides)
         )
