@@ -556,6 +556,7 @@ class _IMAPRuntimePolicyMixin:
         message: str | None = None,
         message_bytes: bytes | None = None,
         require_message: bool = True,
+        managed_sent_copy: bool = False,
     ) -> _PreparedAppend:
         if require_message and message_bytes is None and not message:
             raise PluginValidationError(
@@ -565,12 +566,20 @@ class _IMAPRuntimePolicyMixin:
             tool_name, account, folder
         )
         normalized_flags = self._normalize_flags(flags)
+        # SMTP's sent_copy policy authorizes only the internal submitted-message
+        # copy. Public append grants remain separate; access and flag checks apply
+        # to both paths. This selector is never an operation input.
+        append_permission = (
+            IMAPOperationDecision.allow
+            if managed_sent_copy
+            else folder_resolution.policy.folder_append
+        )
         decision = AndDecision(
             self._folder_operation_decision(
                 account,
                 tool_name,
                 folder_resolution,
-                folder_resolution.policy.folder_append,
+                append_permission,
                 operation_label="folder_append",
             ),
             self._flags_read_write_decision(

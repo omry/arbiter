@@ -45,6 +45,33 @@ sent_copy:
   on_failure: warn  # warn | fail
 ```
 
+`sent_copy.enabled` authorizes only Arbiter's internal copy of a successfully
+submitted SMTP message. It does not grant agents general IMAP append access.
+Direct `imap:append_message` and `imap:save_draft` still require their separate
+IMAP `folder_append` permission. Existing explicit append grants remain valid.
+
+The managed copy requires access to the matching IMAP account and destination
+folder, plus `SEEN: read_write` because Arbiter appends the copy as seen. It does
+not require `folder_append: allow`. For example, this IMAP policy permits the
+configured SMTP copy while denying direct appends to Sent:
+
+```yaml
+folders:
+  Sent:
+    folder_append: deny
+    system_flags:
+      SEEN: read_write
+```
+
+The generated IMAP policy separately allows direct append to Sent; change that
+rule to `deny` if you want only managed Sent copies. SMTP's enabled default and
+existing IMAP policy files are not changed by the Sent-copy switch.
+
+Arbiter checks destination access and flag permissions before SMTP submission
+and checks them again before the IMAP append. An unresolved or denied destination
+is handled according to `on_failure`; disabling Sent copies skips these checks
+and the copy entirely.
+
 With `on_failure: warn`, SMTP submission success remains success and the
 operation result includes `sent_copy.status: failed`, `skipped`, or `unknown`.
 `unknown` means the IMAP append may have succeeded before its outcome was lost.
