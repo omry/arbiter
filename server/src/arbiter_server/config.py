@@ -24,6 +24,7 @@ from omegaconf._utils import get_omega_conf_dumper
 from .services import SERVICE_PLUGIN_ENTRY_POINT_GROUP, ServicePluginFactory
 from .services import validate_service_plugin_compatibility
 from .limits import CoreLimitsConfig
+from .config_paths import resolve_config_path
 
 
 LOGGER = logging.getLogger(__name__)
@@ -188,8 +189,12 @@ class _DisplayResolver:
         return self._resolver(*args, **kwargs)
 
 
-def _read_secret_file(path: str) -> str:
-    secret_path = Path(path).expanduser()
+def _read_secret_file(
+    path: str, base_dir: str | None = None, deployment_root: str | None = None
+) -> str:
+    secret_path = Path(
+        resolve_config_path(base_dir or ".", path, deployment_root) or ""
+    )
     try:
         return secret_path.read_text(encoding="utf-8").rstrip("\r\n")
     except OSError as exc:
@@ -205,6 +210,10 @@ def _register_resolvers() -> None:
             "secret_file",
             _read_secret_file,
             use_cache=False,
+        )
+    if not OmegaConf.has_resolver("arbiter.config_path"):
+        OmegaConf.register_new_resolver(
+            "arbiter.config_path", resolve_config_path, use_cache=False
         )
     _RESOLVERS_REGISTERED = True
 

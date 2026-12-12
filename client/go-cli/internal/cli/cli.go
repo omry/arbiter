@@ -683,11 +683,11 @@ func ResolveClientConfig(
 		configOptions = options[0]
 	}
 
-	configPath, err := clientConfigPath(configOptions, homeDir)
+	configPath, configDir, err := clientConfigLocation(configOptions, homeDir)
 	if err != nil {
 		return ResolvedClientConfig{}, err
 	}
-	config, _, err := readClientConfig(configPath)
+	config, _, err := readClientConfig(configPath, configDir)
 	if err != nil {
 		return ResolvedClientConfig{}, err
 	}
@@ -728,9 +728,14 @@ func urlOverride(args []string) (string, bool) {
 }
 
 func clientConfigPath(options globalOptions, homeDir HomeDirFunc) (string, error) {
+	path, _, err := clientConfigLocation(options, homeDir)
+	return path, err
+}
+
+func clientConfigLocation(options globalOptions, homeDir HomeDirFunc) (string, string, error) {
 	home, err := homeDir()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	configDir := options.ConfigDir
 	if configDir == "" {
@@ -743,13 +748,13 @@ func clientConfigPath(options globalOptions, homeDir HomeDirFunc) (string, error
 		configDir = filepath.Join(home, configDir)
 	}
 	if info, err := os.Stat(configDir); err == nil && !info.IsDir() {
-		return "", fmt.Errorf("client config directory is not a directory: %s", configDir)
+		return "", "", fmt.Errorf("client config directory is not a directory: %s", configDir)
 	}
 	configName := options.ConfigName
 	if configName == "" {
 		configName = DefaultClientConfigName
 	}
-	return filepath.Join(configDir, normalizeConfigName(configName)), nil
+	return filepath.Join(configDir, normalizeConfigName(configName)), configDir, nil
 }
 
 func defaultGlobalOptions() globalOptions {
@@ -1997,7 +2002,7 @@ func isScalar(value any) bool {
 }
 
 func readURLFromConfig(path string) (string, bool, error) {
-	config, ok, err := readClientConfig(path)
+	config, ok, err := readClientConfig(path, filepath.Dir(path))
 	return config.URL, ok && config.URL != "", err
 }
 
@@ -2010,7 +2015,7 @@ type clientConfig struct {
 	PluginTimeouts      map[string]PluginTimeout
 }
 
-func readClientConfig(path string) (clientConfig, bool, error) {
+func readClientConfig(path, configDir string) (clientConfig, bool, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -2020,6 +2025,15 @@ func readClientConfig(path string) (clientConfig, bool, error) {
 	}
 
 	config, ok, err := parseClientConfig(path, string(data))
+	if err == nil && strings.HasPrefix(config.TLSCAFile, "@/") {
+		relative := filepath.FromSlash(config.TLSCAFile[2:])
+		if filepath.IsAbs(relative) || filepath.VolumeName(relative) != "" {
+			return clientConfig{}, false, fmt.Errorf("client config arbiter.tls_ca_file after @/ must be relative to the deployment root: %s", path)
+		}
+		config.TLSCAFile = filepath.Join(filepath.Dir(configDir), relative)
+	} else if err == nil && config.TLSCAFile != "" && !filepath.IsAbs(config.TLSCAFile) {
+		config.TLSCAFile = filepath.Join(configDir, config.TLSCAFile)
+	}
 	return config, ok, err
 }
 

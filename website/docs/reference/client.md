@@ -45,6 +45,21 @@ The client accepts Arbiter's local self-signed TLS certificates by default.
 Configure `arbiter.tls_ca_file` in the client config when you want certificate
 verification against a specific certificate authority file.
 
+A relative `arbiter.tls_ca_file` path starts at the selected client config
+directory, including with `--config-dir`. For example, `server.crt` in
+`~/.arbiter/arbiter-client.yaml` refers to `~/.arbiter/server.crt` from any
+working directory. Absolute paths keep their existing targets.
+A value such as `"@/certs/server.crt"` starts at the parent of that selected
+directory. With `/srv/arbiter/conf` selected it refers to
+`/srv/arbiter/certs/server.crt`; with the default `~/.arbiter` directory it
+refers to `~/certs/server.crt`. This rule does not depend on Reploy.
+
+```yaml
+arbiter:
+  url: https://arbiter.example:8075
+  tls_ca_file: server.crt
+```
+
 URL overrides, including `ARBITER_URL`, replace only the URL. The client still
 reads and validates the config file and applies its CA and timeout settings.
 

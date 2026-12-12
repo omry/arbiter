@@ -60,6 +60,11 @@ from .config import (
     service_policies_for,
 )
 from .file_protection import ensure_runtime_config_permissions
+from .config_paths import (
+    bind_config_paths,
+    interpolation_resolvers,
+    resolve_config_path,
+)
 from .errors import ERROR_STATUS, OperationError, log_unexpected
 from .plugins import discover_service_plugins, installed_service_names
 from .plugin_selection import selected_service_names
@@ -99,7 +104,6 @@ CLI_COMMANDS = {
 BOOTSTRAP_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 ENV_FILE_CONFIG_KEY = "arbiter.env_file"
-ENV_REFERENCE_PATTERN = re.compile(r"\$\{oc\.env:(?P<name>[^,}\s]+)(?:,[^}]*)?\}")
 ENV_REFERENCE_FULL_VALUE_PATTERN = re.compile(
     r"^\$\{oc\.env:(?P<name>[^,}\s]+)(?:,[^}]*)?\}$"
 )
@@ -2965,10 +2969,9 @@ def _configured_env_file(
         return None
     if not isinstance(env_file, str):
         raise ValueError(f"{ENV_FILE_CONFIG_KEY} must be a string path")
-    env_file_path = Path(env_file).expanduser()
-    if env_file_path.is_absolute():
-        return env_file_path
-    return (config_dir / env_file_path).resolve(strict=False)
+    return Path(resolve_config_path(str(config_dir), env_file) or "").resolve(
+        strict=False
+    )
 
 
 def _configure_default_env_file(
@@ -3025,10 +3028,12 @@ def compose_config(
         selected_service_names(
             config_name=config_name, overrides=_strip_arg_separator(overrides)
         )
-        return compose(
+        cfg = compose(
             config_name=config_name,
             overrides=list(_strip_arg_separator(overrides)),
         )
+    bind_config_paths(cfg, config_dir_path, _strip_arg_separator(overrides))
+    return cfg
 
 
 def _env_block_for_path(path: Sequence[str]) -> str:
@@ -3094,12 +3099,21 @@ def _collect_env_references_from_value(
         return
     if not isinstance(value, str):
         return
-    for match in ENV_REFERENCE_PATTERN.finditer(value):
-        name = match.group("name")
+    for expression in interpolation_resolvers(value):
+        resolver = expression.resolverName()
+        sequence = expression.sequence()
+        if resolver is None or resolver.getText() != "oc.env" or sequence is None:
+            continue
+        elements = sequence.element()
+        if not elements:
+            continue
+        name = elements[0].getText()
         if not ENV_NAME_PATTERN.fullmatch(name):
             raise ValueError(f"invalid env variable reference: {name}")
         block = _env_block_for_path(path)
-        default = _env_reference_default_from_omegaconf(value, name=name)
+        assert expression.start is not None and expression.stop is not None
+        raw = value[expression.start.start : expression.stop.stop + 1]
+        default = _env_reference_default_from_omegaconf(raw, name=name)
         existing = references.get(name)
         if existing is None:
             references[name] = EnvReference(name=name, block=block, default=default)
@@ -3147,6 +3161,7 @@ def _compose_config_for_env_command(
             config_name=config_name,
             overrides=list(_strip_arg_separator(overrides)),
         )
+    bind_config_paths(cfg, config_dir_path, _strip_arg_separator(overrides))
     return config_dir_path, env_file, cfg, collect_env_references(cfg)
 
 
