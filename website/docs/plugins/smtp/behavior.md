@@ -71,7 +71,11 @@ arbiter op run smtp:save_reply_draft --args '{
   `submitted: false` and the destination folder. There is no SMTP submission,
   Sent copy or Answered update. Open the draft in your mail client to edit
   or send it. Each call appends another draft. Check the folder before
-  repeating a save with an uncertain outcome.
+  repeating a save with an uncertain outcome. With managed-draft support, the
+  result may also include `managed`, `message_id` and `uid_validity`. An
+  unverified save includes a `warning`. See
+  [managed drafts](../imap/behavior#managed-drafts) for these fields and how
+  to edit a saved draft with `imap:update_draft`.
 - **Send** — Use `smtp:reply_email` with the preview inputs, digest and a
   unique `idempotency_key`. The digest is optional for sending. Supply it to
   reject changes to content, source, recipients or planned effects before

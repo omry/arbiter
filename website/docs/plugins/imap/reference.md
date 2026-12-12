@@ -123,6 +123,7 @@ The IMAP policy gates:
 - mark read/unread
 - append
 - save draft
+- [update and delete managed drafts](./behavior#managed-drafts), each denied by default
 - standard flag visibility and mutation
 - configured user flag visibility and mutation
 
@@ -171,6 +172,7 @@ Live IMAP checks:
 | `examine` | Verifies accessible test folders can be selected read-only. |
 | `trash_destination` | Runs when delete is allowed for an accessible live folder; warns when no accessible live TRASH folder exists and deletes will be permanent. |
 | `save_draft_destination` | Runs when an account has a configured `DRAFTS` folder; verifies the selected configured Drafts folder exists. |
+| `draft_management` | Reports enabled operations, the plaintext marker and Trash destination, or explains missing policy, folders or server capabilities. Read-only checks cannot prove that a keyword survives a write. |
 
 The live check is read-only for message contents and mailbox state. It lists
 folders, probes selected folders with read-only examine behavior, and does not

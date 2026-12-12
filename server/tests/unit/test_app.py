@@ -117,6 +117,15 @@ class RecordingSentMessageAppender:
 
 
 class FakeIMAPClient:
+    def read_draft_flags(self, **kwargs: object) -> tuple[list[str], str]:
+        raise AssertionError("unexpected managed draft read")
+
+    def save_managed_draft(self, **kwargs: object) -> dict[str, object]:
+        raise AssertionError("unexpected managed draft creation")
+
+    def change_managed_draft(self, **kwargs: object) -> dict[str, object]:
+        raise AssertionError("unexpected managed draft change")
+
     def __init__(self) -> None:
         self.list_calls: list[dict[str, object]] = []
         self.get_calls: list[dict[str, object]] = []
@@ -451,6 +460,8 @@ def _expected_imap_operations(
         "mark_read": "deny",
         "delete": "deny",
         "archive": "deny",
+        "update_draft": "deny",
+        "delete_draft": "deny",
         "folder_append": folder_append,
         "system_flags": {
             "SEEN": seen,
@@ -712,6 +723,34 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
             },
         ),
         (
+            "update_draft",
+            {
+                "account": "personal",
+                "message_id": "41",
+                "uid_validity": "37",
+                "message": "Subject: New",
+            },
+            {
+                "operation": "update_draft",
+                "account": "personal",
+                "message_id": "41",
+                "uid_validity": "37",
+                "message": "Subject: New",
+                "folder": None,
+            },
+        ),
+        (
+            "delete_draft",
+            {"account": "personal", "message_id": "41", "uid_validity": "37"},
+            {
+                "operation": "delete_draft",
+                "account": "personal",
+                "message_id": "41",
+                "uid_validity": "37",
+                "folder": None,
+            },
+        ),
+        (
             "delete_message",
             {"account": "personal", "message_id": "42"},
             {
@@ -759,6 +798,8 @@ def test_list_accounts_returns_service_grouped_summaries() -> None:
                         "mark_read": "deny",
                         "delete": "deny",
                         "archive": "deny",
+                        "update_draft": "deny",
+                        "delete_draft": "deny",
                         "folder_append": "deny",
                         "flags": {
                             "SEEN": "read_only",

@@ -1407,7 +1407,9 @@ def _live_account_test_result(
             account=account_name,
             policy=policy,
             status="pass",
-            message="live account check passed",
+            message=_format_live_check_message(
+                result.get("message") or "live account check passed"
+            ),
         )
     severity: Literal["warn", "fail"] = (
         "warn" if status in {"skipped", "warn", "warning"} else "fail"

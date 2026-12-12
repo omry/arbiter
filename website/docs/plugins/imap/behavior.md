@@ -462,6 +462,48 @@ Static config checks warn when configured draft support is ambiguous or cannot
 support `save_draft`. Live config checks also verify that the selected configured
 Drafts folder exists on the upstream IMAP server.
 
+## Managed drafts
+
+When either [managed draft permission](./configure#managed-drafts) is enabled,
+`imap:save_draft`, `smtp:save_email_draft` and `smtp:save_reply_draft` try to mark
+new drafts in a `DRAFTS` folder with the plaintext IMAP keyword
+`arbiter-managed`. Saving a draft does not require Trash. A verified save
+returns `managed: true`, `message_id` (the IMAP UID) and `uid_validity`. If
+Arbiter reports `managed: false`, the draft was saved without confirmed
+management. Check the folder before saving again.
+
+With read permission, `imap:get_message_flags` reports the current management
+status and UIDVALIDITY in a managed Drafts folder. Use the exact account,
+folder, message ID and UIDVALIDITY for subsequent changes.
+
+```bash
+arbiter op check imap:update_draft --args '{
+  "account": "personal", "folder": "Drafts",
+  "message_id": "42", "uid_validity": "73",
+  "message": "Subject: Updated plans\r\n\r\nMeet at seven."
+}'
+```
+
+The offline check verifies configuration and permissions. At execution Arbiter
+requires an accessible, selectable Trash folder and checks that the specified
+UID still has both `\Draft` and `arbiter-managed` in the same Drafts mailbox.
+A changed UIDVALIDITY or missing marker prevents the operation.
+
+- `imap:update_draft` takes the **complete** replacement message, including any
+  headers and attachments to retain. It requires normal draft save permissions.
+  Arbiter verifies the new UID and flags, rechecks the original and moves it to
+  Trash. Use the new `message_id` for later changes. Nothing is sent.
+- `imap:delete_draft` takes the same identifiers without `message` and moves
+  the original to Trash. Neither operation falls back to permanent deletion.
+
+Replacement is not atomic. A failed verification or move can leave two drafts.
+Inspect Drafts and Trash before retrying an uncertain operation.
+
+The keyword is shared by all callers. Other mail clients can read, copy,
+remove or forge it. A human edit that preserves the marker can leave the draft
+manageable. Arbiter reserves the keyword from ordinary flag operations.
+Use this feature only with trusted mailbox clients.
+
 ## Delete To Trash
 
 Non-permanent `imap:delete_message` uses an accessible configured TRASH folder

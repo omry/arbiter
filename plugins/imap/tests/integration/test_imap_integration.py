@@ -232,6 +232,12 @@ class _LocalIMAPServerRunner:
             self.commands.append(line)
             tag, command, rest = self._split_command(line)
             literal = re.search(r" \{([0-9]+)\}$", rest)
+            if command == "APPEND" and literal:
+                connection.sendall(b"+ send draft\r\n")
+                assert len(reader.read(int(literal[1]))) == int(literal[1])
+                assert reader.readline() == b"\r\n"
+                connection.sendall(f"{tag} OK [APPENDUID 1 43] saved\r\n".encode())
+                continue
             rejected = False
             while command == "UID" and rest.startswith("SEARCH") and literal:
                 if self.charset_rejection is not None:
@@ -1787,3 +1793,46 @@ def test_gmail_native_search_retains_upstream_response_byte_budget(imap_server_f
         client.search_messages(folder="INBOX", gmail_query="+Dino", limit=1)
     assert caught.value.domain_code == "response_too_large"
     assert not any("UID FETCH" in c for c in server.commands)
+
+
+def test_managed_replacement_over_imap(imap_server_factory, monkeypatch):
+    original = _LocalIMAPServerRunner._response
+
+    def respond(self, tag, command, rest):
+        if (
+            command == "UID"
+            and rest.startswith("FETCH ")
+            and rest.endswith("(UID FLAGS)")
+        ):
+            uid = rest.split()[1]
+            return (
+                f"* 1 FETCH (UID {uid} FLAGS (\\Draft arbiter-managed))\r\n"
+                f"{tag} OK done\r\n"
+            ).encode()
+        data = original(self, tag, command, rest)
+        if command == "SELECT":
+            data = b"* OK [PERMANENTFLAGS (\\Draft \\Seen \\*)] permitted\r\n" + data
+        return data
+
+    monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
+    server = imap_server_factory(selectable_mailboxes={"Drafts", "Trash"})
+    result = _client(server).change_managed_draft(
+        folder="Drafts",
+        uid="42",
+        uid_validity="1",
+        trash="Trash",
+        replacement=b"Subject: test\r\n\r\nNew body",
+        flags=(r"\Draft", r"\Seen"),
+    )
+    assert result == {"managed": True, "message_id": "43", "replaced_message_id": "42"}
+    actions = [
+        line.split(" ", 1)[1]
+        for line in server.commands
+        if " UID " in line or " APPEND " in line
+    ]
+    assert actions[1].startswith(r'APPEND "Drafts" (\Draft \Seen arbiter-managed)')
+    assert actions[2:] == [
+        "UID FETCH 43 (UID FLAGS)",
+        "UID FETCH 42 (UID FLAGS)",
+        'UID MOVE 42 "Trash"',
+    ]

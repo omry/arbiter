@@ -5310,3 +5310,22 @@ def test_sent_copy_pre_append_failure_allows_copy_only_retry(
     assert len(smtp_sends) == 1
     assert len(imap_appends) == 1
     assert imap_appends[0]["message_bytes"] == smtp_sends[0]["message_bytes"]
+
+
+def test_live_account_check_preserves_success_guidance() -> None:
+    result = _live_account_test_result(
+        account_name="me",
+        account_config=SimpleNamespace(policy="personal"),
+        result={
+            "status": "ok",
+            "message": "Drafts use a shared keyword. Originals move to Trash.",
+        },
+    )
+    assert (
+        result.status == "pass"
+        and result.message == "Drafts use a shared keyword. Originals move to Trash."
+    )
+    lines = _config_check_tree_lines(
+        [ConfigCheckComponentReport(name="imap", account_results=(result,))]
+    )
+    assert any("me" in line and result.message in line for line in lines)
