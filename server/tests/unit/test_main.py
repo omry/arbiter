@@ -601,6 +601,17 @@ def test_config_check_tree_lines_wrap_messages_under_message_column() -> None:
     )
 
 
+def test_config_check_aligns_folder_findings_without_terminal_width() -> None:
+    component = ConfigCheckComponentReport(
+        name="imap",
+        warnings=(
+            ConfigCheckIssue(account="bot", message="Drafts missing\nTrash missing"),
+        ),
+    )
+    first, second = _config_check_tree_lines([component])[-2:]
+    assert first.index("Drafts") == second.index("Trash")
+
+
 def test_config_check_output_width_uses_columns_without_tty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2368,6 +2379,9 @@ def test_cli_config_check_subcommand_passes_config_and_overrides(
             "config_name": "arbiter-server",
             "overrides": ["arbiter.server.bind.port=8075"],
             "live": True,
+            "plugins": None,
+            "accounts": None,
+            "fix": False,
         },
     ]
 
@@ -5329,3 +5343,174 @@ def test_live_account_check_preserves_success_guidance() -> None:
         [ConfigCheckComponentReport(name="imap", account_results=(result,))]
     )
     assert any("me" in line and result.message in line for line in lines)
+
+
+@pytest.fixture
+def doctor_checks(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    checks: list[list[str]] = []
+
+    def compose(**kwargs: object) -> Any:
+        cfg = _app_config_with_smtp_imap()
+        cfg.arbiter.account["imap"]["foo bar"] = IMAPConfig()
+        return OmegaConf.structured(cfg)
+
+    def check_imap(runtime: IMAPRuntime) -> dict[str, object]:
+        names = sorted(runtime.account_summaries())
+        checks.append(names)
+        return {name: {"status": "ok"} for name in names}
+
+    monkeypatch.setattr("arbiter_server.main.compose_config", compose)
+    monkeypatch.setattr(IMAPRuntime, "test_accounts", check_imap)
+    monkeypatch.setattr(
+        SMTPRuntime, "test_accounts", lambda self: pytest.fail("unexpected SMTP check")
+    )
+    return checks
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        (["--plugin", "imap", "--account", "primary"], ["primary"]),
+        (["--plugin=imap", "--account=foo bar"], ["foo bar"]),
+        (["--account", "foo bar"], ["foo bar"]),
+        (["--plugin", "imap"], ["foo bar", "primary"]),
+    ],
+)
+def test_config_check_scopes_static_and_live(
+    doctor_checks: list[list[str]],
+    arguments: list[str],
+    expected: list[str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["config", "check", *arguments]) == 0
+    output = capsys.readouterr().out
+    assert "smtp" not in output
+    for name in ("primary", "foo bar"):
+        assert (name in output) == (name in expected)
+    assert not doctor_checks
+    assert main(["config", "check", "--live", *arguments]) == 0
+    assert doctor_checks == [expected]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--live", "--plugin=unknown"],
+        ["--live", "--account=unknown"],
+        ["--live", "--account=primary"],
+        ["--live", "--plugin=imap", "--account=primary", "--account=primary", "--fix"],
+        ["--live", "--plugin=imap", "--plugin=imap", "--account=primary", "--fix"],
+        ["--live", "--plugin=imap", "--fix"],
+        ["--live", "--account=foo bar", "--fix"],
+        ["--live", "--plugin=smtp", "--account=primary", "--fix"],
+        ["--plugin=imap", "--account=primary", "--fix"],
+    ],
+)
+def test_config_check_rejects_invalid_targets_before_contact(
+    doctor_checks: list[list[str]], arguments: list[str]
+) -> None:
+    assert main(["config", "check", *arguments]) == 1
+    assert not doctor_checks
+
+
+@pytest.mark.parametrize("answer", ["", "no\n", "y\n", "yes\n"])
+def test_config_check_confirms_and_rechecks_partial_repair(
+    doctor_checks: list[list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    answer: str,
+) -> None:
+    from io import StringIO
+
+    writes = []
+
+    def repair(
+        self: IMAPRuntime, account: str, *, confirm: Callable[[Sequence[str]], bool]
+    ) -> dict[str, tuple[bool, str]] | None:
+        assert account == "primary"
+        if not confirm(["My Drafts", "Trash"]):
+            return None
+        writes.append(account)
+        return {
+            "My Drafts": (True, "created"),
+            "Trash": (False, "provider refused CREATE"),
+        }
+
+    monkeypatch.setattr(IMAPRuntime, "repair_folders", repair)
+    monkeypatch.setattr(sys, "stdin", StringIO(answer))
+    assert (
+        main(
+            ["config", "check", "--plugin=imap", "--account=primary", "--live", "--fix"]
+        )
+        == 1
+    )
+    output = capsys.readouterr().out
+    assert "'My Drafts'" in output and "'Trash'" in output and "Type yes" in output
+    if answer == "yes\n":
+        assert writes == ["primary"]
+        assert doctor_checks == [["primary"], ["primary"]]
+        assert "'My Drafts': created" in output
+        assert "'Trash': provider refused CREATE" in output
+    else:
+        assert not writes
+        assert doctor_checks == [["primary"]]
+        assert "Cancelled" in output
+
+
+@pytest.mark.parametrize("selector", [[], ["--account=primary"]])
+@pytest.mark.parametrize("writable", [True, False])
+def test_targeted_smtp_checks_local_sent_copy_without_imap_contact(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    selector: list[str],
+    writable: bool,
+) -> None:
+    from arbiter_smtp.config import SMTPSentCopyFailureMode
+
+    cfg = OmegaConf.structured(_app_config_with_smtp_imap())
+    cfg.arbiter.policy.smtp.bot.sent_copy.on_failure = SMTPSentCopyFailureMode.fail
+    cfg.arbiter.account.imap.primary.folders["Sent"] = IMAPFolderConfig(
+        kind=IMAPFolderKind.SENT
+    )
+    if writable:
+        cfg.arbiter.policy.imap.bot.operation_defaults.system_flags.SEEN = (
+            IMAPFlagMode.read_write
+        )
+    cfg.arbiter.account.imap["unrelated"] = IMAPConfig(policy="missing")
+    monkeypatch.setattr("arbiter_server.main.compose_config", lambda **kwargs: cfg)
+    monkeypatch.setattr(
+        "arbiter_smtp.client.SMTPSubmissionClient.test_connection", lambda self: None
+    )
+    monkeypatch.setattr(SMTPRuntime, "_test_idempotency_storage", lambda *args: None)
+    monkeypatch.setattr(
+        IMAPRuntime, "test_accounts", lambda self: pytest.fail("unexpected IMAP check")
+    )
+    assert main(["config", "check", "--live", "--plugin=smtp", *selector]) == (
+        0 if writable else 1
+    )
+    output = capsys.readouterr().out
+    assert "primary" in output and "unrelated" not in output
+    assert "imap: testing" not in output
+    if not writable:
+        assert "Required Sent-copy destination is unavailable" in output
+
+
+def test_targeted_check_keeps_referenced_nodes_lazy(
+    doctor_checks: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = OmegaConf.structured(_app_config_with_smtp_imap())
+    cfg.arbiter.account.imap["shared"] = IMAPConfig(description="Shared description")
+    cfg.arbiter.account.imap.shared.password = (
+        "${oc.env:ARBITER_UNUSED_DOCTOR_PASSWORD}"
+    )
+    cfg.arbiter.account.imap.primary.description = (
+        "${arbiter.account.imap.shared.description}"
+    )
+    cfg.arbiter.policy.imap["shared"] = cfg.arbiter.policy.imap.bot
+    cfg.arbiter.policy.imap.bot = "${arbiter.policy.imap.shared}"
+    monkeypatch.delenv("ARBITER_UNUSED_DOCTOR_PASSWORD", raising=False)
+    monkeypatch.setattr("arbiter_server.main.compose_config", lambda **kwargs: cfg)
+    assert (
+        main(["config", "check", "--live", "--plugin=imap", "--account=primary"]) == 0
+    )
+    assert doctor_checks == [["primary"]]

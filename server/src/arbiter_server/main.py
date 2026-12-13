@@ -48,6 +48,7 @@ from .blocking import BlockingOperationPool, validate_worker_limit
 from .http_work import BlockingStreamingResponse, HTTPWork, LoopBridge
 from .config import (
     AppConfig,
+    ArbiterConfig,
     DeploymentScope,
     ServerTlsSource,
     StorageConfig,
@@ -692,10 +693,13 @@ def _format_config_check_tree_row(
     if not message:
         return (prefix.rstrip(),)
     message_prefix = f"{prefix}{column_separator}"
-    if width is None or width <= len(message_prefix) + 1:
-        return (f"{message_prefix}{message}".rstrip(),)
-    wrapped: list[str] = []
     continuation_prefix = " " * len(message_prefix)
+    if width is None or width <= len(message_prefix) + 1:
+        return tuple(
+            ((message_prefix if index == 0 else continuation_prefix) + line).rstrip()
+            for index, line in enumerate(message.splitlines())
+        )
+    wrapped: list[str] = []
     available = max(1, width - len(message_prefix))
     for index, message_line in enumerate(message.splitlines() or [""]):
         line_parts = textwrap.wrap(
@@ -1543,6 +1547,7 @@ def config_check_components(
     service_plugins: Sequence[ServicePlugin] | None = None,
     *,
     live: bool = False,
+    target_plugin: str | None = None,
     progress: Callable[[str, str | None], None] | None = None,
 ) -> Iterator[ConfigCheckComponentReport]:
     def start_progress(component: str, account: str | None = None) -> None:
@@ -1570,9 +1575,26 @@ def config_check_components(
         )
         return
 
+    # Only the selected plugin runs checks. Strict SMTP Sent copies also
+    # need the matching IMAP runtime for local policy validation.
+    targets = [
+        plugin
+        for plugin in active_service_plugins
+        if target_plugin is None or plugin.name == target_plugin
+    ]
+    if not targets:
+        yield ConfigCheckComponentReport(
+            name="server",
+            errors=(
+                ConfigCheckIssue(
+                    message=f"Unknown configured plugin {target_plugin!r}"
+                ),
+            ),
+        )
+        return
     service_errors = False
     service_components: list[ConfigCheckComponentReport] = []
-    for service_plugin in active_service_plugins:
+    for service_plugin in targets:
         accounts = service_accounts_for(cfg, service_plugin.name)
         if accounts is None:
             service_errors = True
@@ -1661,7 +1683,7 @@ def config_check_components(
     service_components_by_name = {
         component.name: component for component in service_components
     }
-    for service_plugin in active_service_plugins:
+    for service_plugin in targets:
         component = service_components_by_name[service_plugin.name]
         start_progress(service_plugin.name)
 
@@ -3321,12 +3343,96 @@ def _run_serve(
     return 0
 
 
+def _scope_config_check(
+    cfg: DictConfig, plugin: str | None, account: str | None, *, live: bool
+) -> HydraConfig:
+    """Keep selected nodes attached to their original interpolation context."""
+    if plugin is None and account is None:
+        return cfg
+    if plugin is not None:
+        if plugin.startswith("_") or not service_accounts_for(cfg, plugin):
+            raise ValueError(f"Unknown configured plugin {plugin!r}")
+        names = [plugin]
+    else:
+        names = configured_service_names(cfg.arbiter.account)
+    if account is not None:
+        names = [
+            name for name in names if account in (service_accounts_for(cfg, name) or {})
+        ]
+        if not names:
+            raise ValueError(
+                f"Unknown configured account {account!r} for this selection"
+            )
+        if len(names) > 1:
+            raise ValueError(f"Ambiguous account {account!r}. Specify --plugin.")
+    selected = names[0]
+    root = cfg.arbiter
+    scoped = ArbiterConfig(
+        server=root.server,
+        storage=root.storage,
+        limits=root.limits,
+        discovery=root.discovery,
+        deployment_scope=root.deployment_scope,
+        etc=root.etc,
+        env_file=root.env_file,
+    )
+
+    def include(service: str, name: str) -> None:
+        node = root.account[service][name]
+        scoped.account.setdefault(service, {})[name] = node
+        policy = _account_policy_name(node)
+        policies = root.policy.get(service, {})
+        if policy is not None and policy in policies:
+            scoped.policy.setdefault(service, {})[policy] = policies[policy]
+
+    if account is None:
+        scoped.account[selected] = root.account[selected]
+        scoped.policy[selected] = root.policy.get(selected, {})
+    else:
+        include(selected, account)
+
+    if live and selected == "smtp":
+        for name, node in scoped.account["smtp"].items():
+            policy = scoped.policy.get("smtp", {}).get(_account_policy_name(node))
+            sent_copy = getattr(policy, "sent_copy", None)
+            if (
+                sent_copy is not None
+                and sent_copy.enabled
+                and sent_copy.on_failure == "fail"
+                and name in root.account.get("imap", {})
+            ):
+                include("imap", name)
+    return AppConfig(arbiter=scoped)
+
+
+def _check_selector(values: list[str] | None, option: str) -> str | None:
+    if values is None:
+        return None
+    if len(values) != 1 or not values[0].strip() or "," in values[0]:
+        raise ValueError(f"Specify exactly one name for {option}")
+    return values[0]
+
+
+def _confirm_folders(account: str, folders: Sequence[str]) -> bool:
+    print(f"Create these IMAP folders for account {account!r}?")
+    for folder in folders:
+        print(f"  {folder!r}")
+    print("If your provider uses different names, cancel and correct the mappings.")
+    try:
+        return input("Type yes to create these folders [no]: ").strip() == "yes"
+    except (EOFError, OSError, KeyboardInterrupt):
+        return False
+
+
 def _run_config_check(
     *,
     config_dir: str,
     config_name: str,
     overrides: Sequence[str],
     live: bool = False,
+    plugins: list[str] | None = None,
+    accounts: list[str] | None = None,
+    fix: bool = False,
 ) -> int:
     color = _config_check_color_enabled(sys.stdout)
     unicode_tree = _config_check_unicode_tree_enabled(sys.stdout)
@@ -3336,37 +3442,74 @@ def _run_config_check(
         mode=_config_check_progress_mode(sys.stdout, live=live),
     )
     try:
+        plugin = _check_selector(plugins, "--plugin")
+        account = _check_selector(accounts, "--account")
+        if fix and (not live or plugin != "imap" or account is None):
+            raise ValueError("--fix requires --live --plugin imap --account NAME")
         cfg = compose_config(
             config_dir=config_dir,
             config_name=config_name,
             overrides=overrides,
             enforce_runtime_permissions=True,
         )
-        failed = False
-        components: list[ConfigCheckComponentReport] = []
-        for component in config_check_components(
-            cfg,
-            live=live,
-            progress=progress.start,
-        ):
-            progress.finish()
-            components.append(component)
-            failed = failed or component.status == "fail"
-        for line in _color_config_check_lines(
-            _config_check_tree_lines(
-                components,
-                unicode_tree=unicode_tree,
-                width=_config_check_output_width(sys.stdout),
-            ),
-            color=color,
-        ):
-            print(line, flush=True)
-        for component in components:
-            for line in _color_config_check_lines(component.issue_lines, color=color):
+        cfg = _scope_config_check(cfg, plugin, account, live=live)
+
+        def check() -> bool:
+            failed = False
+            components: list[ConfigCheckComponentReport] = []
+            for component in config_check_components(
+                cfg,
+                live=live,
+                target_plugin=plugin,
+                progress=progress.start,
+            ):
+                progress.finish()
+                components.append(component)
+                failed = failed or component.status == "fail"
+            for line in _color_config_check_lines(
+                _config_check_tree_lines(
+                    components,
+                    unicode_tree=unicode_tree,
+                    width=_config_check_output_width(sys.stdout),
+                ),
+                color=color,
+            ):
                 print(line, flush=True)
-        if failed:
+            for component in components:
+                for line in _color_config_check_lines(
+                    component.issue_lines, color=color
+                ):
+                    print(line, flush=True)
+            return not failed
+
+        if not check():
             return 1
-    except (CompactHydraException, ValueError) as exc:
+        if not fix:
+            return 0
+        assert account is not None
+        runtime = build_app(cfg).runtime_registry.require_object("imap")
+        repair = getattr(runtime, "repair_folders", None)
+        if not callable(repair):
+            raise ValueError("Installed IMAP plugin does not support --fix")
+        try:
+            outcomes = cast(
+                dict[str, tuple[bool, str]] | None,
+                repair(account, confirm=lambda names: _confirm_folders(account, names)),
+            )
+        except Exception:
+            print_cli_error("Could not inspect IMAP folders for repair", area="config")
+            return 1
+        if outcomes is None:
+            print("Cancelled. No folders created.")
+            return 1
+        if not outcomes:
+            print("No missing folders eligible for creation.")
+            return 0
+        for name, (ok, detail) in outcomes.items():
+            print(f"{account!r} {name!r}: {detail}")
+        if not check() or not all(ok for ok, _ in outcomes.values()):
+            return 1
+    except (CompactHydraException, InterpolationResolutionError, ValueError) as exc:
         progress.finish()
         print_cli_error(str(exc), area="config")
         return 1
@@ -4658,12 +4801,30 @@ def _build_parser() -> argparse.ArgumentParser:
     config_subcommands = config.add_subparsers(dest="config_command", required=True)
     check = config_subcommands.add_parser(
         "check",
+        allow_abbrev=False,
         help="validate config and service runtime construction without serving",
     )
     check.add_argument(
         "--live",
         action="store_true",
         help="also run live account readiness checks using configured credentials",
+    )
+    check.add_argument(
+        "--plugin",
+        action="append",
+        metavar="PLUGIN",
+        help="check one configured plugin",
+    )
+    check.add_argument(
+        "--account",
+        action="append",
+        metavar="NAME",
+        help="check one account (must be unambiguous)",
+    )
+    check.add_argument(
+        "--fix",
+        action="store_true",
+        help="preview and confirm missing folder creation for one live IMAP account",
     )
     _add_override_arguments(
         check,
@@ -4896,6 +5057,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             config_name=namespace.config_name,
             overrides=namespace.overrides,
             live=namespace.live,
+            plugins=namespace.plugin,
+            accounts=namespace.account,
+            fix=namespace.fix,
         )
     if namespace.command == "config" and namespace.config_command == "show":
         return _run_config_show(

@@ -16,7 +16,8 @@ from typing import Any, cast
 
 from .archive import ArchiveTarget
 from .drafts import appended_uid, draft_flags, draft_support, is_managed
-from .policy import resolve_folder_metadata
+from .policy import IMAPPolicyResolver, resolve_folder_metadata
+from .doctor import folder_findings, parent_problem
 from .config import (
     IMAPConfig,
     IMAPFolderKind,
@@ -176,6 +177,61 @@ class IMAPClient:
             raise IMAPOperationError(
                 "Invalid IMAP LIST response", details={"stage": "list_folders"}
             ) from exc
+
+    def _parent_problem(
+        self,
+        server: imaplib.IMAP4,
+        name: str,
+        mailboxes: Sequence[IMAPMailbox],
+        resolver: IMAPPolicyResolver,
+    ) -> str | None:
+        # imaplib sends mailbox arguments as ASCII on these connections.
+        if not name.isascii():
+            return "cannot create a non-ASCII folder name"
+        try:
+            roots = self._list_folders(server, hierarchy_for=name)
+        except IMAPOperationError:
+            return "could not determine mailbox hierarchy"
+        if len(roots) != 1:
+            return "could not determine mailbox hierarchy"
+        return parent_problem(name, roots[0].delimiter, mailboxes, resolver)
+
+    def plan_folder_repairs(
+        self, resolver: IMAPPolicyResolver
+    ) -> dict[str, str | None]:
+        with self._session() as server:
+            mailboxes = self._list_folders(server)
+            return {
+                item.name: self._parent_problem(server, item.name, mailboxes, resolver)
+                for item in folder_findings(self._config, resolver, mailboxes)
+                if item.repairable
+            }
+
+    def repair_folder(
+        self, name: str, resolver: IMAPPolicyResolver
+    ) -> tuple[bool, str]:
+        """Revalidate one approved leaf on the connection that issues CREATE."""
+        with self._session() as server:
+            mailboxes = self._list_folders(server)
+            if any(box.name == name and box.selectable for box in mailboxes):
+                return True, "already exists"
+            if not any(
+                item.name == name and item.repairable
+                for item in folder_findings(self._config, resolver, mailboxes)
+            ):
+                return False, "no longer eligible for creation"
+            problem = self._parent_problem(server, name, mailboxes, resolver)
+            if problem:
+                return False, problem
+            status, _ = server.create(self._quote_mailbox(name))
+            if status != "OK":
+                return False, "provider refused CREATE"
+            if not any(
+                box.name == name and box.selectable
+                for box in self._list_folders(server)
+            ):
+                return False, "CREATE acknowledged but folder is not selectable"
+            return True, "created"
 
     def list_messages(
         self, *, folder: str, limit: int, offset: int = 0

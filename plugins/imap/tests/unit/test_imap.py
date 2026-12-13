@@ -635,6 +635,12 @@ def test_connection_probe_quotes_mailbox_names_with_spaces(
 
 
 class _NoReplyCalls:
+    def plan_folder_repairs(self, resolver: object) -> dict[str, str | None]:
+        raise AssertionError("unexpected repair preview")
+
+    def repair_folder(self, name: str, resolver: object) -> tuple[bool, str]:
+        raise AssertionError("unexpected folder creation")
+
     def read_draft_flags(self, **kwargs: object) -> tuple[list[str], str]:
         raise AssertionError("unexpected managed draft read")
 
@@ -908,7 +914,9 @@ def test_runtime_live_check_warns_for_permanent_delete_without_server_trash() ->
             "folders": ["INBOX"],
             "message": (
                 "delete_message operations will permanently delete messages for "
-                "account: primary because no accessible TRASH folder exists"
+                "account: primary because no accessible TRASH folder exists\n"
+                "'Trash' (TRASH) missing, blocks delete_message to Trash\n"
+                "If the provider uses another folder name, correct the mapping before creating a folder."
             ),
         }
     }
@@ -981,8 +989,8 @@ def test_runtime_live_check_warns_for_missing_configured_drafts_folder() -> None
             "checks": ["connect", "noop", "examine"],
             "folders": ["INBOX"],
             "message": (
-                "save_draft requires configured DRAFTS folder to exist for IMAP "
-                "account: primary: Drafts"
+                "'Drafts' (DRAFTS) missing, optional (save_draft disabled by policy)\n"
+                "If the provider uses another folder name, correct the mapping before creating a folder."
             ),
         }
     }

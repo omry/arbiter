@@ -46,6 +46,24 @@ commands split between those two surfaces.
 | `app config check [override...]` | Validate the app config in a one-shot container. |
 | `app config check --live [override...]` | Validate app config and account readiness in the deployment runtime. |
 
+### Check one account
+
+Use the Arbiter app command in the deployment directory. The first two
+commands are read-only. The last previews the
+[IMAP folders to create](../../plugins/imap/reference.md#repair-missing-folders)
+and waits for `yes` in the terminal.
+
+```bash
+reploy app config check --plugin=imap --account=bot
+reploy app config check --live --plugin=imap --account=bot
+reploy app config check --live --plugin=imap --account=bot --fix
+```
+
+Use `=` for flag values or put separate arguments after `--`, as in
+`reploy app config check --live -- --plugin imap --account bot`.
+Quote a value containing spaces, for example `--account="foo bar"`.
+Put Hydra overrides after the options and the separator.
+
 ## Install
 
 | Command | Purpose |

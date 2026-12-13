@@ -85,7 +85,7 @@ environment:
       trigger: [config, check]
       native_command: true
       deployed_command: true
-      forward_flags: [--live]
+      forward_flags: [--live, --plugin, --account, --fix]
       argv: [config, check]
     bootstrap_server:
       executable: application.server
