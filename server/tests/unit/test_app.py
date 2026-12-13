@@ -172,6 +172,12 @@ class FakeIMAPClient:
             self.messages[offset : offset + limit], len(self.messages), True
         )
 
+    def plan_folder_repairs(self, resolver: object) -> dict[str, str | None]:
+        raise AssertionError("unexpected repair preview")
+
+    def repair_folder(self, name: str, resolver: object) -> tuple[bool, str]:
+        raise AssertionError("unexpected folder creation")
+
     def list_folders(self) -> list[IMAPMailbox]:
         return [
             IMAPMailbox(name, "/")

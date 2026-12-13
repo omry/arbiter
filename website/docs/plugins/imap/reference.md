@@ -174,6 +174,46 @@ Live IMAP checks:
 | `save_draft_destination` | Runs when an account has a configured `DRAFTS` folder; verifies the selected configured Drafts folder exists. |
 | `draft_management` | Reports enabled operations, the plaintext marker and Trash destination, or explains missing policy, folders or server capabilities. Read-only checks cannot prove that a keyword survives a write. |
 
-The live check is read-only for message contents and mailbox state. It lists
+Without `--fix`, the live check is read-only. It lists
 folders, probes selected folders with read-only examine behavior, and does not
 move, delete, append, or flag messages.
+
+### Repair missing folders
+
+Start with the static check. Then check the selected account against the server.
+
+```bash
+arbiter-server config check --plugin imap --account bot
+arbiter-server config check --live --plugin imap --account bot
+```
+
+The report identifies each missing literal folder, its kind and the operations
+that need it. Optional folders can remain absent. Check your provider's folder
+names first. For example, if the provider already stores deleted mail in
+`Deleted Items`, map that folder as `TRASH` instead of creating a second Trash.
+Creating an ordinary folder does not assign a provider's special-use role.
+
+To create the missing folders, run the following command and review the account
+and every folder name in the preview.
+
+```bash
+arbiter-server config check --live --plugin imap --account bot --fix
+```
+
+Type `yes` to approve the entire list. Any other response or end of input
+cancels without writing. Repair requires all three options shown before
+`--fix`. It cannot edit configuration, move messages, rename or delete folders,
+or grant agents folder management permissions.
+
+Only explicitly named, accessible `DRAFTS`, `TRASH`, `SENT`, `ARCHIVE`,
+`ACTIVE_ARCHIVE` and `JUNK` folders are candidates. Drafts and Sent also
+require `folder_append: allow`. A Trash folder can support managed drafts even
+when general deletion is denied. The check skips INBOX, the default folder,
+patterns, yearly templates, and listed but unselectable folders. It never
+creates parents implicitly. For a nested folder, first configure and create
+any missing parent separately.
+
+The command reports each result and checks the account again. A failed
+creation returns a nonzero exit status. Successful creations remain in place.
+Review any remaining warnings, then rerun the command if needed. Existing
+folders are left alone.

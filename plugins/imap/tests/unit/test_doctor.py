@@ -1,0 +1,245 @@
+from __future__ import annotations
+
+from contextlib import nullcontext
+from collections.abc import Sequence
+
+import pytest
+
+from arbiter_imap import IMAPRuntime
+from arbiter_imap.client import IMAPClient
+from arbiter_imap.config import (
+    IMAPAccessPolicyConfig,
+    IMAPConfig,
+    IMAPFolderAccessRuleConfig,
+    IMAPFolderConfig,
+    IMAPFolderKind,
+    IMAPOperationDecision,
+)
+
+
+class MailboxServer:
+    capabilities = ("IMAP4REV1",)
+
+    def __init__(self) -> None:
+        self.folders = {"INBOX": ""}
+        self.creates: list[str] = []
+        self.refuse: set[str] = set()
+        self.hierarchy = [b'() "/" ""']
+
+    def noop(self) -> tuple[str, list[bytes]]:
+        return "OK", []
+
+    def select(self, mailbox: str, *, readonly: bool) -> tuple[str, list[bytes]]:
+        assert readonly
+        assert mailbox[1:-1] in self.folders
+        return "OK", [b"0"]
+
+    def create(self, mailbox: str) -> tuple[str, list[bytes]]:
+        assert mailbox.startswith('"') and mailbox.endswith('"')
+        self.creates.append(mailbox)
+        name = mailbox[1:-1]
+        assert name not in self.folders
+        if name in self.refuse:
+            return "NO", [b"private upstream diagnostic"]
+        self.folders[name] = ""
+        return "OK", []
+
+    def list(self, *args: str) -> tuple[str, list[bytes]]:
+        if args:
+            assert args[1] == '""'
+            return "OK", self.hierarchy
+        return "OK", [
+            f'({flags}) "/" "{name}"'.encode() for name, flags in self.folders.items()
+        ]
+
+
+def runtime_for(
+    server: MailboxServer,
+    monkeypatch: pytest.MonkeyPatch,
+    folders: dict[str, IMAPFolderKind | None],
+    *,
+    append: bool = True,
+    default_folder: str | None = "INBOX",
+) -> IMAPRuntime:
+    policy = IMAPAccessPolicyConfig()
+    policy.folder_access.rules = [
+        IMAPFolderAccessRuleConfig(allow_glob="*"),
+        IMAPFolderAccessRuleConfig(deny_exact="Private"),
+    ]
+    if append:
+        policy.operation_defaults.folder_append = IMAPOperationDecision.allow
+        policy.operation_defaults.update_draft = IMAPOperationDecision.allow
+        policy.operation_defaults.delete_draft = IMAPOperationDecision.allow
+    config = IMAPConfig(
+        default_folder=default_folder,
+        folders={name: IMAPFolderConfig(kind=kind) for name, kind in folders.items()},
+    )
+    client = IMAPClient(config)
+    monkeypatch.setattr(client, "_session", lambda: nullcontext(server))
+    return IMAPRuntime(
+        {"bot": config}, {"bot": policy}, imap_client_factory=lambda cfg: client
+    )
+
+
+def test_doctor_preview_partial_repair_and_repeat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = MailboxServer()
+    runtime = runtime_for(
+        server,
+        monkeypatch,
+        {
+            "My Drafts": IMAPFolderKind.DRAFTS,
+            "Trash": IMAPFolderKind.TRASH,
+            "Old": None,
+        },
+    )
+    report = str(runtime.test_accounts()["bot"])
+    assert (
+        "'My Drafts' (DRAFTS) missing, blocks save_draft, update_draft, delete_draft"
+        in report
+    )
+    assert "'Trash' (TRASH) missing, blocks update_draft, delete_draft" in report
+    assert "'Old' (untyped) missing, optional" in report
+    assert "correct the mapping" in report
+    assert not server.creates
+    assert runtime.repair_folders("bot", confirm=lambda names: False) is None
+    assert not server.creates
+
+    def approve(names: Sequence[str]) -> bool:
+        assert tuple(names) == ("My Drafts", "Trash")
+        assert not server.creates
+        return True
+
+    server.refuse.add("Trash")
+    assert runtime.repair_folders("bot", confirm=approve) == {
+        "My Drafts": (True, "created"),
+        "Trash": (False, "provider refused CREATE"),
+    }
+    assert server.creates == ['"My Drafts"', '"Trash"']
+    report = str(runtime.test_accounts()["bot"])
+    assert "'My Drafts' (DRAFTS) missing" not in report
+    assert "'Trash' (TRASH) missing" in report
+    server.refuse.clear()
+    assert runtime.repair_folders(
+        "bot", confirm=lambda names: tuple(names) == ("Trash",)
+    ) == {"Trash": (True, "created")}
+    assert (
+        runtime.repair_folders(
+            "bot", confirm=lambda names: pytest.fail("empty preview")
+        )
+        == {}
+    )
+    assert server.creates == ['"My Drafts"', '"Trash"', '"Trash"']
+
+
+def test_doctor_excludes_patterns_unselectable_and_policy_denied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = MailboxServer()
+    server.folders.update({"Unavailable": r"\NoSelect", "Placeholder": r"\NonExistent"})
+    runtime = runtime_for(
+        server,
+        monkeypatch,
+        {
+            "Unavailable": IMAPFolderKind.TRASH,
+            "Placeholder": IMAPFolderKind.TRASH,
+            "Private": IMAPFolderKind.TRASH,
+            "Disabled": IMAPFolderKind.DRAFTS,
+            "Archives/{year}": IMAPFolderKind.ACTIVE_ARCHIVE,
+            "Sent*": IMAPFolderKind.SENT,
+            "Unknown": None,
+        },
+        append=False,
+    )
+    report = str(runtime.test_accounts()["bot"])
+    assert "'Private' (TRASH) access denied" in report
+    assert report.count("listed but not selectable") == 2
+    assert "Archives/" not in report and "Sent*" not in report
+    assert (
+        runtime.repair_folders(
+            "bot", confirm=lambda names: pytest.fail("unsafe preview")
+        )
+        == {}
+    )
+    assert not server.creates
+
+
+@pytest.mark.parametrize(
+    "parent,flags",
+    [
+        ("Missing", None),
+        ("Private", ""),
+        ("Root", r"\NoInferiors"),
+        ("Root", r"\NoSelect"),
+    ],
+)
+def test_doctor_never_creates_implicit_parents(
+    monkeypatch: pytest.MonkeyPatch, parent: str, flags: str | None
+) -> None:
+    server = MailboxServer()
+    if flags is not None:
+        server.folders[parent] = flags
+    name = parent + "/Trash"
+    runtime = runtime_for(server, monkeypatch, {name: IMAPFolderKind.TRASH})
+    results = runtime.repair_folders(
+        "bot", confirm=lambda names: pytest.fail("unsafe preview")
+    )
+    assert results and not results[name][0] and "parent" in results[name][1]
+    assert not server.creates
+
+
+def test_doctor_revalidates_hierarchy_and_folder_after_confirmation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = MailboxServer()
+    server.folders["Root"] = ""
+    runtime = runtime_for(
+        server,
+        monkeypatch,
+        {"Root/Trash": IMAPFolderKind.TRASH, "Drafts": IMAPFolderKind.DRAFTS},
+    )
+
+    def confirm(names: Sequence[str]) -> bool:
+        assert tuple(names) == ("Root/Trash", "Drafts")
+        del server.folders["Root"]
+        server.folders["Drafts"] = ""
+        return True
+
+    results = runtime.repair_folders("bot", confirm=confirm)
+    assert results and not results["Root/Trash"][0]
+    assert results["Drafts"] == (True, "already exists")
+    assert not server.creates
+
+
+def test_doctor_requires_known_hierarchy(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = MailboxServer()
+    server.hierarchy = []
+    runtime = runtime_for(server, monkeypatch, {"Trash": IMAPFolderKind.TRASH})
+    assert runtime.repair_folders(
+        "bot", confirm=lambda names: pytest.fail("unknown hierarchy")
+    ) == {"Trash": (False, "could not determine mailbox hierarchy")}
+    assert not server.creates
+
+
+def test_doctor_reports_missing_archive_parent_without_inventing_year(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = MailboxServer()
+    runtime = runtime_for(
+        server,
+        monkeypatch,
+        {
+            "Archives": IMAPFolderKind.ARCHIVE,
+            "Archives/{year}": IMAPFolderKind.ACTIVE_ARCHIVE,
+        },
+        default_folder=None,
+    )
+    result = runtime.test_accounts()["bot"]
+    assert isinstance(result, dict)
+    assert "'Archives' (ARCHIVE) missing, blocks archive_message" in result["message"]
+    assert "examine" not in result["checks"]
+    assert runtime.repair_folders(
+        "bot", confirm=lambda names: tuple(names) == ("Archives",)
+    ) == {"Archives": (True, "created")}
+    assert server.creates == ['"Archives"']

@@ -43,7 +43,7 @@ Inspect, validate, activate, and deactivate server config.
 
 ```bash
 arbiter-server config show [--resolve] [--package PATH [--value]] [override...]
-arbiter-server config check [--live] [override...]
+arbiter-server config check [--plugin PLUGIN] [--account NAME] [--live] [--fix] [override...]
 arbiter-server config activate --plugin <plugin> --account <name>
 arbiter-server config activate --plugins <plugin[,plugin...]> --account <name>
 arbiter-server config deactivate --plugin <plugin> --account <name>
@@ -61,7 +61,13 @@ arbiter-server config deactivate --plugins <plugin[,plugin...]> --account <name>
   serving.
 - `config check --live`: also run configured account readiness checks using the
   current credentials.
-
+- `config check --plugin imap --account bot` checks one configured account.
+  Omit both selectors to check all accounts. A plugin alone selects all its
+  accounts. An account alone must identify a single plugin. Unknown, repeated,
+  or ambiguous selections fail before any live account check.
+- `config check --live --plugin imap --account bot --fix` previews
+  [missing IMAP folders](../plugins/imap/reference.md#repair-missing-folders)
+  for one account. Only an explicit `yes` permits creation.
 - `config activate`: add an account to `plugins.yaml`. The account's
   referenced policy is activated as well. Use comma-separated plugin names to
   activate the same account name for several plugins in one command, for
