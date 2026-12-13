@@ -50,6 +50,7 @@ from .policy import (
 )
 from .errors import imap_operation_error
 from .drafts import draft_guidance, is_managed
+from .doctor import folder_findings
 from .wire import validate_imap_string
 from .criteria import SEARCH_FIELDS, normalize_search
 from .discovery import public_account_config, public_policy_config
@@ -110,6 +111,14 @@ class IMAPClientProtocol(Protocol):
     ) -> dict[str, object]: ...
 
     def list_folders(self) -> list[IMAPMailbox]: ...
+
+    def plan_folder_repairs(
+        self, resolver: IMAPPolicyResolver
+    ) -> dict[str, str | None]: ...
+
+    def repair_folder(
+        self, name: str, resolver: IMAPPolicyResolver
+    ) -> tuple[bool, str]: ...
 
     def list_messages(
         self, *, folder: str, limit: int, offset: int = 0
@@ -269,13 +278,6 @@ def _preferred_draft_folder_name(folder_names: Sequence[str]) -> str:
     )[0]
 
 
-def _save_draft_folder_required_message(account: str, folder: str) -> str:
-    return (
-        "save_draft requires configured DRAFTS folder to exist for IMAP account: "
-        f"{account}: {folder}"
-    )
-
-
 _OperationArgumentSpec = str | tuple[str, object]
 
 
@@ -395,6 +397,33 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             }
         return summaries
 
+    def repair_folders(
+        self, account: str, *, confirm: Callable[[Sequence[str]], bool]
+    ) -> dict[str, tuple[bool, str]] | None:
+        """CLI only. Never exposed by the operation catalog."""
+        config = self._accounts[account]
+        resolver = self._resolver(config)
+        client = self._make_client(config)
+        candidates = client.plan_folder_repairs(resolver)
+        plan = tuple(name for name, problem in candidates.items() if problem is None)
+        if plan and not confirm(plan):
+            return None
+        outcomes: dict[str, tuple[bool, str]] = {
+            name: (False, problem)
+            for name, problem in candidates.items()
+            if problem is not None
+        }
+        for name in plan:
+            try:
+                outcomes[name] = client.repair_folder(name, resolver)
+            except Exception as exc:
+                outcomes[name] = (
+                    False,
+                    _format_exception_message(exc)
+                    + " Check the folder before retrying.",
+                )
+        return outcomes
+
     def test_accounts(
         self,
         *,
@@ -413,12 +442,25 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 }
                 continue
             client = self._make_client(imap_config)
+            warning_messages: list[str] = []
             try:
                 server_mailboxes = client.list_folders()
                 server_folders = [
                     mailbox.name for mailbox in server_mailboxes if mailbox.selectable
                 ]
+                issues = folder_findings(
+                    imap_config, self._resolver(imap_config), server_mailboxes
+                )
+                if issues:
+                    warning_messages.extend(issue.message for issue in issues)
+                    warning_messages.append(
+                        "If the provider uses another folder name, correct the mapping before creating a folder."
+                    )
                 folders = self._test_folders(account_name, imap_config, server_folders)
+                drafts = _draft_folder_names(imap_config)
+                save_draft_checked = (
+                    bool(drafts) and _preferred_draft_folder_name(drafts) in folders
+                )
                 support = client.test_connection(folders=folders)
                 (
                     trash_checked,
@@ -428,23 +470,17 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     imap_config,
                     server_folders,
                 )
-                (
-                    save_draft_checked,
-                    save_draft_warning,
-                ) = self._test_save_draft_destination(
-                    account_name,
-                    imap_config,
-                    server_folders,
-                )
             except Exception as exc:
                 results[account_name] = {
                     "status": "failed",
                     "stage": "connect_auth_noop_examine",
                     "error_type": type(exc).__name__,
-                    "message": _format_exception_message(exc),
+                    "message": "; ".join(
+                        [_format_exception_message(exc), *warning_messages]
+                    ),
                 }
                 continue
-            if not folders:
+            if not folders and not issues:
                 results[account_name] = {
                     "status": "skipped",
                     "stage": "connect_auth_noop",
@@ -457,11 +493,8 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     ),
                 }
                 continue
-            warning_messages = [
-                warning
-                for warning in (delete_warning, save_draft_warning)
-                if warning is not None
-            ]
+            if delete_warning:
+                warning_messages.insert(0, delete_warning)
             guidance: list[str] = []
             if support is not None:
                 resolver = self._resolver(imap_config)
@@ -487,12 +520,18 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             messages = warning_messages + guidance
             results[account_name] = {
                 "status": "warning" if warning_messages else "ok",
-                **({"message": "; ".join(messages)} if messages else {}),
-                "stage": "connect_auth_noop_examine",
+                **(
+                    {"message": "\n".join(messages) if issues else "; ".join(messages)}
+                    if messages
+                    else {}
+                ),
+                "stage": (
+                    "connect_auth_noop_examine" if folders else "connect_auth_noop"
+                ),
                 "checks": [
                     "connect",
                     "noop",
-                    "examine",
+                    *(["examine"] if folders else []),
                     *(["trash_destination"] if trash_checked else []),
                     *(["save_draft_destination"] if save_draft_checked else []),
                     *(["draft_management"] if support is not None else []),
@@ -1689,20 +1728,6 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             return False, None
         if not _accessible_trash_folders(resolver, server_folders):
             return True, permanent_delete_fallback_warning(account)
-        return True, None
-
-    def _test_save_draft_destination(
-        self,
-        account: str,
-        imap_config: IMAPConfig,
-        server_folders: Sequence[str],
-    ) -> tuple[bool, str | None]:
-        draft_folder_names = _draft_folder_names(imap_config)
-        if not draft_folder_names:
-            return False, None
-        draft_folder = _preferred_draft_folder_name(draft_folder_names)
-        if draft_folder not in set(server_folders):
-            return False, _save_draft_folder_required_message(account, draft_folder)
         return True, None
 
     def _resolve_trash_destination(

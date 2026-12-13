@@ -359,3 +359,9 @@ def test_reploy_blueprint_exposes_deployed_operator_commands() -> None:
         "command",
         "forwarded",
     ]
+
+
+def test_reploy_forwards_config_check_selectors_and_confirmation_mode() -> None:
+    command = _load_server_blueprint()["environment"]["commands"]["config_check"]
+    assert command["forward_flags"] == ["--live", "--plugin", "--account", "--fix"]
+    assert command["argv"] == ["config", "check"]

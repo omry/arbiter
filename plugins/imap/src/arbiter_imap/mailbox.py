@@ -16,7 +16,9 @@ class IMAPMailbox:
 
     @property
     def selectable(self) -> bool:
-        return not any(flag.lower() == "\\noselect" for flag in self.flags)
+        return not any(
+            flag.lower() in {r"\noselect", r"\nonexistent"} for flag in self.flags
+        )
 
 
 def parse_list_mailboxes(
