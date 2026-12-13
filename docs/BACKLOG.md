@@ -254,22 +254,6 @@ This file is the day-to-day queue for design and implementation gaps.
       and failure statuses with operator-useful messages; and document how
       deployment smoke checks can call the aggregate endpoint.
 
-- [ ] `P2` Add an IMAP doctor repair option for missing configured folders.
-      Operators can configure folder metadata that is statically valid but not
-      present on the upstream IMAP server. For example, the bot account may
-      configure `Trash` as `kind: TRASH` so `delete_message` is allowed, while
-      live `imap:list_folders(account="bot")` only returns `INBOX` and `Sent`;
-      the same can happen with optional DRAFTS folders used by `save_draft`.
-      Acceptance checks: detect configured folders that are absent from the
-      live IMAP folder list; show an operator-facing doctor finding with the
-      account, configured folder name, kind, and affected operations; offer an
-      explicit opt-in repair path to create safe configured folders such as
-      `Trash` or `Drafts`; classify optional versus blocking folders; respect
-      account policy and provider errors; avoid creating folders during
-      read-only checks; cover DRAFTS-folder guidance in tests; and document
-      when operators should rename config to match a provider folder instead of
-      creating a new one.
-
 - [ ] `P2` Add IMAP message flags APIs.
       Agents need a controlled way to inspect and update message flags such as
       `\Seen`, `\Flagged`, and custom provider flags without dropping to raw
@@ -486,6 +470,11 @@ This file is the day-to-day queue for design and implementation gaps.
       hiding config-change detection failures.
 
 ## Done Recently
+
+- [x] Add targeted config checks and operator-confirmed IMAP folder creation
+      ([#144](https://github.com/omry/arbiter/issues/144)). The server and
+      Reploy support read-only checks and a separate live repair preview for
+      one account.
 
 - [x] Add platform Arbiter client wheel smoke coverage.
       `server/tests/integration/test_cli_entrypoint.py` now builds the

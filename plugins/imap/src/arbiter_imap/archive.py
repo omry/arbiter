@@ -108,9 +108,7 @@ class ArchiveTarget:
             if not self.yearly:
                 raise unavailable("The configured archive folder does not exist.")
             return False
-        if not existing.selectable or any(
-            flag.lower() == r"\nonexistent" for flag in existing.flags
-        ):
+        if not existing.selectable:
             raise unavailable("The archive folder is not selectable.")
         return True
 
