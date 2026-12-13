@@ -69,6 +69,8 @@ def _operation_policy(
         "archive": config.archive,
         "mark_read": config.mark_read,
         "delete": config.delete,
+        "update_draft": config.update_draft,
+        "delete_draft": config.delete_draft,
         "folder_append": config.folder_append,
         "system_flags": _system_flags(config.system_flags),
         "user_flags": (

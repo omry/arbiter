@@ -16,6 +16,9 @@ class MailTlsMode(str, Enum):
     implicit = "implicit"
 
 
+MANAGED_DRAFT_FLAG = "arbiter-managed"
+
+
 class IMAPFlagMode(str, Enum):
     hidden = "hidden"
     read_only = "read_only"
@@ -149,6 +152,8 @@ class IMAPFolderOperationPolicyConfig:
     archive: IMAPOperationDecision | None = None
     mark_read: IMAPOperationDecision | None = None
     delete: IMAPOperationDecision | None = None
+    update_draft: IMAPOperationDecision | None = None
+    delete_draft: IMAPOperationDecision | None = None
     folder_append: IMAPOperationDecision | None = None
     system_flags: IMAPSystemFlagsPolicyConfig | None = None
     user_flags: dict[str, IMAPFlagMode] | None = None
@@ -162,6 +167,8 @@ class IMAPFolderPolicyDefaultsConfig:
     archive: IMAPOperationDecision = IMAPOperationDecision.deny
     mark_read: IMAPOperationDecision = IMAPOperationDecision.deny
     delete: IMAPOperationDecision = IMAPOperationDecision.deny
+    update_draft: IMAPOperationDecision = IMAPOperationDecision.deny
+    delete_draft: IMAPOperationDecision = IMAPOperationDecision.deny
     folder_append: IMAPOperationDecision = IMAPOperationDecision.deny
     system_flags: IMAPSystemFlagsPolicyConfig = field(
         default_factory=default_imap_system_flags_policy

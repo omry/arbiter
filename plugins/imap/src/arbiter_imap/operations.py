@@ -351,6 +351,31 @@ class SaveDraftInput:
 
 
 @dataclass(frozen=True)
+class DeleteDraftInput:
+    account: str = field(metadata={"description": "Configured IMAP account."})
+    message_id: str = field(metadata={"description": "UID of the managed draft."})
+    uid_validity: str = field(
+        metadata={"description": "Mailbox UIDVALIDITY returned with this draft."}
+    )
+    folder: str | None = field(
+        default=None,
+        metadata={
+            "description": "Source DRAFTS folder. Defaults to the configured Drafts folder."
+        },
+    )
+
+
+@dataclass(frozen=True)
+class UpdateDraftInput(DeleteDraftInput):
+    message: str = field(
+        kw_only=True,
+        metadata={
+            "description": "Complete replacement draft as raw RFC 5322 message text."
+        },
+    )
+
+
+@dataclass(frozen=True)
 class SearchFoldersInput:
     account: str = field(
         metadata={"description": "Configured IMAP account name."},
@@ -519,6 +544,16 @@ IMAP_OPERATION_DESCRIPTORS = (
             "Append a raw draft message to the account's configured Drafts folder."
         ),
         input_schema=SaveDraftInput,
+    ),
+    OperationDescriptor(
+        name="update_draft",
+        description="Save a replacement for a managed draft and move the original to accessible Trash. Never sends mail.",
+        input_schema=UpdateDraftInput,
+    ),
+    OperationDescriptor(
+        name="delete_draft",
+        description="Move a managed draft to accessible Trash. Never permanently delete.",
+        input_schema=DeleteDraftInput,
     ),
     OperationDescriptor(
         name="search_folders",

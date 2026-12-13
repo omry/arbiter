@@ -15,8 +15,12 @@ import ssl
 from typing import Any, cast
 
 from .archive import ArchiveTarget
+from .drafts import appended_uid, draft_flags, draft_support, is_managed
+from .policy import resolve_folder_metadata
 from .config import (
     IMAPConfig,
+    IMAPFolderKind,
+    MANAGED_DRAFT_FLAG,
     IMAPSystemFlag,
     MailTlsMode,
     resolve_system_flag,
@@ -134,7 +138,8 @@ class IMAPClient:
         validate_imap_limits(config.limits)
         self._config = config
 
-    def test_connection(self, *, folders: Sequence[str]) -> None:
+    def test_connection(self, *, folders: Sequence[str]) -> dict[str, str | None]:
+        support: dict[str, str | None] = {}
         for folder in folders:
             validate_imap_string(folder, argument="folder")
         with self._session() as server:
@@ -142,6 +147,12 @@ class IMAPClient:
             self._expect_ok(status, data, "NOOP")
             for folder in folders:
                 self._select_folder(server, folder, readonly=True)
+                if (
+                    resolve_folder_metadata(self._config.folders, folder).kind
+                    == IMAPFolderKind.DRAFTS
+                ):
+                    support[folder] = draft_support(server)
+        return support
 
     def list_folders(self) -> list[IMAPMailbox]:
         with self._session() as server:
@@ -476,6 +487,149 @@ class IMAPClient:
                     },
                     replay="unknown",
                 ) from None
+
+    def read_draft_flags(self, *, folder: str, uid: str) -> tuple[list[str], str]:
+        self._validate_uid(uid)
+        with self._session() as server:
+            self._select_folder(server, folder, readonly=True)
+            return (
+                draft_flags(server, uid, allow_missing=True),
+                self._uid_validity(server),
+            )
+
+    def change_managed_draft(
+        self,
+        *,
+        folder: str,
+        uid: str,
+        uid_validity: str,
+        trash: str,
+        replacement: bytes | None,
+        flags: Sequence[str],
+    ) -> dict[str, object]:
+        self._validate_uid(uid)
+        with self._session() as server:
+            # LIST alone does not prove that the configured Trash can be opened.
+            self._select_folder(server, trash, readonly=True)
+            self._select_folder(server, folder, readonly=False)
+            if self._uid_validity(server) != uid_validity:
+                raise PluginValidationError(
+                    "imap",
+                    "Draft mailbox changed",
+                    code="conflict",
+                    domain_code="draft_mailbox_changed",
+                )
+            if draft_support(server) is not None or not is_managed(
+                draft_flags(server, uid)
+            ):
+                raise PluginValidationError(
+                    "imap",
+                    "Cannot verify a managed draft",
+                    code="conflict",
+                    domain_code="draft_not_managed",
+                )
+            result: dict[str, object] = {"message_id": uid}
+            if replacement is not None:
+                new_uid = self._append_managed(
+                    server, folder, replacement, flags, uid_validity
+                )
+                if new_uid is None or int(new_uid) <= int(uid):
+                    raise OperationError(
+                        "partial_failure",
+                        "Replacement appended but unverified. Original not moved. Check Drafts before retrying.",
+                        plugin="imap",
+                        domain_code="draft_replacement_unverified",
+                        replay="unsafe",
+                    )
+                result = {
+                    "managed": True,
+                    "message_id": new_uid,
+                    "replaced_message_id": uid,
+                }
+            try:
+                if replacement is not None and not is_managed(draft_flags(server, uid)):
+                    raise IMAPOperationError("Original draft changed")
+                self._move_selected(server, uid, trash)
+            except (OperationError, imaplib.IMAP4.error, OSError, UnicodeError):
+                if replacement is None:
+                    raise
+                raise OperationError(
+                    "partial_failure",
+                    "Replacement saved. Could not confirm moving the original to Trash. Check both folders before retrying.",
+                    plugin="imap",
+                    domain_code="draft_cleanup_failed",
+                    details={**result, "uid_validity": uid_validity},
+                    replay="unsafe",
+                ) from None
+            return result
+
+    def _append_managed(
+        self,
+        server: imaplib.IMAP4,
+        folder: str,
+        message: bytes,
+        flags: Sequence[str],
+        validity: str,
+    ) -> str | None:
+        status, data = server.append(
+            self._quote_mailbox(folder),
+            self._format_flag_list((*flags, MANAGED_DRAFT_FLAG)),
+            cast(Any, None),
+            message,
+        )
+        self._expect_ok(status, cast(list[Any], data), "append draft")
+        uid = appended_uid(data, validity)
+        if uid is None:
+            return None
+        try:
+            return uid if is_managed(draft_flags(server, uid)) else None
+        except (OperationError, imaplib.IMAP4.error, OSError):
+            # APPEND already succeeded. Never tell the caller to append again.
+            return None
+
+    def save_managed_draft(
+        self, *, folder: str, message_bytes: bytes, flags: Sequence[str]
+    ) -> dict[str, object]:
+        append_attempted = False
+        try:
+            with self._session() as server:
+                self._select_folder(server, folder, readonly=False)
+                if draft_support(server) is not None:
+                    append_attempted = True
+                    status, data = server.append(
+                        self._quote_mailbox(folder),
+                        self._format_flag_list(flags),
+                        cast(Any, None),
+                        message_bytes,
+                    )
+                    self._expect_ok(status, cast(list[Any], data), "append draft")
+                else:
+                    validity = self._uid_validity(server)
+                    append_attempted = True
+                    uid = self._append_managed(
+                        server, folder, message_bytes, flags, validity
+                    )
+                    if uid is not None:
+                        return {
+                            "managed": True,
+                            "message_id": uid,
+                            "uid_validity": validity,
+                        }
+                return {
+                    "managed": False,
+                    "warning": "Draft saved. Management could not be verified. Do not repeat the save.",
+                }
+        except OperationError as exc:
+            if not append_attempted:
+                exc.replay = "safe"
+            raise
+        except (imaplib.IMAP4.error, OSError, UnicodeError) as exc:
+            replay = "unknown" if append_attempted else "safe"
+            raise imap_operation_error(exc, replay=replay) from None
+        except Exception as exc:
+            if append_attempted:
+                raise
+            raise imap_operation_error(exc, replay="safe") from None
 
     def append_message(
         self,
