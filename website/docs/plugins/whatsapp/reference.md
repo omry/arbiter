@@ -1,8 +1,7 @@
 # WhatsApp operations
 
-The optional plugin currently exposes `whatsapp:receive_updates`,
-`whatsapp:send_message`, `whatsapp:mark_read`, `whatsapp:typing` and
-`whatsapp:upload_media`.
+Use `whatsapp:receive_updates` to obtain message IDs, participant IDs and
+media references. Use the operations below to respond or manage media.
 See [configuration](configure.md) for enrollment and
 [behavior and recovery](behavior.md) for cursor and reply safety.
 
@@ -28,7 +27,7 @@ it to a phone number. The provider restricts the recipient to the agent creator.
 
 Text has a nonempty `body` of at most 4096 Unicode code points and an optional
 boolean `preview_url`, which defaults to false. Unknown fields and unsupported
-message types fail before submission. Media sends are not available yet.
+message types fail before submission.
 
 An optional `message.context` object contains only `message_id`, the provider
 message to quote. This quote is separate from `reply_to_message_id`, which is
@@ -45,6 +44,35 @@ a retained outcome without another provider submission.
 `send_messages: false` denies the operation, including preflight, before any
 reservation or provider I/O. This text operation does not require media or read
 permissions. All trusted local callers share the same policy and reply state.
+
+## Send uploaded media
+
+Call `whatsapp:send_message` with the ID from `whatsapp:upload_media`.
+Both `send_messages` and `media_egress` must allow the send. Use exactly one
+payload with the same name as `type`.
+
+```json
+{
+  "account": "creator",
+  "participant_id": "user:creator-id-from-updates",
+  "message": {
+    "type": "document",
+    "document": {"id": "provider-media-id", "filename": "report.pdf", "caption": "Report"}
+  },
+  "reply_to_message_id": "inbound-message-id-from-updates"
+}
+```
+
+| Type | Required field | Optional fields |
+| --- | --- | --- |
+| `image`, `video` | `id` | `caption` |
+| `document` | `id` | `caption`, `filename` |
+| `audio`, `sticker` | `id` | None |
+
+Captions fit in 1024 Unicode code points. A filename must contain 1–255
+code points. Use a plain name without control characters, slashes, backslashes
+or colons. The names `.` and `..` are invalid. Reactions are receive-only.
+The same quote, reply key, delivery result and replay rules apply as for text.
 
 ## Read receipts and typing
 
@@ -84,7 +112,7 @@ Copy both fields from the artifact descriptor. Do not construct a URL or pass a
 host file path. This operation does not fetch arbitrary URLs or upload files
 from your client. It requires `media_egress`, independently
 of `send_messages`. A successful result is `{"media_id":"provider-media-id"}`.
-Uploading does not send a message; media sending arrives in the next slice.
+Use the returned ID in a separate send operation.
 
 The declared `media_type` must match the stored artifact content type exactly.
 Supported types and decimal byte ceilings are:
@@ -103,3 +131,30 @@ use RGB/RGBA with 8-bit components and at most 25 megapixels. WebP dimensions
 cannot exceed 4096 by 4096. Pillow validates bounded headers and structure;
 the provider still decides codec suitability. The plugin adds no transcoder.
 See [consumption and retry guidance](behavior.md#media-upload-and-artifact-consumption).
+
+## Inspect, download or delete media
+
+Each operation takes the same two arguments. Use a provider ID from an inbound
+message or an upload. Media IDs contain 1–256 ASCII letters, digits, hyphens
+or underscores.
+
+```json
+{"account": "creator", "media_id": "provider-media-id"}
+```
+
+| Operation | Required permissions | Result |
+| --- | --- | --- |
+| `whatsapp:get_media` | `media_ingress` | `media_id`, `media_type` (MIME), `size` in bytes and `sha256` in hexadecimal |
+| `whatsapp:download_media` | `media_ingress`, `media_download` | `artifact` containing a one-time Arbiter artifact descriptor |
+| `whatsapp:delete_media` | `media_delete` | `{"status":"deleted"}` after provider confirmation |
+
+The descriptor includes `id`, `url`, `content_type`, `size`, `sha256`, `created_at`,
+`expires_after_idle_seconds`, `one_time: true` and `filename: null`. Treat the
+complete Arbiter URL as a secret. Use it once to read the bytes or supply the
+ID and URL to an upload. See [media recovery](behavior.md#media-download-and-deletion).
+
+For stored Opus audio, the provider may report `audio/ogg; codecs=opus` in
+metadata. `get_media` returns this MIME as `audio/ogg`, and `download_media`
+uses `audio/ogg` as the artifact content type. The 16,000,000-byte media limit
+and configured server artifact cap apply. This metadata normalization does not
+add the parameter form to `upload_media`'s `media_type` allowlist.

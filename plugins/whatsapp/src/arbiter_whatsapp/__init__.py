@@ -17,7 +17,14 @@ from arbiter_server.version import distribution_version
 
 from .config import EFFECTS, WhatsAppPolicy, plain, register_configs, validate_config
 from .credentials import AccountAdministrator, BindingStore, update_page
-from .media import UPLOAD_MEDIA, check_upload, upload_media
+from .media import (
+    MEDIA_OPERATIONS,
+    UPLOAD_MEDIA,
+    check_media,
+    check_upload,
+    manage_media,
+    upload_media,
+)
 from .messages import SEND_MESSAGE, check_send, send_message
 from .state import StateStore, reference_key
 from .statuses import MARK_READ, TYPING, check_status, submit_status
@@ -101,6 +108,17 @@ class WhatsAppRuntime:
         return result
 
 
+_OPERATIONS = (
+    RECEIVE_UPDATES,
+    SEND_MESSAGE,
+    MARK_READ,
+    TYPING,
+    UPLOAD_MEDIA,
+    *MEDIA_OPERATIONS,
+)
+_MEDIA_NAMES = {descriptor.name for descriptor in MEDIA_OPERATIONS}
+
+
 class WhatsAppServicePlugin:
     name = "whatsapp"
     version = distribution_version("arbiter-whatsapp", package_file=__file__)
@@ -142,20 +160,16 @@ class WhatsAppServicePlugin:
     def describe_operations(self, context: ServicePluginContext):
         if self.name not in context.runtimes.keys():
             return ()
-        return (RECEIVE_UPDATES, SEND_MESSAGE, MARK_READ, TYPING, UPLOAD_MEDIA)
+        return _OPERATIONS
 
     def invoke_operation(self, operation, arguments, context):
-        if operation not in {
-            "receive_updates",
-            "send_message",
-            "mark_read",
-            "typing",
-            "upload_media",
-        }:
+        if operation not in EFFECTS:
             raise failure("validation_error", "unknown_operation")
         if not isinstance(context, ServicePluginContext):
             raise failure("plugin_error", "runtime_unavailable")
         runtime = context.runtimes.require(self.name, WhatsAppRuntime)
+        if operation in _MEDIA_NAMES:
+            return manage_media(runtime, operation, **arguments)
         if operation == "upload_media":
             return upload_media(runtime, **arguments)
         if operation in {"mark_read", "typing"}:
@@ -165,17 +179,14 @@ class WhatsAppServicePlugin:
         return receive_updates(runtime, **arguments)
 
     def check_operation(self, operation, arguments, context):
-        if operation not in {
-            "receive_updates",
-            "send_message",
-            "mark_read",
-            "typing",
-            "upload_media",
-        }:
+        if operation not in EFFECTS:
             raise failure("validation_error", "unknown_operation")
         if not isinstance(context, ServicePluginContext):
             raise failure("plugin_error", "runtime_unavailable")
         runtime = context.runtimes.require(self.name, WhatsAppRuntime)
+        if operation in _MEDIA_NAMES:
+            check_media(runtime, operation, **arguments)
+            return None
         if operation == "upload_media":
             check_upload(runtime, **arguments)
             return None
