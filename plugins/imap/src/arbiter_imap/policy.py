@@ -10,7 +10,7 @@ from omegaconf import OmegaConf
 from omegaconf.errors import MissingMandatoryValue, OmegaConfBaseException
 
 from .config import (
-    MANAGED_DRAFT_FLAG,
+    RESERVED_FLAGS,
     IMAPAccessPolicyConfig,
     IMAPFlagMode,
     IMAPFolderAccessRuleConfig,
@@ -509,8 +509,8 @@ def _validate_user_flags(
 ) -> None:
     for flag_name in user_flags or {}:
         try:
-            if flag_name.lower() == MANAGED_DRAFT_FLAG:
-                raise ValueError(f"{MANAGED_DRAFT_FLAG} is reserved for managed drafts")
+            if flag_name.lower() in RESERVED_FLAGS:
+                raise ValueError(f"{flag_name} is reserved for Arbiter management")
             validate_user_flag_name(flag_name)
         except ValueError as exc:
             raise ValueError(f"IMAP {context} has invalid user flag: {exc}") from exc

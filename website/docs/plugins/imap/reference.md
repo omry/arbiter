@@ -118,7 +118,7 @@ The IMAP policy gates:
 - read
 - search
 - move
-- [archive](./behavior#archiving), denied by default
+- [archive](./behavior#archiving) for one UID or a list of up to 500 in the same source folder, requires native UID MOVE, denied by default
 - delete
 - mark read/unread
 - append

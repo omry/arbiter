@@ -87,6 +87,20 @@ class GetMessageInput:
 
 
 @dataclass(frozen=True)
+class ArchiveMessageInput:
+    account: str = field(metadata={"description": "Configured IMAP account name."})
+    message_id: str | list[str] = field(
+        metadata={
+            "description": "One IMAP UID or a list of 1–500 distinct UID strings in the source folder. A list returns one result per UID in input order. Use smaller batches if the server has a lower limit."
+        }
+    )
+    folder: str | None = field(
+        default=None,
+        metadata={"description": "Source folder. Omit for the account default."},
+    )
+
+
+@dataclass(frozen=True)
 class GetAttachmentInput:
     account: str = field(
         metadata={"description": "Configured IMAP account name."},
@@ -504,11 +518,17 @@ IMAP_OPERATION_DESCRIPTORS = (
     OperationDescriptor(
         name="archive_message",
         description=(
-            "Archive one message by IMAP UID in the account's ACTIVE_ARCHIVE. "
-            "Yearly archives use the message date and create the year folder if missing. "
-            "Returns the resolved destination. Requires archive permission."
+            "Archive one or more UIDs from one folder in the account's ACTIVE_ARCHIVE. "
+            "Accepts up to 500 distinct UIDs per call; use smaller batches for stricter servers. "
+            "Requires archive permission and native UID MOVE support. "
+            "UIDPLUS alone is insufficient. "
+            "Yearly archives use each message date and create missing year folders. "
+            "Grouped MOVE requires destination UID mapping; MOVE-only servers use one MOVE per UID. "
+            "Check each status and destination separately. Marking is best effort. "
+            "Archive never uses COPY and source deletion as a fallback. "
+            "Reconcile uncertain moves before retrying."
         ),
-        input_schema=GetMessageInput,
+        input_schema=ArchiveMessageInput,
     ),
     OperationDescriptor(
         name="move_message",

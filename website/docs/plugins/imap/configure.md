@@ -210,8 +210,9 @@ folders:
 
 Both new permissions default to `deny`. Enable either independently.
 The general `delete` permission covers unmarked messages and permits permanent
-deletion, so keep it denied for managed-only access. Reserve `arbiter-managed`
-for Arbiter. Do not include it in `user_flags`.
+deletion, so keep it denied for managed-only access. Arbiter reserves `arbiter-managed`,
+`arbiter-archived` and `arbiter-deleted` for its own operations. Omit these
+keywords from `user_flags`. Append and flag updates reject all case variants.
 
 Run `arbiter-server config check --live` to see which operations are available
 on each account, how drafts are marked and where originals go. If the server

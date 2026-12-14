@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from datetime import datetime, timezone
+import imaplib
 import time
 from typing import Any
 
 import pytest
 
 from arbiter_imap import IMAPRuntime, IMAPServicePlugin
-from arbiter_imap.archive import archive_year
+from arbiter_imap.archive import archive_year, copy_uid_mapping
 from arbiter_imap.client import IMAPClient
 from arbiter_imap.config import (
     IMAPAccessPolicyConfig,
@@ -20,6 +21,7 @@ from arbiter_imap.config import (
     IMAPFolderOperationPolicyConfig,
     IMAPOperationDecision,
 )
+from arbiter_imap.fetch import fetch_attributes_by_uid
 from arbiter_imap.discovery import public_policy_config
 from arbiter_server.errors import OperationError, PluginPolicyError
 from arbiter_server.services import ConfigCheckError
@@ -34,7 +36,15 @@ class Mailbox:
             b'INTERNALDATE "12-Dec-2025 00:00:00 +0000")'
         ]
         self.create_status = "OK"
+        self.capabilities: tuple[str, ...] = ("UIDPLUS", "MOVE")
+        self.codes: list[bytes | None] = [None]
+        self.validity = b"73"
+        self.permanent = rb"(\*)"
+        self.marked: set[str] = set()
+        self.lost: set[str] = set()
+        self.mapping: dict[str, bytes] = {}
         self.roots = [b'() "/" ""']
+        self._response_limit_exceeded = False
 
     def select(self, name, readonly):
         assert readonly is False
@@ -48,9 +58,33 @@ class Mailbox:
         self.calls.append(("LIST",))
         return "OK", self.rows
 
+    def response(self, name):
+        if name == "COPYUID":
+            codes = self.codes
+            self.codes = [None]
+            return name, codes
+        return name, [self.validity if name == "UIDVALIDITY" else self.permanent]
+
     def uid(self, command, *args):
         self.calls.append((command, *args))
-        return "OK", self.metadata if command == "FETCH" else [b""]
+        uids = args[0].split(",")
+        if command == "FETCH":
+            if args[1] == "(UID FLAGS)":
+                return "OK", [
+                    f"{i} (UID {uid} FLAGS ({'Arbiter-Archived' if uid in self.marked else ''}))".encode()
+                    for i, uid in enumerate(uids, 1)
+                ]
+            return "OK", self.metadata
+        if command == "MOVE":
+            if command == "MOVE" and "MOVE" not in self.capabilities:
+                return "BAD", [b"MOVE unsupported"]
+            destinations = ",".join(str(int(uid) + 100) for uid in uids)
+            self.codes = [
+                self.mapping.get(args[0], f"73 {args[0]} {destinations}".encode())
+            ]
+        if command == "STORE" and args[-1] == "(arbiter-archived)":
+            self.marked.update(set(uids) - self.lost)
+        return "OK", [b""]
 
     def create(self, name):
         self.calls.append(("CREATE", name))
@@ -108,6 +142,11 @@ def test_archive_creates_only_derived_folder(monkeypatch, template, name):
         "source_folder": "INBOX",
         "message_id": "42",
         "destination_folder": name,
+        "destination_message_id": "142",
+        "destination_uid_validity": "73",
+        "managed": True,
+        "undo_available": False,
+        "status": "moved",
     }
     assert server.calls == [
         ("SELECT", '"INBOX"'),
@@ -116,10 +155,13 @@ def test_archive_creates_only_derived_folder(monkeypatch, template, name):
         ("LIST", f'"{name}"', '""'),
         ("CREATE", f'"{name}"'),
         ("MOVE", "42", f'"{name}"'),
+        ("SELECT", f'"{name}"'),
+        ("STORE", "142", "+FLAGS.SILENT", "(arbiter-archived)"),
+        ("FETCH", "142", "(UID FLAGS)"),
     ]
     with pytest.raises(PluginPolicyError):
         runtime.move_message("me", "42", name)
-    assert len(server.calls) == 6
+    assert len(server.calls) == 9
     projection: Any = public_policy_config(policy)
     assert projection["folders"]["INBOX"]["archive"] == "allow"
     assert projection["operation_defaults"]["archive"] == "deny"
@@ -133,7 +175,10 @@ def test_existing_target_never_created(monkeypatch, template):
     if template == "Saved":
         server.metadata = [b"1 (UID 42)"]
     runtime.archive_message("me", "42")
-    assert server.writes == [("MOVE", "42", f'"{name}"')]
+    assert server.writes == [
+        ("MOVE", "42", f'"{name}"'),
+        ("STORE", "142", "+FLAGS.SILENT", "(arbiter-archived)"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -194,6 +239,34 @@ def test_archive_refusal_never_writes(monkeypatch, failure):
     with pytest.raises(OperationError):
         runtime.archive_message("me", "42")
     assert server.writes == []
+
+
+def test_move_only_archive_uses_sequential_moves_without_guessed_ids(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.capabilities = ("MOVE",)
+    server.metadata.append(b'2 (UID 43 INTERNALDATE "12-Dec-2022 00:00:00 +0000")')
+
+    single = runtime.archive_message("me", "42")
+    batch = runtime.archive_message("me", ["42", "43"])
+
+    assert single["ok"] and single["status"] == "moved"
+    assert "destination_message_id" not in single
+    assert "destination_uid_validity" not in single
+    assert single["managed"] is False
+    assert batch["ok"]
+    rows = batch["results"]
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["moved", "moved"]
+    assert all("destination_message_id" not in row for row in rows)
+    assert all("destination_uid_validity" not in row for row in rows)
+    assert all(not row["managed"] and not row["undo_available"] for row in rows)
+    assert [call[:2] for call in server.writes if call[0] == "MOVE"] == [
+        ("MOVE", "42"),
+        ("MOVE", "42"),
+        ("MOVE", "43"),
+    ]
+    assert not any(call[0] in ("COPY", "STORE", "EXPUNGE") for call in server.writes)
+    assert not any(call == ("SELECT", '"Archives/2022"') for call in server.calls)
 
 
 def test_create_failure_does_not_move(monkeypatch):
@@ -293,6 +366,7 @@ def test_restricted_policy_allows_only_the_yearly_destination(monkeypatch):
     assert server.writes == [
         ("CREATE", '"Archives/2022"'),
         ("MOVE", "42", '"Archives/2022"'),
+        ("STORE", "142", "+FLAGS.SILENT", "(arbiter-archived)"),
     ]
     folders: Any = runtime.list_folders("me", recursive=True)["folders"]
     assert [folder["name"] for folder in folders] == ["INBOX"]
@@ -315,6 +389,7 @@ def test_create_uses_destination_hierarchy(monkeypatch, template, parent):
     assert server.writes == [
         ("CREATE", f'"{destination}"'),
         ("MOVE", "42", f'"{destination}"'),
+        ("STORE", "142", "+FLAGS.SILENT", "(arbiter-archived)"),
     ]
 
 
@@ -346,7 +421,7 @@ def test_concurrent_archive_requires_selectable_destination(monkeypatch, row):
     monkeypatch.setattr(server, "create", create)
     if row == b'() "/" "Archives/2022"':
         runtime.archive_message("me", "42")
-        assert server.writes[-1] == ("MOVE", "42", '"Archives/2022"')
+        assert server.writes[1] == ("MOVE", "42", '"Archives/2022"')
     else:
         with pytest.raises(OperationError):
             runtime.archive_message("me", "42")
@@ -374,3 +449,1303 @@ def test_negative_zero_is_utc_before_local_year_conversion(monkeypatch):
             )
     finally:
         time.tzset()
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        [],
+        ["1", "01"],
+        ["1", " 1 "],
+        ["1", "0"],
+        ["1", "4294967296"],
+        ["1:*"],
+        ["1,2"],
+        ["１"],
+        [False],
+        [1],
+        ["2\n"],
+        "0",
+        None,
+    ],
+)
+def test_invalid_archive_input_never_connects(monkeypatch, invalid):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    args = {"account": "me", "message_id": invalid}
+    assert not runtime.check_operation("archive_message", args)["allowed"]
+    with pytest.raises(OperationError):
+        runtime.archive_message(**args)
+    assert not server.calls
+
+
+def test_batch_archive_routes_by_year_and_reports_each_result(monkeypatch):
+    runtime, server, _, policy = runtime_for(monkeypatch)
+    policy.folder_access.rules.append(
+        IMAPFolderAccessRuleConfig(deny_exact="Archives/2021")
+    )
+    server.rows.append(b'() "/" "Archives/2023"')
+    server.metadata += [
+        b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")',
+        b'3 (UID 44 INTERNALDATE "12-Dec-2022 00:00:00 +0000")',
+        b'4 (UID 45 INTERNALDATE "12-Dec-2021 00:00:00 +0000")',
+        b'5 (UID 46 INTERNALDATE "bad")',
+        b'6 (UID 99 INTERNALDATE "12-Dec-2022 00:00:00 +0000")',
+    ]
+    server.lost.add("144")
+    ids = ["44", "43", "42", "45", "46", "47"]
+    check = runtime.check_operation(
+        "archive_message", {"account": "me", "message_id": ids}
+    )
+    assert isinstance(check["evidence"], dict)
+    assert check["allowed"] and check["evidence"]["message_count"] == 6
+    assert check["evidence"]["marker_verification_pending"]
+    assert not server.calls
+    result = runtime.archive_message("me", ids)
+    assert not result["ok"] and result["replay"] == "unsafe"
+    rows = result["results"]
+    assert isinstance(rows, list)
+    assert [r["message_id"] for r in rows] == ids
+    assert [r["status"] for r in rows] == [
+        "moved",
+        "moved",
+        "moved",
+        "failed",
+        "failed",
+        "missing",
+    ]
+    assert [r["managed"] for r in rows] == [False, True, True, False, False, False]
+    assert rows[3]["error"]["code"] == "policy_denied"
+    assert rows[3]["destination_folder"] == "Archives/2021"
+    assert rows[4]["error"]["domain_code"] == "archive_date_unavailable"
+    assert server.marked == {"142", "143"}
+    assert not any("Archives/2021" in str(call) for call in server.writes)
+    assert server.calls.count(("LIST",)) == 1
+    assert server.writes == [
+        ("CREATE", '"Archives/2022"'),
+        ("MOVE", "44,42", '"Archives/2022"'),
+        ("MOVE", "43", '"Archives/2023"'),
+        ("STORE", "144,142", "+FLAGS.SILENT", "(arbiter-archived)"),
+        ("STORE", "143", "+FLAGS.SILENT", "(arbiter-archived)"),
+    ]
+
+
+def test_archive_reports_uid_only_year_metadata_as_invalid(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata = [
+        b"1 (UID 42)",
+        b"2 (UID 43 FLAGS ())",
+        b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")',
+    ]
+
+    result = runtime.archive_message("me", ["42", "43", "44"])
+    rows = result["results"]
+
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["failed", "moved", "missing"]
+    assert rows[0]["error"]["domain_code"] == "invalid_response"
+    assert rows[1]["destination_folder"] == "Archives/2023"
+    assert [call[1] for call in server.writes if call[0] == "MOVE"] == ["43"]
+
+
+def test_scalar_archive_uid_only_year_metadata_is_invalid(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata = [b"1 (UID 42)"]
+
+    with pytest.raises(OperationError) as caught:
+        runtime.archive_message("me", "42")
+
+    assert caught.value.domain_code == "invalid_response"
+
+
+def test_archive_isolates_conflicting_metadata_rows(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata.extend(
+        [
+            b'2 (UID 42 INTERNALDATE "12-Dec-2024 00:00:00 +0000")',
+            b'3 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")',
+        ]
+    )
+    server.rows.append(b'() "/" "Archives/2023"')
+    data = [
+        b'1 (UID 42 INTERNALDATE "12-Dec-2022 00:00:00 +0000")',
+        b'2 (UID 42 INTERNALDATE "12-Dec-2024 00:00:00 +0000")',
+    ]
+
+    with pytest.raises(ValueError, match="duplicate requested data"):
+        fetch_attributes_by_uid(
+            data,
+            ["42"],
+            required_attribute=(b"ENVELOPE", b"INTERNALDATE"),
+            allow_missing=True,
+        )
+
+    rows = runtime.archive_message("me", ["42", "43", "999"])["results"]
+
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["failed", "moved", "missing"]
+    assert rows[1]["destination_folder"] == "Archives/2023"
+    assert server.writes == [
+        ("MOVE", "43", '"Archives/2023"'),
+        ("STORE", "143", "+FLAGS.SILENT", "(arbiter-archived)"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_row",
+    [
+        b'1 (UID 42 UID 42 INTERNALDATE "12-Dec-2022 00:00:00 +0000")',
+        b'1 (UID 42 INTERNALDATE "12-Dec-2022 00:00:00 +0000"',
+        b'1 (UID 42 INTERNALDATE "12-Dec-2022 00:00:00 +0000" '
+        b'INTERNALDATE "12-Dec-2022 00:00:00 +0000")',
+        b'1 (INTERNALDATE "12-Dec-2022 00:00:00 +0000" '
+        b'INTERNALDATE "12-Dec-2022 00:00:00 +0000" UID 42)',
+        b'1 (UID 42 INTERNALDATE "12-Dec-2022 00:00:00 +0000" () NIL)',
+        b'1 (INTERNALDATE "12-Dec-2022 00:00:00 +0000" () NIL UID 42)',
+        b'1 (UID 42 INTERNALDATE "12-Dec-2022 00:00:00 +0000" ENVELOPE)',
+        b'1 (UID 42 INTERNALDATE "12-Dec-2022 00:00:00 +0000"))',
+        b'1 (UID 42 INTERNALDATE "12-Dec-2022 00:00:00 +0000")) )',
+        b'1 (INTERNALDATE "12-Dec-2022 00:00:00 +0000"))',
+        b'1 (UID 42 INTERNALDATE "12-Dec-2022 00:00:00 +0000")) '
+        b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")',
+        b'1 (UID 42 UID 43 INTERNALDATE "12-Dec-2022 00:00:00 +0000")',
+        b'1 (UID 42 INTERNALDATE "12-Dec-2022 00:00:00 +0000" UID)',
+    ],
+)
+def test_archive_keeps_malformed_metadata_strict(monkeypatch, bad_row):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata = [
+        bad_row,
+        b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")',
+    ]
+
+    with pytest.raises(ValueError):
+        fetch_attributes_by_uid(
+            [bad_row],
+            ["42"],
+            required_attribute=(b"ENVELOPE", b"INTERNALDATE"),
+            allow_missing=True,
+        )
+
+    rows = runtime.archive_message("me", ["42", "43"])["results"]
+
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["failed", "failed"]
+    assert all(row["error"]["domain_code"] == "invalid_response" for row in rows)
+    assert all(row["error"]["retry"]["replay"] == "safe" for row in rows)
+    assert server.writes == []
+
+
+@pytest.mark.parametrize(
+    "bad_row",
+    [
+        b'1 (INTERNALDATE "12-Dec-2022 00:00:00 +0000")',
+        b'1 (UID NIL INTERNALDATE "12-Dec-2022 00:00:00 +0000")',
+        b'1 (UID 42a INTERNALDATE "12-Dec-2022 00:00:00 +0000")',
+    ],
+)
+def test_archive_keeps_unattributable_metadata_strict(monkeypatch, bad_row):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata = [
+        bad_row,
+        b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")',
+    ]
+    rows = runtime.archive_message("me", ["42", "43"])["results"]
+
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["failed", "failed"]
+    assert all(row["error"]["domain_code"] == "invalid_response" for row in rows)
+    assert all(row["error"]["retry"]["replay"] == "safe" for row in rows)
+    assert server.writes == []
+
+
+def test_archive_duplicate_uid_row_fails_before_reporting_missing(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata = [
+        b'1 (UID 7 X UID 42 INTERNALDATE "12-Dec-2022 00:00:00 +0000")',
+        b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")',
+    ]
+
+    rows = runtime.archive_message("me", ["42", "43"])["results"]
+
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["failed", "failed"]
+    assert all(row["error"]["domain_code"] == "invalid_response" for row in rows)
+    assert all(row["error"]["retry"]["replay"] == "safe" for row in rows)
+    assert server.writes == []
+
+    with pytest.raises(OperationError) as caught:
+        runtime.archive_message("me", "42")
+
+    assert caught.value.domain_code == "invalid_response"
+    assert server.writes == []
+
+
+@pytest.mark.parametrize(
+    "bad_row",
+    [
+        b'1 (INTERNALDATE "12-Dec-2022 00:00:00 +0000")',
+        b'1 (UID NIL INTERNALDATE "12-Dec-2022 00:00:00 +0000")',
+    ],
+)
+def test_scalar_archive_unattributable_metadata_is_not_missing(monkeypatch, bad_row):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata = [bad_row]
+
+    with pytest.raises(OperationError) as caught:
+        runtime.archive_message("me", "42")
+
+    assert caught.value.domain_code == "invalid_response"
+    assert server.writes == []
+
+
+def test_archive_metadata_keeps_extra_paren_after_literal_strict():
+    data = [(b"1 (UID 42 BODY[] {5}", b"hello"), b"))"]
+
+    with pytest.raises(ValueError, match="Unbalanced"):
+        fetch_attributes_by_uid(
+            data,
+            ["42"],
+            required_attribute=b"UID",
+            allow_missing=True,
+            invalid_uids=set(),
+        )
+
+
+@pytest.mark.parametrize(
+    "notification",
+    [
+        b"1 (FLAGS (\\Seen))",
+        b"1 (FLAGS (\\Seen) MODSEQ (5))",
+        b"1 ()",
+        b"1 (X-GM-LABELS (\\Inbox))",
+    ],
+)
+def test_archive_ignores_uidless_flag_notifications(monkeypatch, notification):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata = [
+        notification,
+        b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")',
+    ]
+    server.rows.append(b'() "/" "Archives/2023"')
+
+    rows = runtime.archive_message("me", ["42", "43"])["results"]
+
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["missing", "moved"]
+    assert [call for call in server.writes if call[0] == "MOVE"] == [
+        ("MOVE", "43", '"Archives/2023"')
+    ]
+
+
+@pytest.mark.parametrize(
+    "marker_row, expected_managed",
+    [
+        (None, [False, True]),
+        (b"1 (UID 142 FLAGS ())", [False, True]),
+        (b"1 (UID 142 FLAGS () FLAGS (arbiter-archived))", [False, False]),
+        (b"1 (UID 142 FLAGS () () NIL)", [False, False]),
+        (b"1 (UID 142 FLAGS () FLAGS)", [False, False]),
+    ],
+)
+def test_archive_marker_verification_isolates_invalid_uid(
+    monkeypatch, marker_row, expected_managed
+):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata.append(b'2 (UID 43 INTERNALDATE "12-Dec-2022 00:00:00 +0000")')
+    server.rows.append(b'() "/" "Archives/2022"')
+    original = server.uid
+
+    def duplicate_marker_row(command, *args):
+        result = original(command, *args)
+        if command == "FETCH" and args[1] == "(UID FLAGS)":
+            if marker_row is None:
+                return "OK", [b"1 (UID 142 FLAGS ())", *result[1]]
+            return "OK", [marker_row, result[1][1]]
+        return result
+
+    monkeypatch.setattr(server, "uid", duplicate_marker_row)
+    rows = runtime.archive_message("me", ["42", "43"])["results"]
+
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["moved", "moved"]
+    assert [row["managed"] for row in rows] == expected_managed
+    assert [call for call in server.writes if call[0] == "STORE"] == [
+        ("STORE", "142,143", "+FLAGS.SILENT", "(arbiter-archived)")
+    ]
+    assert [
+        call for call in server.calls if call[0] == "FETCH" and call[2] == "(UID FLAGS)"
+    ] == [("FETCH", "142,143", "(UID FLAGS)")]
+
+
+@pytest.mark.parametrize("failure", ["disconnect", "reject"])
+def test_batch_archive_stops_on_disconnect_and_continues_after_rejection(
+    monkeypatch, failure
+):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata += [
+        f'{i} (UID {uid} INTERNALDATE "12-Dec-{year} 00:00:00 +0000")'.encode()
+        for i, uid, year in [(2, 43, 2023), (3, 44, 2024)]
+    ]
+    server.lost.add("142")
+    original = server.uid
+
+    def transfer(command, *args):
+        if command == "MOVE" and args[0] == "43":
+            if failure == "disconnect":
+                raise ConnectionResetError("private")
+            return "BAD", [b"private"]
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", transfer)
+    result = runtime.archive_message("me", ["42", "43", "44"])
+    assert result["replay"] == "unsafe" and "private" not in str(result)
+    rows = result["results"]
+    assert isinstance(rows, list)
+    if failure == "disconnect":
+        assert [r["status"] for r in rows] == ["moved", "uncertain", "unattempted"]
+        assert not server.marked
+        assert not any("44" in c for c in server.writes)
+    else:
+        assert [r["status"] for r in rows] == ["moved", "failed", "moved"]
+        assert [r["managed"] for r in rows] == [False, False, True]
+        assert server.marked == {"144"}
+
+
+@pytest.mark.parametrize("capabilities", [("MOVE",), ("MOVE", "UIDPLUS")])
+@pytest.mark.parametrize("prior_move", [False, True])
+def test_archive_readonly_before_move_is_safe(monkeypatch, capabilities, prior_move):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.capabilities = capabilities
+    second_year = 2023 if prior_move else 2022
+    server.metadata = [
+        b'1 (UID 42 INTERNALDATE "12-Dec-2022 00:00:00 +0000")',
+        f'2 (UID 43 INTERNALDATE "12-Dec-{second_year} 00:00:00 +0000")'.encode(),
+    ]
+    server.rows.extend([b'() "/" "Archives/2022"', b'() "/" "Archives/2023"'])
+    original = server.uid
+
+    def reject_before_send(command, *args):
+        if command == "MOVE" and (not prior_move or args[0] == "43"):
+            raise imaplib.IMAP4.readonly("source became read-only")
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", reject_before_send)
+    result = runtime.archive_message("me", ["42", "43"])
+    rows = result["results"]
+
+    assert isinstance(rows, list)
+    assert [call[1] for call in server.writes if call[0] == "MOVE"] == (
+        ["42"] if prior_move else []
+    )
+    assert result["replay"] == ("unsafe" if prior_move else "safe")
+    if prior_move:
+        assert rows[0]["status"] == "moved"
+        if "UIDPLUS" in capabilities:
+            assert rows[0]["managed"] is True
+            assert server.marked == {"142"}
+            assert [call for call in server.writes if call[0] == "STORE"] == [
+                ("STORE", "142", "+FLAGS.SILENT", "(arbiter-archived)")
+            ]
+        else:
+            assert rows[0]["managed"] is False
+            assert server.marked == set()
+    for row in rows[int(prior_move) :]:
+        assert row["status"] in ("failed", "unattempted")
+        assert row["error"]["domain_code"] == "archive_unavailable"
+        assert row["error"]["retry"]["replay"] == "safe"
+
+
+def test_archive_readonly_keeps_prior_uncertainty(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata = [
+        b'1 (UID 42 INTERNALDATE "12-Dec-2022 00:00:00 +0000")',
+        b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")',
+    ]
+    server.rows.extend([b'() "/" "Archives/2022"', b'() "/" "Archives/2023"'])
+    original = server.uid
+
+    def transfer(command, *args):
+        if command == "MOVE" and args[0] == "43":
+            raise imaplib.IMAP4.readonly("source became read-only")
+        result = original(command, *args)
+        if command == "MOVE":
+            server.codes = [None]
+        return result
+
+    server.capabilities = ("MOVE", "UIDPLUS")
+    monkeypatch.setattr(server, "uid", transfer)
+    result = runtime.archive_message("me", ["42", "43"])
+    rows = result["results"]
+
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["uncertain", "failed"]
+    assert rows[0]["error"]["domain_code"] == "archive_mapping_unknown"
+    assert rows[0]["error"]["retry"]["replay"] == "unsafe"
+    assert rows[1]["error"]["domain_code"] == "archive_unavailable"
+    assert result["replay"] == "unsafe"
+
+
+def test_archive_readonly_during_setup_marks_prior_move(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata = [
+        b'1 (UID 42 INTERNALDATE "12-Dec-2022 00:00:00 +0000")',
+        b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")',
+    ]
+    server.rows.append(b'() "/" "Archives/2022"')
+
+    def readonly_create(name):
+        raise imaplib.IMAP4.readonly("source became read-only")
+
+    monkeypatch.setattr(server, "create", readonly_create)
+    result = runtime.archive_message("me", ["42", "43"])
+    rows = result["results"]
+
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["moved", "unattempted"]
+    assert rows[0]["managed"] is True
+    assert rows[1]["error"]["domain_code"] == "archive_unavailable"
+    assert rows[1]["error"]["retry"]["replay"] == "safe"
+    assert result["replay"] == "unsafe"
+    assert [call for call in server.writes if call[0] == "MOVE"] == [
+        ("MOVE", "42", '"Archives/2022"')
+    ]
+    assert [call for call in server.writes if call[0] == "STORE"] == [
+        ("STORE", "142", "+FLAGS.SILENT", "(arbiter-archived)")
+    ]
+    assert server.marked == {"142"}
+
+
+def test_archive_readonly_keeps_uncertain_no_in_same_move_only_group(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.capabilities = ("MOVE",)
+    server.metadata.append(b'2 (UID 43 INTERNALDATE "12-Dec-2022 00:00:00 +0000")')
+    original = server.uid
+
+    def transfer(command, *args):
+        if command == "MOVE" and args[0] == "42":
+            return "NO", [b"not finished"]
+        if command == "MOVE" and args[0] == "43":
+            raise imaplib.IMAP4.readonly("source became read-only")
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", transfer)
+    result = runtime.archive_message("me", ["42", "43"])
+    rows = result["results"]
+
+    assert isinstance(rows, list)
+    assert rows[0]["status"] == "uncertain"
+    assert rows[0]["error"]["details"]["imap_status"] == "NO"
+    assert rows[1]["status"] == "failed"
+    assert rows[1]["error"]["domain_code"] == "archive_unavailable"
+    assert rows[1]["error"]["retry"]["replay"] == "safe"
+    assert result["replay"] == "unsafe"
+
+
+def test_batch_archive_surfaces_list_disconnect_after_missing_uid(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+
+    def disconnected(*args):
+        raise ConnectionResetError("private upstream text")
+
+    monkeypatch.setattr(server, "list", disconnected)
+    result = runtime.archive_message("me", ["42", "999"])
+
+    rows = result["results"]
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["unattempted", "missing"]
+    assert rows[0]["error"]["domain_code"] == "connection_failed"
+    assert rows[0]["error"]["retry"]["replay"] == "safe"
+    assert "error" not in rows[1]
+    assert result["replay"] == "safe"
+    assert "private" not in str(result)
+
+
+def test_batch_archive_creation_disconnect_marks_interrupted_group(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata.append(b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")')
+    original = server.create
+
+    def disconnected(name):
+        if name == '"Archives/2023"':
+            raise ConnectionResetError("private upstream text")
+        return original(name)
+
+    monkeypatch.setattr(server, "create", disconnected)
+    result = runtime.archive_message("me", ["42", "43"])
+
+    rows = result["results"]
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["moved", "unattempted"]
+    assert rows[1]["error"]["domain_code"] == "connection_failed"
+    assert rows[1]["error"]["retry"]["replay"] == "safe"
+    assert result["replay"] == "unsafe"
+    assert "private" not in str(result)
+
+
+def test_response_limit_during_archive_setup_stops_later_groups(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata.append(b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")')
+    server.rows.append(b'() "/" "Archives/2023"')
+    original_list = server.list
+    original_uid = server.uid
+
+    def overflow_hierarchy(*args):
+        if args:
+            server._response_limit_exceeded = True
+            raise OperationError(
+                "upstream_protocol_error",
+                "IMAP server response exceeds the configured upstream limit.",
+                plugin="imap",
+                domain_code="response_too_large",
+                details={"max_response_bytes": 1024},
+                transient="no",
+                replay="unknown",
+            )
+        return original_list(*args)
+
+    def closed_session_uid(command, *args):
+        if getattr(server, "_response_limit_exceeded", False):
+            raise OperationError(
+                "upstream_protocol_error",
+                "IMAP server response exceeds the configured upstream limit.",
+                plugin="imap",
+                domain_code="response_too_large",
+                details={"max_response_bytes": 1024},
+                transient="no",
+                replay="unknown",
+            )
+        return original_uid(command, *args)
+
+    monkeypatch.setattr(server, "list", overflow_hierarchy)
+    monkeypatch.setattr(server, "uid", closed_session_uid)
+    result = runtime.archive_message("me", ["42", "43"])
+
+    rows = result["results"]
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["unattempted", "unattempted"]
+    assert rows[0]["error"]["message"] == (
+        "IMAP server response exceeds the configured upstream limit."
+    )
+    assert rows[0]["error"]["retry"]["replay"] == "safe"
+    assert rows[1]["error"]["retry"]["replay"] == "safe"
+    assert result["replay"] == "safe"
+    assert not any(call[0] in ("MOVE", "COPY") for call in server.writes)
+
+
+@pytest.mark.parametrize("status", ["NO", "BAD"])
+def test_batch_archive_shared_list_rejection_fails_only_routed_uids(
+    monkeypatch, status
+):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata.append(b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")')
+    original = server.list
+
+    def reject_shared_list(*args):
+        if not args:
+            return status, [b"private LIST rejection"]
+        return original(*args)
+
+    monkeypatch.setattr(server, "list", reject_shared_list)
+    result = runtime.archive_message("me", ["42", "43", "999"])
+    rows = result["results"]
+
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["failed", "failed", "missing"]
+    assert all(row["error"]["domain_code"] == "command_rejected" for row in rows[:2])
+    assert result["replay"] == "safe"
+    assert server.writes == []
+
+
+def test_literal_archive_uses_only_mapped_uids(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch, "Saved")
+    server.rows.append(b'() "/" "Saved"')
+    server.metadata = [b"1 (UID 4)", b"2 (UID 5)", b"3 (UID 6)"]
+    server.mapping["6,5,4"] = b"73 4,6 80:81"
+    rows = runtime.archive_message("me", ["6", "5", "4"])["results"]
+    assert isinstance(rows, list)
+    assert [r.get("destination_message_id") for r in rows] == ["81", None, "80"]
+    assert [r["status"] for r in rows] == ["moved", "missing", "moved"]
+    assert rows[1]["destination_folder"] == "Saved"
+    assert server.marked == {"80", "81"}
+    assert ("FETCH", "6,5,4", "(UID)") in server.calls
+
+
+@pytest.mark.parametrize(
+    "copyuid",
+    [
+        b"73 42:43 142:143",
+        b"73 43:42 142:143",
+        b"73 42:43 143:142",
+        b"73 43:42 143:142",
+    ],
+)
+def test_archive_maps_descending_copyuid_ranges(monkeypatch, copyuid):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata.append(b'2 (UID 43 INTERNALDATE "12-Dec-2022 00:00:00 +0000")')
+    server.rows.append(b'() "/" "Archives/2022"')
+    server.mapping["42,43"] = copyuid
+
+    result = runtime.archive_message("me", ["42", "43"])
+    rows = result["results"]
+
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["moved", "moved"]
+    assert [row["destination_message_id"] for row in rows] == ["142", "143"]
+    assert [row["destination_folder"] for row in rows] == [
+        "Archives/2022",
+        "Archives/2022",
+    ]
+    assert server.marked == {"142", "143"}
+    assert [call for call in server.writes if call[0] == "MOVE"] == [
+        ("MOVE", "42,43", '"Archives/2022"')
+    ]
+    assert [call for call in server.writes if call[0] == "STORE"] == [
+        ("STORE", "142,143", "+FLAGS.SILENT", "(arbiter-archived)")
+    ]
+
+
+@pytest.mark.parametrize(
+    "codes",
+    [
+        [None],
+        [b"1 1 2", b"1 1 3"],
+        [b"1 1 2:3"],
+        [b"1 1:2 3,3"],
+        [b"1 1,1 3:4"],
+        [b"1 3 4"],
+        [b"1 1:4294967295 1:4294967295"],
+        [b"4294967296 1 2"],
+        [b"1 1 0"],
+        [b"1 1 2:*"],
+    ],
+)
+def test_ambiguous_archive_mapping(codes):
+    assert not copy_uid_mapping(codes, ["1", "2"])
+
+
+@pytest.mark.parametrize(
+    "failure", ["validity", "permanent", "disconnected", "malformed", "refused"]
+)
+def test_marker_is_best_effort(monkeypatch, failure):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    original = server.uid
+
+    def transfer(command, *args):
+        if command == "STORE" and failure == "disconnected":
+            raise ConnectionResetError()
+        if command == "STORE" and failure == "refused":
+            return "NO", [b"rejected"]
+        if command == "FETCH" and args[1] == "(UID FLAGS)" and failure == "malformed":
+            return "OK", [b"invalid"]
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", transfer)
+    if failure == "validity":
+        server.validity = b"74"
+    if failure == "permanent":
+        server.permanent = rb"(\Seen)"
+    result = runtime.archive_message("me", ["42"])
+    assert result["ok"]
+    assert isinstance(result["results"], list)
+    row = result["results"][0]
+    assert row["status"] == "moved" and not row["managed"]
+    if failure in ("validity", "permanent"):
+        assert not server.marked
+
+
+@pytest.mark.parametrize(
+    "permanent, expected",
+    [
+        (rb"\*", False),
+        (rb"(\*", False),
+        (rb"(\*))", False),
+        (rb"(\* (nested))", False),
+        (rb"(\* )", False),
+        (rb"( \*)", False),
+        (rb"(\Seen  \*)", False),
+        (rb"(custom} \*)", True),
+        (rb"(\*)", True),
+        (b"(arbiter-archived)", True),
+    ],
+)
+def test_archive_requires_flat_permanentflags(monkeypatch, permanent, expected):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.permanent = permanent
+
+    result = runtime.archive_message("me", "42")
+
+    assert result["status"] == "moved"
+    assert result["managed"] is expected
+    assert bool(server.marked) is expected
+    assert bool([call for call in server.writes if call[0] == "STORE"]) is expected
+
+
+def test_unmapped_archive_never_marks_or_deletes(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.codes = [b"73 42 77"]
+    server.mapping["42"] = b"73 43 99"
+    result = runtime.archive_message("me", ["42"])
+    assert isinstance(result["results"], list)
+    row = result["results"][0]
+    assert not result["ok"] and result["replay"] == "unsafe"
+    assert row["status"] == "uncertain" and not row["managed"]
+    assert "destination_message_id" not in row
+    assert not any(call[0] in ("STORE", "EXPUNGE") for call in server.calls)
+
+
+def test_archive_setup_no_has_safe_replay_for_batch_and_scalar(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.create_status = "NO"
+
+    batch = runtime.archive_message("me", ["42"])
+
+    rows = batch["results"]
+    assert isinstance(rows, list)
+    row = rows[0]
+    assert isinstance(row, dict)
+    assert row["status"] == "failed"
+    error = row["error"]
+    assert isinstance(error, dict)
+    retry = error["retry"]
+    assert isinstance(retry, dict)
+    assert retry["replay"] == "safe"
+    assert batch["replay"] == "safe"
+
+    with pytest.raises(OperationError) as caught:
+        runtime.archive_message("me", "42")
+    assert caught.value.replay == "safe"
+
+
+def test_archive_setup_list_no_has_safe_replay(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    original = server.list
+
+    def reject_hierarchy_list(*args):
+        if args:
+            return "NO", [b"private LIST rejection"]
+        return original(*args)
+
+    monkeypatch.setattr(server, "list", reject_hierarchy_list)
+    batch = runtime.archive_message("me", ["42"])
+
+    rows = batch["results"]
+    assert isinstance(rows, list)
+    row = rows[0]
+    assert isinstance(row, dict)
+    assert row["status"] == "failed"
+    error = row["error"]
+    assert isinstance(error, dict)
+    retry = error["retry"]
+    assert isinstance(retry, dict)
+    assert retry["replay"] == "safe"
+    assert batch["replay"] == "safe"
+    assert "private LIST rejection" not in str(batch)
+
+
+def test_archive_fetch_no_has_safe_replay_for_scalar_and_batch(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    original = server.uid
+
+    def reject_metadata_fetch(command, *args):
+        if command == "FETCH" and args[1] == "(UID ENVELOPE INTERNALDATE)":
+            return "NO", [b"private FETCH rejection"]
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", reject_metadata_fetch)
+    batch = runtime.archive_message("me", ["42"])
+    rows = batch["results"]
+    assert isinstance(rows, list)
+    assert rows[0]["status"] == "failed"
+    assert rows[0]["error"]["retry"]["replay"] == "safe"
+    assert batch["replay"] == "safe"
+
+    with pytest.raises(OperationError) as caught:
+        runtime.archive_message("me", "42")
+    assert caught.value.replay == "safe"
+
+
+def test_tagged_bad_create_fails_only_its_group_and_keeps_later_groups(
+    monkeypatch,
+):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata.extend(
+        [
+            b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")',
+            b'3 (UID 44 INTERNALDATE "12-Dec-2024 00:00:00 +0000")',
+        ]
+    )
+    server.rows.extend([b'() "/" "Archives/2022"', b'() "/" "Archives/2024"'])
+    original = server.create
+
+    def reject_create(name):
+        if name == '"Archives/2023"':
+            raise imaplib.IMAP4.error("CREATE command error: BAD private-create-text")
+        return original(name)
+
+    monkeypatch.setattr(server, "create", reject_create)
+    result = runtime.archive_message("me", ["42", "43", "44"])
+
+    rows = result["results"]
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["moved", "failed", "moved"]
+    assert rows[0]["managed"] and rows[2]["managed"]
+    assert rows[1]["error"]["domain_code"] == "command_rejected"
+    assert rows[1]["error"]["retry"]["replay"] == "safe"
+    assert "private-create-text" not in str(rows[1])
+    assert [call[0] for call in server.writes if call[0] == "MOVE"] == [
+        "MOVE",
+        "MOVE",
+    ]
+
+
+@pytest.mark.parametrize("bad_command", ["STORE", "FETCH"])
+def test_tagged_bad_marker_command_continues_to_later_destination(
+    monkeypatch, bad_command
+):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata.append(b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")')
+    original = server.uid
+
+    def reject_first_destination(command, *args):
+        if command == bad_command and args[0] == "142":
+            if command == "STORE" or args[1] == "(UID FLAGS)":
+                raise imaplib.IMAP4.error(
+                    f"UID command error: BAD {bad_command} rejected"
+                )
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", reject_first_destination)
+    result = runtime.archive_message("me", ["42", "43"])
+
+    rows = result["results"]
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["moved", "moved"]
+    assert rows[1]["managed"] is True
+    assert server.marked == ({"143"} if bad_command == "STORE" else {"142", "143"})
+
+
+@pytest.mark.parametrize("selection_error", ["readonly", "tagged_bad"])
+def test_marker_select_rejection_is_scoped_to_destination(monkeypatch, selection_error):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata.append(b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")')
+    original = server.select
+
+    def reject_first_destination(name, readonly):
+        if name == '"Archives/2022"':
+            if selection_error == "readonly":
+                raise imaplib.IMAP4.readonly("private read-only detail")
+            raise imaplib.IMAP4.error("SELECT command error: BAD private detail")
+        return original(name, readonly)
+
+    monkeypatch.setattr(server, "select", reject_first_destination)
+    result = runtime.archive_message("me", ["42", "43"])
+
+    rows = result["results"]
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["moved", "moved"]
+    assert [row["managed"] for row in rows] == [False, True]
+    assert server.marked == {"143"}
+    assert ("SELECT", '"Archives/2023"') in server.calls
+    assert "private" not in str(result)
+
+
+def test_marker_select_abort_stops_later_destinations(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata.append(b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")')
+    original = server.select
+
+    def abort_first_destination(name, readonly):
+        if name == '"Archives/2022"':
+            raise imaplib.IMAP4.abort("private disconnect")
+        return original(name, readonly)
+
+    monkeypatch.setattr(server, "select", abort_first_destination)
+    result = runtime.archive_message("me", ["42", "43"])
+
+    rows = result["results"]
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["moved", "moved"]
+    assert not any(call == ("SELECT", '"Archives/2023"') for call in server.calls)
+    assert not server.marked
+
+
+def test_native_move_abort_still_stops_later_groups(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata.append(b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")')
+    original = server.uid
+
+    def abort_move(command, *args):
+        if command == "MOVE" and args[0] == "42":
+            raise imaplib.IMAP4.abort("private disconnect")
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", abort_move)
+    result = runtime.archive_message("me", ["42", "43"])
+
+    rows = result["results"]
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["uncertain", "unattempted"]
+    assert rows[0]["error"]["domain_code"] == "connection_failed"
+    assert rows[0]["error"]["retry"]["replay"] == "unknown"
+    assert rows[1]["error"]["retry"]["replay"] == "safe"
+    assert not any(call[0] == "MOVE" and call[1] == "43" for call in server.writes)
+    assert "private" not in str(result)
+
+
+@pytest.mark.parametrize("message_id", ["42", ["42"]])
+def test_archive_requires_native_move_for_scalar_and_list(monkeypatch, message_id):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.capabilities = ("UIDPLUS",)
+
+    if isinstance(message_id, list):
+        result = runtime.archive_message("me", message_id)
+        rows = result["results"]
+        assert isinstance(rows, list)
+        assert rows[0]["status"] == "failed"
+        assert rows[0]["error"]["domain_code"] == "archive_unavailable"
+        assert result["replay"] == "safe"
+    else:
+        with pytest.raises(OperationError) as caught:
+            runtime.archive_message("me", message_id)
+        assert caught.value.domain_code == "archive_unavailable"
+
+    assert server.writes == []
+
+
+@pytest.mark.parametrize("message_id", ["42", ["42"]])
+def test_archive_move_bad_never_falls_back_to_copy(monkeypatch, message_id):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    original = server.uid
+
+    def reject_move(command, *args):
+        if command == "MOVE":
+            server.calls.append((command, *args))
+            return "BAD", [b"MOVE unsupported"]
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", reject_move)
+    if isinstance(message_id, list):
+        result = runtime.archive_message("me", message_id)
+        rows = result["results"]
+        assert isinstance(rows, list)
+        assert rows[0]["status"] == "failed"
+        assert rows[0]["error"]["retry"]["replay"] == "safe"
+    else:
+        with pytest.raises(OperationError) as caught:
+            runtime.archive_message("me", message_id)
+        assert caught.value.replay == "safe"
+
+    assert [call[0] for call in server.writes] == ["CREATE", "MOVE"]
+
+
+@pytest.mark.parametrize("with_mapping", [True, False])
+def test_archive_move_no_never_replays(monkeypatch, with_mapping):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    original = server.uid
+
+    def transfer(command, *args):
+        result = original(command, *args)
+        if command == "MOVE":
+            if not with_mapping:
+                server.codes = [None]
+            return "NO", [b"MOVE unavailable"]
+        return result
+
+    monkeypatch.setattr(server, "uid", transfer)
+    result = runtime.archive_message("me", ["42"])
+    assert isinstance(result["results"], list)
+    assert result["results"][0]["status"] == "uncertain"
+    assert result["replay"] == "unsafe"
+    assert [c[0] for c in server.writes] == ["CREATE", "MOVE"]
+
+
+def test_archive_accepts_500_uids_with_one_grouped_transfer_and_marker_pass(
+    monkeypatch,
+):
+    runtime, server, _, _ = runtime_for(monkeypatch, "Saved")
+    server.rows.append(b'() "/" "Saved"')
+    uids = [str(uid) for uid in range(1, 501)]
+    server.metadata = [f"{uid} (UID {uid})".encode() for uid in uids]
+
+    check = runtime.check_operation(
+        "archive_message", {"account": "me", "message_id": uids}
+    )
+    assert check["allowed"] is True
+    assert server.calls == []
+
+    result = runtime.archive_message("me", uids)
+    assert result["ok"] is True
+    metadata_fetches = [
+        call for call in server.calls if call[0] == "FETCH" and call[2] == "(UID)"
+    ]
+    marker_fetches = [
+        call for call in server.calls if call[0] == "FETCH" and call[2] == "(UID FLAGS)"
+    ]
+    moves = [call for call in server.writes if call[0] == "MOVE"]
+    stores = [call for call in server.writes if call[0] == "STORE"]
+    assert metadata_fetches == [("FETCH", ",".join(uids), "(UID)")]
+    assert moves == [("MOVE", ",".join(uids), '"Saved"')]
+    assert len(stores) == 1
+    assert len(marker_fetches) == 1
+    assert len(server.marked) == 500
+
+
+def test_archive_rejects_501_uids_before_connecting_in_preview_and_execution(
+    monkeypatch,
+):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    uids = [str(uid) for uid in range(1, 502)]
+    args = {"account": "me", "message_id": uids}
+
+    preview = runtime.check_operation("archive_message", args)
+    assert preview["allowed"] is False
+    assert preview["why_not"] == "Archive accepts at most 500 UIDs per call"
+    with pytest.raises(OperationError) as caught:
+        runtime.archive_message("me", uids)
+    assert caught.value.code == "validation_error"
+    assert caught.value.domain_code == "invalid_arguments"
+    assert server.calls == []
+
+
+def test_ambiguous_copyuid_does_not_hide_independent_destination_mapping(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.rows.append(b'() "/" "Archives/2023"')
+    server.metadata.extend(
+        [
+            b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")',
+        ]
+    )
+    original = server.uid
+
+    def conflicting_response(command, *args):
+        result = original(command, *args)
+        if command == "MOVE" and args[0] == "42":
+            server.codes = [b"73 42 142", b"73 42 144"]
+        return result
+
+    monkeypatch.setattr(server, "uid", conflicting_response)
+    rows = runtime.archive_message("me", ["42", "43"])["results"]
+
+    assert isinstance(rows, list)
+    assert rows[0]["status"] == "uncertain"
+    assert "destination_message_id" not in rows[0]
+    assert rows[1]["status"] == "moved"
+    assert rows[1]["destination_message_id"] == "143"
+    assert server.marked == {"143"}
+    assert ("STORE", "143", "+FLAGS.SILENT", "(arbiter-archived)") in server.writes
+    assert not any(
+        call[0] == "STORE" and "142" in call[1].split(",") for call in server.writes
+    )
+
+
+def test_literal_archive_tolerates_unsolicited_uid_flags(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch, "Saved")
+    server.rows.append(b'() "/" "Saved"')
+    server.metadata = [
+        b"1 (UID 42 FLAGS (\\Seen))",
+        b"1 (UID 42)",
+        b"2 (UID 43)",
+    ]
+
+    rows = runtime.archive_message("me", ["42", "43"])["results"]
+
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["moved", "moved"]
+    assert ("FETCH", "42,43", "(UID)") in server.calls
+    assert ("MOVE", "42,43", '"Saved"') in server.writes
+    assert server.marked == {"142", "143"}
+
+
+def test_archive_continues_after_tagged_bad_year_hierarchy_list(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata.append(b'2 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")')
+    server.rows.append(b'() "/" "Archives/2023"')
+    original = server.list
+
+    def reject_missing_year(*args):
+        if args:
+            raise imaplib.IMAP4.error("LIST command error: BAD private LIST rejection")
+        return original(*args)
+
+    monkeypatch.setattr(server, "list", reject_missing_year)
+    result = runtime.archive_message("me", ["42", "43"])
+    rows = result["results"]
+
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["failed", "moved"]
+    assert rows[0]["error"]["domain_code"] == "command_rejected"
+    assert rows[0]["error"]["retry"]["replay"] == "safe"
+    assert "private LIST rejection" not in str(result)
+    assert ("MOVE", "43", '"Archives/2023"') in server.writes
+    assert not any(call[0] == "MOVE" and call[1] == "42" for call in server.writes)
+
+
+@pytest.mark.parametrize(
+    "codes, mapped",
+    [
+        ([b"73 42 142"], True),
+        ([None], False),
+        ([b"73 42 142", b"73 42 144"], False),
+    ],
+)
+def test_scalar_archive_uncertainty_includes_reliable_reconciliation_details(
+    monkeypatch, codes, mapped
+):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    original = server.uid
+
+    def interrupt_move(command, *args):
+        if command == "MOVE":
+            server.codes = codes
+            raise imaplib.IMAP4.abort("private connection loss")
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", interrupt_move)
+    with pytest.raises(OperationError) as caught:
+        runtime.archive_message("me", "42")
+
+    error = caught.value
+    assert error.domain_code == "connection_failed"
+    assert error.replay == "unknown"
+    assert error.details["destination_folder"] == "Archives/2022"
+    if mapped:
+        assert error.details["destination_message_id"] == "142"
+        assert error.details["destination_uid_validity"] == "73"
+    else:
+        assert "destination_message_id" not in error.details
+        assert "destination_uid_validity" not in error.details
+
+
+def test_scalar_archive_preserves_stripped_uid_spelling(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+
+    result = runtime.archive_message("me", " 00042 ")
+
+    assert result["message_id"] == "00042"
+    assert [call[1] for call in server.writes if call[0] == "MOVE"] == ["42"]
+
+
+@pytest.mark.parametrize("with_mapping", [True, False])
+@pytest.mark.parametrize("interruption", ["disconnect", "response_limit"])
+def test_interrupted_archive_move_preserves_only_current_copyuid(
+    monkeypatch, with_mapping, interruption
+):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata.extend(
+        [
+            b'2 (UID 44 INTERNALDATE "12-Dec-2022 00:00:00 +0000")',
+            b'3 (UID 43 INTERNALDATE "12-Dec-2023 00:00:00 +0000")',
+        ]
+    )
+    server.rows.extend([b'() "/" "Archives/2022"', b'() "/" "Archives/2023"'])
+    original = server.uid
+
+    def interrupt(command_name, *args):
+        if command_name == "MOVE" and args[0] == "42,44":
+            server.codes = [b"73 42,44 142,144"] if with_mapping else [None]
+            if interruption == "response_limit":
+                server._response_limit_exceeded = True
+                raise OperationError(
+                    "upstream_protocol_error",
+                    "IMAP server response exceeds the configured upstream limit.",
+                    plugin="imap",
+                    domain_code="response_too_large",
+                    details={"max_response_bytes": 1024},
+                    transient="no",
+                    replay="unknown",
+                )
+            raise imaplib.IMAP4.abort("private connection loss")
+        return original(command_name, *args)
+
+    monkeypatch.setattr(server, "uid", interrupt)
+    result = runtime.archive_message("me", ["42", "44", "43"])
+    rows = result["results"]
+
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == [
+        "uncertain",
+        "uncertain",
+        "unattempted",
+    ]
+    if with_mapping:
+        assert [row["destination_message_id"] for row in rows[:2]] == ["142", "144"]
+        assert [row["destination_uid_validity"] for row in rows[:2]] == ["73", "73"]
+    else:
+        assert all("destination_message_id" not in row for row in rows)
+    assert rows[0]["error"]["domain_code"] == (
+        "response_too_large"
+        if interruption == "response_limit"
+        else "connection_failed"
+    )
+    assert rows[2]["error"]["retry"]["replay"] == "safe"
+    assert not any(call[0] in ("STORE", "EXPUNGE") for call in server.writes)
+    assert not any(call[0] == "MOVE" and call[1] == "43" for call in server.writes)
+    assert result["replay"] == "unsafe"
+
+
+def test_initial_archive_interruptions_return_ordered_unattempted_rows(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    server.metadata.append(b'2 (UID 43 INTERNALDATE "12-Dec-2022 00:00:00 +0000")')
+
+    def disconnected(*args):
+        raise ConnectionResetError("private connection loss")
+
+    monkeypatch.setattr(server, "list", disconnected)
+    result = runtime.archive_message("me", ["42", "43"])
+    rows = result["results"]
+
+    assert isinstance(rows, list)
+    assert [row["message_id"] for row in rows] == ["42", "43"]
+    assert [row["status"] for row in rows] == ["unattempted", "unattempted"]
+    assert [row["destination_folder"] for row in rows] == [
+        "Archives/2022",
+        "Archives/2022",
+    ]
+    assert all(row["error"]["retry"]["replay"] == "safe" for row in rows)
+    assert result["replay"] == "safe"
+    with pytest.raises(OperationError) as caught:
+        runtime.archive_message("me", "42")
+    assert caught.value.replay == "safe"
+    assert not server.writes
+
+
+def test_literal_archive_keeps_known_destination_on_initial_interruption(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch, "Saved")
+    original = server.select
+
+    def disconnected(name, readonly):
+        if name == '"INBOX"':
+            raise ConnectionResetError("private connection loss")
+        return original(name, readonly)
+
+    monkeypatch.setattr(server, "select", disconnected)
+    result = runtime.archive_message("me", ["42", "43"])
+    rows = result["results"]
+
+    assert isinstance(rows, list)
+    assert [row["status"] for row in rows] == ["unattempted", "unattempted"]
+    assert [row["destination_folder"] for row in rows] == ["Saved", "Saved"]
+    assert result["replay"] == "safe"
+    assert not server.writes
+
+
+def test_initial_archive_metadata_disconnect_returns_ordered_rows(monkeypatch):
+    runtime, server, _, _ = runtime_for(monkeypatch)
+    original = server.uid
+
+    def disconnected(command, *args):
+        if command == "FETCH" and args[1] == "(UID ENVELOPE INTERNALDATE)":
+            raise ConnectionResetError("private connection loss")
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", disconnected)
+    result = runtime.archive_message("me", ["42", "43"])
+    rows = result["results"]
+
+    assert isinstance(rows, list)
+    assert [row["message_id"] for row in rows] == ["42", "43"]
+    assert [row["status"] for row in rows] == ["unattempted", "unattempted"]
+    assert all(row["destination_folder"] is None for row in rows)
+    assert all(row["error"]["retry"]["replay"] == "safe" for row in rows)
+    assert result["replay"] == "safe"
+    assert not server.writes

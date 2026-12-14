@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 import re
+from typing import Literal
 
-from arbiter_server.errors import OperationError, PluginPolicyError
+from arbiter_server.errors import (
+    OperationError,
+    PluginPolicyError,
+    PluginValidationError,
+)
 
 from .config import IMAPConfig, IMAPFolderKind
 from .fetch import Value
@@ -17,6 +22,7 @@ from .policy import IMAPPolicyResolver
 from .wire import validate_imap_string
 
 YEAR = "{year}"
+MAX_ARCHIVE_UIDS = 500
 
 
 def active_archive(config: IMAPConfig) -> str | None:
@@ -85,10 +91,13 @@ class ArchiveTarget:
     def yearly(self) -> bool:
         return YEAR in self.template
 
-    def destination(self, attributes: Mapping[bytes, Value]) -> str:
+    def derive_name(self, attributes: Mapping[bytes, Value]) -> str:
         name = self.template
         if self.yearly:
             name = name.replace(YEAR, archive_year(attributes))
+        return name
+
+    def check_destination(self, name: str) -> None:
         folder = self.resolver.resolve_folder(name)
         if not folder.access.allowed:
             raise PluginPolicyError(
@@ -100,7 +109,6 @@ class ArchiveTarget:
             raise unavailable("The destination is no longer marked ACTIVE_ARCHIVE.")
         if name == self.source or name.upper() == self.source.upper() == "INBOX":
             raise unavailable("The message is already in the archive destination.")
-        return name
 
     def exists(self, name: str, mailboxes: list[IMAPMailbox]) -> bool:
         existing = next((box for box in mailboxes if box.name == name), None)
@@ -130,3 +138,92 @@ class ArchiveTarget:
             or YEAR not in self.template.rsplit(delimiter, 1)[-1]
         ):
             raise unavailable("Yearly archiving requires an existing parent folder.")
+
+
+def archive_uids(message_id: str | list[str]) -> list[str]:
+    values = message_id if isinstance(message_id, list) else [message_id]
+    if not values:
+        raise PluginValidationError("imap", "Archive requires at least one UID")
+    if len(values) > MAX_ARCHIVE_UIDS:
+        raise PluginValidationError(
+            "imap", f"Archive accepts at most {MAX_ARCHIVE_UIDS} UIDs per call"
+        )
+    uids = []
+    for value in values:
+        if not isinstance(value, str):
+            raise PluginValidationError("imap", "Archive UIDs must be strings")
+        validate_imap_string(value, argument="message_id")
+        uid = value.strip().lstrip("0")
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", uid) or int(uid) > 4294967295:
+            raise PluginValidationError("imap", "Invalid archive message UID")
+        uids.append(uid)
+    if len(set(uids)) != len(uids):
+        raise PluginValidationError("imap", "Archive UIDs must be distinct")
+    return uids
+
+
+@dataclass
+class ArchiveItem:
+    uid: str
+    destination: str | None = None
+    status: Literal["unattempted", "missing", "failed", "uncertain", "moved"] = (
+        "unattempted"
+    )
+    destination_uid: str | None = None
+    validity: str | None = None
+    managed: bool = False
+    error: OperationError | None = None
+
+    def result(self) -> dict[str, object]:
+        row: dict[str, object] = {
+            "message_id": self.uid,
+            "destination_folder": self.destination,
+            "status": self.status,
+            "managed": self.managed,
+            "undo_available": False,  # No unarchive operation yet (#147).
+        }
+        if self.destination_uid:
+            row.update(
+                destination_message_id=self.destination_uid,
+                destination_uid_validity=self.validity,
+            )
+        if self.error:
+            row.update(self.error.to_dict())
+        return row
+
+
+def _copy_uids(raw: bytes, limit: int) -> list[str]:
+    # COPYUID pairs in wire order. Bound expansion by the number requested.
+    result: list[str] = []
+    for part in raw.split(b",", limit):
+        match = re.fullmatch(rb"([1-9][0-9]{0,9})(?::([1-9][0-9]{0,9}))?", part)
+        if not match:
+            raise ValueError
+        first, last = sorted((int(match[1]), int(match[2] or match[1])))
+        if last > 4294967295 or last - first >= limit - len(result):
+            raise ValueError
+        result.extend(str(uid) for uid in range(first, last + 1))
+    if len(set(result)) != len(result):
+        raise ValueError
+    return result
+
+
+def copy_uid_mapping(
+    values: Sequence[object], requested: Sequence[str]
+) -> dict[str, tuple[str, str]]:
+    """Only a single, unambiguous COPYUID can authorize destination writes."""
+    if len(values) != 1 or not isinstance(values[0], bytes):
+        return {}
+    match = re.fullmatch(rb"([1-9][0-9]{0,9}) ([0-9,:]+) ([0-9,:]+)", values[0])
+    if not match or int(match[1]) > 4294967295:
+        return {}
+    try:
+        sources = _copy_uids(match[2], len(requested))
+        destinations = _copy_uids(match[3], len(requested))
+    except ValueError:
+        return {}
+    if len(sources) != len(destinations) or not set(sources).issubset(requested):
+        return {}
+    return {
+        src: (dst, match[1].decode("ascii")) for src, dst in zip(sources, destinations)
+    }

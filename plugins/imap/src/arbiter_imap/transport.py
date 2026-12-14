@@ -60,6 +60,19 @@ class _BoundedLiteralMixin:
         stream = getattr(self, "_file", None)
         return stream if stream is not None else getattr(self, "file")
 
+    def _match(self, cre: Any, data: bytes) -> bool:
+        response_code = getattr(imaplib, "Response_code", None)
+        if cre is response_code and data.startswith(b"["):
+            closing = data.find(b"]")
+            if closing >= 0:
+                code = data[1:closing]
+                name = code.partition(b" ")[0]
+                if name.upper() in {b"COPYUID", b"UIDVALIDITY", b"PERMANENTFLAGS"}:
+                    # imaplib recognizes uppercase codes and greedily captures
+                    # through later brackets in response text.
+                    data = b"[" + name.upper() + code[len(name) :] + b"]"
+        return super()._match(cre, data)  # type: ignore[misc]
+
     def _close_for_limit(self, error: Exception) -> NoReturn:
         self._response_limit_exceeded = True
         try:
