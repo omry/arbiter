@@ -3,7 +3,10 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import errno
 import json
+import os
+from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -13,7 +16,12 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from arbiter_server.artifacts import ArtifactConsumed, ArtifactNotFound, ArtifactStore
+from arbiter_server.artifacts import (
+    ArtifactConsumed,
+    ArtifactError,
+    ArtifactNotFound,
+    ArtifactStore,
+)
 from arbiter_server.errors import OperationError
 
 
@@ -567,17 +575,18 @@ except OperationError as exc:
 else:
     print('created', flush=True)
 """
-    processes = [
-        subprocess.Popen(
-            [sys.executable, "-c", script, str(tmp_path), quota],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for _ in range(2)
-    ]
+    processes = []
     try:
+        for _ in range(2):
+            processes.append(
+                subprocess.Popen(
+                    [sys.executable, "-c", script, str(tmp_path), quota],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
         for process in processes:
             assert process.stdout is not None
             assert process.stdout.readline().strip() == "ready"
@@ -808,3 +817,372 @@ def test_artifact_store_purges_expired_artifact(tmp_path) -> None:
 
     assert store.purge_expired() == 1
     assert not metadata_path.exists()
+
+
+def test_read_once_returns_verified_immutable_bytes_across_plugins(tmp_path):
+    store = ArtifactStore(root=tmp_path, base_url="http://localhost/_arbiter/artifacts")
+    artifact = _create_for_quota(store, plugin="imap", content=b"literal bytes")
+    result = store.for_plugin("whatsapp").read_once(
+        artifact.id, artifact.url, allowed_content_types={"text/plain"}, max_bytes=13
+    )
+    assert result.content == b"literal bytes"
+    assert result.filename is None
+    assert result.size == 13 and result.sha256 == artifact.sha256
+    assert not hasattr(result, "path")
+    assert "literal bytes" not in repr(result)
+    nonce = parse_qs(urlparse(artifact.url).query)["nonce"][0]
+    with pytest.raises(ArtifactConsumed):
+        store.open_once(artifact.id, nonce)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda d: (d.id, d.url.replace("localhost", "foreign.invalid")),
+        lambda d: (d.id, d.url + "&nonce=second"),
+        lambda d: (d.id, d.url + "&other=x"),
+        lambda d: (d.id, d.url + "#fragment"),
+        lambda d: (d.id, d.url.replace("http://", "http://user@")),
+        lambda d: (d.id + "x", d.url),
+        lambda d: ("../" + d.id, d.url),
+        lambda d: (d.id, d.url.replace(d.id, "%252e%252e")),
+        lambda d: (d.id, d.url.replace(d.id, "%2f" + d.id)),
+        lambda d: (d.id, d.url.replace("nonce=", "nonce=wrong")),
+        lambda d: (d.id, "/tmp/payload"),
+        lambda d: (d.id, d.url + "\n"),
+    ],
+)
+def test_read_once_rejects_foreign_or_malformed_capability_without_consumption(
+    tmp_path, change
+):
+    store = ArtifactStore(root=tmp_path, base_url="http://localhost/artifacts")
+    artifact = _create_for_quota(store)
+    with pytest.raises(ArtifactNotFound):
+        store.read_once(
+            *change(artifact), allowed_content_types={"text/plain"}, max_bytes=10000
+        )
+    assert (
+        store.read_once(
+            artifact.id,
+            artifact.url,
+            allowed_content_types={"text/plain"},
+            max_bytes=10000,
+        ).size
+        == 10000
+    )
+
+
+@pytest.mark.parametrize(
+    "fault", ["size", "type", "digest", "length", "payload", "symlink", "access"]
+)
+def test_read_once_preclaim_and_access_faults_return_no_bytes_or_consumption(
+    tmp_path, monkeypatch, fault
+):
+    store = ArtifactStore(
+        root=tmp_path / "root", base_url="https://localhost/artifacts"
+    )
+    artifact = _create_for_quota(store, content=b"original")
+    folder = tmp_path / "root" / "imap" / "artifacts" / artifact.id
+    payload = folder / "payload"
+    original = store._record_access
+    types, limit = {"text/plain"}, 8
+    if fault == "size":
+        limit = 7
+    elif fault == "type":
+        types = {"application/pdf"}
+    elif fault == "digest":
+        payload.write_bytes(b"modified")
+    elif fault == "length":
+        payload.write_bytes(b"too long to admit")
+    elif fault == "payload":
+        payload.unlink()
+    elif fault == "symlink":
+        outside = tmp_path / "outside"
+        outside.write_bytes(b"original")
+        payload.unlink()
+        try:
+            payload.symlink_to(outside)
+        except OSError:
+            pytest.skip("symlinks unavailable on this platform")
+    else:
+
+        def fail(*args, **kwargs):
+            raise OSError("synthetic access publication fault")
+
+        monkeypatch.setattr(store, "_record_access", fail)
+    with pytest.raises(Exception) as caught:
+        store.read_once(
+            artifact.id, artifact.url, allowed_content_types=types, max_bytes=limit
+        )
+    assert isinstance(caught.value, (OperationError, ArtifactNotFound, OSError))
+    assert not (folder / "consumed").exists()
+    assert not json.loads((folder / "metadata.json").read_text())["consumed"]
+    monkeypatch.setattr(store, "_record_access", original)
+    payload.unlink(missing_ok=True)
+    payload.write_bytes(b"original")
+    assert (
+        store.read_once(
+            artifact.id, artifact.url, allowed_content_types={"text/plain"}, max_bytes=8
+        ).content
+        == b"original"
+    )
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO required")
+def test_read_once_rejects_fifo_without_blocking_the_store(tmp_path):
+    store = ArtifactStore(root=tmp_path, base_url="http://localhost/artifacts")
+    artifact = _create_for_quota(store, content=b"original")
+    payload = tmp_path / "imap" / "artifacts" / artifact.id / "payload"
+    payload.unlink()
+    os.mkfifo(payload, 0o600)
+    script = """
+import sys
+from pathlib import Path
+from arbiter_server.artifacts import ArtifactStore, ArtifactNotFound
+root, aid, url = sys.argv[1:]
+store = ArtifactStore(root=Path(root), base_url="http://localhost/artifacts")
+try:
+    store.read_once(aid, url, allowed_content_types={"text/plain"}, max_bytes=8)
+except ArtifactNotFound:
+    store.purge_expired()
+    print("rejected")
+else:
+    raise AssertionError("FIFO admitted")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), artifact.id, artifact.url],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "rejected"
+    assert not (payload.parent / "consumed").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions required")
+def test_read_once_claim_needs_no_fallible_permission_change(tmp_path, monkeypatch):
+    store = ArtifactStore(root=tmp_path, base_url="http://localhost/artifacts")
+    artifact = _create_for_quota(store, content=b"original")
+    chmod = os.chmod
+
+    def fail_after_claim(path, *args, **kwargs):
+        if str(path).endswith("/consumed"):
+            raise OSError("permission change after claim")
+        return chmod(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", fail_after_claim)
+    assert (
+        store.read_once(
+            artifact.id, artifact.url, allowed_content_types={"text/plain"}, max_bytes=8
+        ).content
+        == b"original"
+    )
+    marker = tmp_path / "imap" / "artifacts" / artifact.id / "consumed"
+    assert stat.S_IMODE(marker.stat().st_mode) == 0o600
+    with pytest.raises(ArtifactConsumed):
+        store.read_once(
+            artifact.id, artifact.url, allowed_content_types={"text/plain"}, max_bytes=8
+        )
+
+
+@pytest.mark.parametrize("reader", ["read_once", "open_once"])
+def test_unconfirmed_claim_rollback_keeps_capability_unavailable(
+    tmp_path, monkeypatch, reader
+):
+    store = ArtifactStore(root=tmp_path, base_url="http://localhost/_arbiter/artifacts")
+    artifact = _create_for_quota(store, content=b"original")
+    artifact_id, nonce = _artifact_id_and_nonce(artifact.url)
+
+    def fail_record(*args, **kwargs):
+        raise OSError("synthetic publication failure")
+
+    unlink = Path.unlink
+
+    def fail_rollback(path, *args, **kwargs):
+        if path.name == "consumed" and path.parent.name == artifact_id:
+            raise OSError("synthetic rollback failure")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(store, "_record_access", fail_record)
+    monkeypatch.setattr(Path, "unlink", fail_rollback)
+    with pytest.raises(ArtifactConsumed):
+        if reader == "read_once":
+            store.read_once(
+                artifact_id,
+                artifact.url,
+                allowed_content_types={"text/plain"},
+                max_bytes=8,
+            )
+        else:
+            store.open_once(artifact_id, nonce)
+    assert (tmp_path / "imap" / "artifacts" / artifact_id / "consumed").is_file()
+    with pytest.raises(ArtifactConsumed):
+        store.open_once(artifact_id, nonce)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX nonblocking lock probe required")
+def test_read_once_holds_shared_lock_through_payload_verification(
+    tmp_path, monkeypatch
+):
+    import arbiter_server.artifacts as artifacts
+
+    store = ArtifactStore(root=tmp_path, base_url="http://localhost/artifacts")
+    data = b"locked payload"
+    artifact = _create_for_quota(store, content=data)
+    entered, release = threading.Event(), threading.Event()
+    sha256 = artifacts.hashlib.sha256
+
+    def pause_verification(value=b"", *args, **kwargs):
+        if value == data:
+            entered.set()
+            assert release.wait(10)
+        return sha256(value, *args, **kwargs)
+
+    monkeypatch.setattr(artifacts.hashlib, "sha256", pause_verification)
+    probe = """
+import fcntl, sys
+with open(sys.argv[1], "rb") as handle:
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("locked")
+    else:
+        print("available")
+"""
+
+    def probe_lock():
+        return subprocess.run(
+            [sys.executable, "-c", probe, str(tmp_path / ".artifact-storage.lock")],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        ).stdout.strip()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(
+            store.read_once,
+            artifact.id,
+            artifact.url,
+            allowed_content_types={"text/plain"},
+            max_bytes=len(data),
+        )
+        try:
+            assert entered.wait(5)
+            assert probe_lock() == "locked"
+        finally:
+            release.set()
+        assert result.result(timeout=5).content == data
+    assert probe_lock() == "available"
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_read_once_retains_expiry_and_consumption_after_restart(
+    tmp_path, monkeypatch, expired
+):
+    now = [1700000000.0]
+    monkeypatch.setattr("arbiter_server.artifacts.time.time", lambda: now[0])
+    store = ArtifactStore(root=tmp_path, base_url="http://localhost/artifacts")
+    artifact = _create_for_quota(store)
+    if expired:
+        now[0] += 601
+    else:
+        store.read_once(
+            artifact.id,
+            artifact.url,
+            allowed_content_types={"text/plain"},
+            max_bytes=10000,
+        )
+    restarted = ArtifactStore(root=tmp_path, base_url="http://localhost/artifacts")
+    with pytest.raises(ArtifactError):
+        restarted.read_once(
+            artifact.id,
+            artifact.url,
+            allowed_content_types={"text/plain"},
+            max_bytes=10000,
+        )
+
+
+def test_process_race_read_once_http_claim_and_cleanup(tmp_path):
+    # Exercise the three actual store entry points in independent interpreters.
+    # HTTP uses open_once. A claim returns a path by the existing HTTP contract;
+    # the new plugin reader must return bytes while retaining the same lock.
+    store = ArtifactStore(root=tmp_path, base_url="http://localhost/artifacts")
+    artifact = _create_for_quota(store, content=b"one winner")
+    script = """
+import json,sys,time
+from pathlib import Path
+from urllib.parse import parse_qs,urlparse
+from arbiter_server.artifacts import ArtifactStore,ArtifactError
+root,aid,url,mode=sys.argv[1:]
+root=Path(root)
+store=ArtifactStore(root=root,base_url="http://localhost/artifacts")
+(root/(mode+".ready")).touch()
+while not (root/"go").exists(): time.sleep(.001)
+try:
+ if mode=="cleanup":
+  store.purge_expired(); result="cleanup"
+ elif mode=="http":
+  nonce=parse_qs(urlparse(url).query)["nonce"][0]
+  result=store.open_once(aid,nonce).path.read_bytes().decode()
+ else:
+  result=store.for_plugin("whatsapp").read_once(aid,url,allowed_content_types={"text/plain"},max_bytes=10).content.decode()
+except ArtifactError: result="unavailable"
+print(json.dumps(result))
+"""
+    processes = []
+    try:
+        for mode in ("plugin", "http", "cleanup"):
+            processes.append(
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        script,
+                        str(tmp_path),
+                        artifact.id,
+                        artifact.url,
+                        mode,
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+        deadline = time.monotonic() + 15
+        while len(list(tmp_path.glob("*.ready"))) != 3:
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+        (tmp_path / "go").touch()
+        results = []
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=15)
+            assert process.returncode == 0, stderr
+            results.append(json.loads(stdout))
+        assert results.count("one winner") == 1
+        assert sorted(results) == ["cleanup", "one winner", "unavailable"]
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+
+def test_read_once_preserves_filename_metadata_without_printing_it(tmp_path):
+    store = ArtifactStore(root=tmp_path, base_url="http://localhost/artifacts")
+    artifact = store.create(
+        plugin="imap",
+        content=b"x",
+        filename="filename-canary.pdf",
+        content_type="application/pdf",
+        source={},
+    )
+    result = store.for_plugin("whatsapp").read_once(
+        artifact.id,
+        artifact.url,
+        allowed_content_types={"application/pdf"},
+        max_bytes=1,
+    )
+    assert result.filename == "filename-canary.pdf"
+    assert "filename-canary" not in repr(result)
