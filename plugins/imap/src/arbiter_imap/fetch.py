@@ -42,8 +42,10 @@ def fetch_attributes_by_uid(
     uids: Sequence[str],
     *,
     required_attribute: bytes | tuple[bytes, ...] | None = None,
+    allow_missing: bool = False,
+    invalid_uids: set[str] | None = None,
 ) -> dict[str, dict[bytes, Value]]:
-    """Parse a batch once, requiring exactly one requested response per UID."""
+    """Parse once, optionally recording requested UIDs with invalid metadata."""
     requested = {uid.lstrip("0"): uid for uid in uids}
     root: list[Value] = []
     wanted = (
@@ -94,31 +96,59 @@ def fetch_attributes_by_uid(
             raise ValueError("Invalid FETCH string")
         if literal is not None:
             stack[-1].append(literal)
+        elif len(stack) != 1:
+            raise ValueError("Incomplete FETCH response")
     if len(stack) != 1 or len(root) % 2:
         raise ValueError("Incomplete FETCH response")
     matches: dict[str, dict[bytes, Value]] = {}
+    incomplete: set[str] = set()
     for index in range(0, len(root), 2):
         sequence, attributes = root[index : index + 2]
         if not isinstance(sequence, bytes) or not sequence.isdigit():
             raise ValueError("Invalid FETCH sequence")
-        if not isinstance(attributes, list) or len(attributes) % 2:
+        if not isinstance(attributes, list):
+            raise ValueError("Invalid FETCH attributes")
+        if len(attributes) % 2:
             raise ValueError("Invalid FETCH attributes")
         decoded: dict[bytes, Value] = {}
         for offset in range(0, len(attributes), 2):
             name, value = attributes[offset : offset + 2]
-            if not isinstance(name, bytes) or name.upper() in decoded:
+            if not isinstance(name, bytes):
+                raise ValueError("Invalid FETCH attribute")
+            normalized_name = name.upper()
+            if normalized_name in decoded:
                 raise ValueError("Invalid or duplicate FETCH attribute")
-            decoded[name.upper()] = value
+            decoded[normalized_name] = value
         response_uid = decoded.get(b"UID")
-        if isinstance(response_uid, bytes) and response_uid.isdigit():
-            uid = requested.get(response_uid.decode("ascii").lstrip("0"))
-            if uid is not None:
-                # Unsolicited FLAGS updates are not requested metadata/body data.
-                if wanted is None or any(name in decoded for name in wanted):
-                    if uid in matches:
+        if not isinstance(response_uid, bytes) or not response_uid.isdigit():
+            # Only unsolicited updates may omit UID. Requested data without a
+            # usable UID cannot be attributed, so it must not read as absence.
+            carried = decoded.keys() - {b"FLAGS", b"MODSEQ"}
+            if wanted is not None:
+                carried &= set(wanted)
+            if invalid_uids is not None and (b"UID" in decoded or carried):
+                raise ValueError("Cannot attribute invalid FETCH row")
+            continue
+        uid = requested.get(response_uid.decode("ascii").lstrip("0"))
+        if uid is not None:
+            # Unsolicited FLAGS updates are not requested metadata/body data.
+            if wanted is None or any(name in decoded for name in wanted):
+                if invalid_uids is not None and uid in invalid_uids:
+                    continue
+                if uid in matches:
+                    if wanted == (b"UID",):
+                        continue
+                    if invalid_uids is None:
                         raise ValueError("FETCH returned duplicate requested data")
-                    matches[uid] = decoded
-    if matches.keys() != set(uids):
+                    matches.pop(uid)
+                    invalid_uids.add(uid)
+                    continue
+                matches[uid] = decoded
+            elif invalid_uids is not None:
+                incomplete.add(uid)
+    if invalid_uids is not None:
+        invalid_uids.update(incomplete - matches.keys())
+    if not allow_missing and matches.keys() != set(uids):
         raise ValueError("FETCH did not return exactly one response per requested UID")
     return matches
 

@@ -353,18 +353,22 @@ def test_scope_and_permissions(drafts):
     assert "arbiter-managed" not in server.writes[0][2]
 
 
-def test_reserved_marker(drafts):
+@pytest.mark.parametrize(
+    "marker", ["Arbiter-Managed", "Arbiter-Archived", "Arbiter-Deleted"]
+)
+def test_reserved_marker(drafts, marker):
     runtime, server, policy, cfg = drafts
     with pytest.raises(OperationError):
-        runtime.update_message_flags(
-            "me", "42", folder="Drafts", add_flags=["Arbiter-Managed"]
-        )
+        runtime.update_message_flags("me", "42", folder="Drafts", add_flags=[marker])
     with pytest.raises(OperationError):
         runtime.append_message(
-            account="me", message=MESSAGE, folder="Drafts", flags=["ARBITER-MANAGED"]
+            account="me", message=MESSAGE, folder="Drafts", flags=[marker.upper()]
         )
     assert not server.writes
-    policy.operation_defaults.user_flags["Arbiter-Managed"] = IMAPFlagMode.read_write
+    with pytest.raises(OperationError):
+        runtime.update_message_flags("me", "42", folder="Drafts", remove_flags=[marker])
+    assert not server.writes
+    policy.operation_defaults.user_flags[marker] = IMAPFlagMode.read_write
     with pytest.raises(ValueError, match="reserved"):
         IMAPRuntime({"me": cfg}, {"bot": policy})
 

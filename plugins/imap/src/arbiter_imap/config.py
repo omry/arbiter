@@ -17,6 +17,8 @@ class MailTlsMode(str, Enum):
 
 
 MANAGED_DRAFT_FLAG = "arbiter-managed"
+ARCHIVED_FLAG = "arbiter-archived"
+RESERVED_FLAGS = {MANAGED_DRAFT_FLAG, ARCHIVED_FLAG, "arbiter-deleted"}
 
 
 class IMAPFlagMode(str, Enum):

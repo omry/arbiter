@@ -16,7 +16,17 @@ import pytest
 
 from arbiter_server.errors import OperationError
 from arbiter_imap.client import IMAPClient, IMAPOperationError
-from arbiter_imap.config import IMAPConfig, MailTlsMode
+from arbiter_imap.archive import ArchiveTarget
+from arbiter_imap.policy import IMAPPolicyResolver
+from arbiter_imap.config import (
+    IMAPAccessPolicyConfig,
+    IMAPConfig,
+    IMAPFolderAccessConfig,
+    IMAPFolderAccessRuleConfig,
+    IMAPFolderConfig,
+    IMAPFolderKind,
+    MailTlsMode,
+)
 
 
 def _message_bytes(uid: str) -> bytes:
@@ -165,6 +175,7 @@ class _LocalIMAPServerRunner:
         self.search_literals: list[bytes] = []
         self.search_tails: list[bytes] = []
         self.charset_rejection: str | None = None
+        self.close_after_response = False
         self.login_ok = login_ok
         self.search_ok = search_ok
         self.support_move = support_move
@@ -262,6 +273,13 @@ class _LocalIMAPServerRunner:
                 continue
             response = self._response(tag, command, rest)
             connection.sendall(response)
+            if self.close_after_response:
+                self.close_after_response = False
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
             if command == "LOGOUT":
                 return
 
@@ -1836,3 +1854,686 @@ def test_managed_replacement_over_imap(imap_server_factory, monkeypatch):
         "UID FETCH 42 (UID FLAGS)",
         'UID MOVE 42 "Trash"',
     ]
+
+
+def test_archive_batch_over_imap(imap_server_factory, monkeypatch):
+    original = _LocalIMAPServerRunner._response
+    inbox = {"40": set(), "41": {r"\Seen"}, "42": set(), "43": {r"\Deleted"}}
+    archive: dict[str, set[str]] = {}
+
+    def respond(self, tag, command, rest):
+        if command == "LIST":
+            return (f'* LIST () "/" "Archive.2026"\r\n{tag} OK listed\r\n').encode()
+        if command == "SELECT":
+            return b"* OK [PERMANENTFLAGS (\\Seen \\*)] permanent\r\n" + original(
+                self, tag, command, rest
+            )
+        if command != "UID":
+            return original(self, tag, command, rest)
+        action, uid_set, *args = rest.split()
+        ids = uid_set.split(",")
+        done = f"{tag} OK done\r\n"
+        if action == "FETCH":
+            if rest.endswith("(UID FLAGS)"):
+                rows = [f"UID {uid} FLAGS ({' '.join(archive[uid])})" for uid in ids]
+            else:
+                rows = [
+                    f'UID {uid} INTERNALDATE "12-Mar-2026 00:00:00 +0000"'
+                    for uid in ids
+                    if uid in inbox
+                ]
+            return (
+                "".join(f"* {i} FETCH ({row})\r\n" for i, row in enumerate(rows, 1))
+                + done
+            ).encode()
+        if action == "MOVE":
+            for uid in ids:
+                archive[str(int(uid) + 50)] = inbox[uid].copy()
+                del inbox[uid]
+            code = "[COPYUID 1 40,42 90,92]"
+            return f"* OK {code} moved\r\n".encode() + done.encode()
+        if action == "STORE":
+            flag = args[-1].strip("()")
+            for uid in ids:
+                (inbox if uid in inbox else archive)[uid].add(flag)
+        if action == "EXPUNGE":
+            for uid in ids:
+                if r"\Deleted" in inbox[uid]:
+                    del inbox[uid]
+        return done.encode()
+
+    monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
+    server = imap_server_factory(
+        support_move=True, selectable_mailboxes={"INBOX", "Archive.2026"}
+    )
+    template = "Archive.{year}"
+    resolver = IMAPPolicyResolver(
+        folder_metadata={
+            template: IMAPFolderConfig(kind=IMAPFolderKind.ACTIVE_ARCHIVE)
+        },
+        policy=IMAPAccessPolicyConfig(
+            folder_access=IMAPFolderAccessConfig(
+                rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+            )
+        ),
+    )
+    items = _client(server).archive_message(
+        target=ArchiveTarget("INBOX", template, resolver), uids=["40", "42"]
+    )
+    assert all(item.managed and item.status == "moved" for item in items)
+    assert inbox == {"41": {r"\Seen"}, "43": {r"\Deleted"}}
+    assert archive == {"90": {"arbiter-archived"}, "92": {"arbiter-archived"}}
+    commands = [line.split(" ", 1)[1] for line in server.commands]
+    assert sum(c.startswith("LOGIN ") for c in commands) == 1
+    assert sum(c.startswith("LIST ") for c in commands) == 1
+    assert [c for c in commands if c.startswith(("SELECT ", "UID "))] == [
+        'SELECT "INBOX"',
+        "UID FETCH 40,42 (UID ENVELOPE INTERNALDATE)",
+        'UID MOVE 40,42 "Archive.2026"',
+        'SELECT "Archive.2026"',
+        "UID STORE 90,92 +FLAGS.SILENT (arbiter-archived)",
+        "UID FETCH 90,92 (UID FLAGS)",
+    ]
+
+
+@pytest.mark.parametrize("rejection", ["NO", "BAD"])
+def test_archive_rejected_hierarchy_list_keeps_next_year_independent(
+    imap_server_factory, monkeypatch, rejection
+):
+    original = _LocalIMAPServerRunner._response
+
+    def respond(self, tag, command, rest):
+        if command == "LIST":
+            if rest == '"Archive.2022" ""':
+                return (
+                    b'* LIST () "." ""\r\n'
+                    + f"{tag} {rejection} private LIST rejection\r\n".encode()
+                )
+            if rest == '"Archive.2023" ""':
+                return b'* LIST () "." ""\r\n' + f"{tag} OK listed\r\n".encode()
+            return b'* LIST (\\Noselect \\HasChildren) "." "Archive"\r\n' + (
+                f"{tag} OK listed\r\n".encode()
+            )
+        if command == "CREATE":
+            mailbox = self._mailbox_name(rest)
+            self.selectable_mailboxes.add(mailbox)
+            return f"{tag} OK created\r\n".encode()
+        if command == "UID":
+            action, uid_set, *args = rest.split()
+            if action == "FETCH" and args == ["(UID", "ENVELOPE", "INTERNALDATE)"]:
+                rows: list[str] = []
+                for index, uid in enumerate(uid_set.split(","), 1):
+                    year = "2022" if uid == "40" else "2023"
+                    rows.append(
+                        f"* {index} FETCH (UID {uid} ENVELOPE "
+                        f'("3 Mar {year} 12:00:00 +0000" NIL NIL NIL NIL NIL NIL NIL NIL NIL) '
+                        f'INTERNALDATE "03-Mar-{year} 12:00:00 +0000")\r\n'
+                    )
+                return "".join(rows).encode() + f"{tag} OK fetched\r\n".encode()
+            if action == "MOVE":
+                destination_uid = str(int(uid_set) + 100)
+                return (
+                    f"* OK [COPYUID 1 {uid_set} {destination_uid}] moved\r\n"
+                    f"{tag} OK moved\r\n"
+                ).encode()
+        return original(self, tag, command, rest)
+
+    monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
+    server = imap_server_factory(
+        support_move=True,
+        selectable_mailboxes={"INBOX", "Archive"},
+    )
+    resolver = IMAPPolicyResolver(
+        folder_metadata={
+            "Archive.{year}": IMAPFolderConfig(kind=IMAPFolderKind.ACTIVE_ARCHIVE)
+        },
+        policy=IMAPAccessPolicyConfig(
+            folder_access=IMAPFolderAccessConfig(
+                rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+            )
+        ),
+    )
+
+    items = _client(server).archive_message(
+        target=ArchiveTarget("INBOX", "Archive.{year}", resolver), uids=["40", "42"]
+    )
+
+    assert [item.status for item in items] == ["failed", "moved"]
+    commands = [line.split(" ", 1)[1] for line in server.commands]
+    assert f'LIST "Archive.2022" ""' in commands
+    assert f'LIST "Archive.2023" ""' in commands
+    assert not any(command.startswith('CREATE "Archive.2022"') for command in commands)
+    assert 'CREATE "Archive.2023"' in commands
+    assert 'UID MOVE 42 "Archive.2023"' in commands
+
+
+@pytest.mark.parametrize("list_rejection", ["NO", "BAD"])
+def test_archive_rejected_concurrent_create_list_keeps_next_year_independent(
+    imap_server_factory, monkeypatch, list_rejection
+):
+    original = _LocalIMAPServerRunner._response
+    ordinary_list_calls = 0
+
+    def respond(self, tag, command, rest):
+        nonlocal ordinary_list_calls
+        if command == "LIST":
+            if rest == '"Archive.2022" ""':
+                return b'* LIST () "." ""\r\n' + f"{tag} OK listed\r\n".encode()
+            if rest == '"Archive.2023" ""':
+                return b'* LIST () "." ""\r\n' + f"{tag} OK listed\r\n".encode()
+            ordinary_list_calls += 1
+            if ordinary_list_calls == 1:
+                return b'* LIST (\\Noselect \\HasChildren) "." "Archive"\r\n' + (
+                    f"{tag} OK listed\r\n".encode()
+                )
+            return (
+                b'* LIST () "." "Archive.2022"\r\n'
+                + f"{tag} {list_rejection} private LIST rejection\r\n".encode()
+            )
+        if command == "CREATE":
+            mailbox = self._mailbox_name(rest)
+            if mailbox == "Archive.2022":
+                return f"{tag} NO [ALREADYEXISTS] created concurrently\r\n".encode()
+            self.selectable_mailboxes.add(mailbox)
+            return f"{tag} OK created\r\n".encode()
+        if command == "UID":
+            action, uid_set, *args = rest.split()
+            if action == "FETCH" and args == ["(UID", "ENVELOPE", "INTERNALDATE)"]:
+                rows: list[str] = []
+                for index, uid in enumerate(uid_set.split(","), 1):
+                    year = "2022" if uid == "40" else "2023"
+                    rows.append(
+                        f"* {index} FETCH (UID {uid} ENVELOPE "
+                        f'("3 Mar {year} 12:00:00 +0000" NIL NIL NIL NIL NIL NIL NIL NIL NIL) '
+                        f'INTERNALDATE "03-Mar-{year} 12:00:00 +0000")\r\n'
+                    )
+                return "".join(rows).encode() + f"{tag} OK fetched\r\n".encode()
+            if action == "MOVE":
+                destination_uid = str(int(uid_set) + 100)
+                return (
+                    f"* OK [COPYUID 1 {uid_set} {destination_uid}] moved\r\n"
+                    f"{tag} OK moved\r\n"
+                ).encode()
+        return original(self, tag, command, rest)
+
+    monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
+    server = imap_server_factory(
+        support_move=True,
+        selectable_mailboxes={"INBOX", "Archive"},
+    )
+    resolver = IMAPPolicyResolver(
+        folder_metadata={
+            "Archive.{year}": IMAPFolderConfig(kind=IMAPFolderKind.ACTIVE_ARCHIVE)
+        },
+        policy=IMAPAccessPolicyConfig(
+            folder_access=IMAPFolderAccessConfig(
+                rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+            )
+        ),
+    )
+
+    items = _client(server).archive_message(
+        target=ArchiveTarget("INBOX", "Archive.{year}", resolver), uids=["40", "42"]
+    )
+
+    assert [item.status for item in items] == ["failed", "moved"]
+    assert ordinary_list_calls == 2
+    commands = [line.split(" ", 1)[1] for line in server.commands]
+    assert 'CREATE "Archive.2022"' in commands
+    assert 'CREATE "Archive.2023"' in commands
+    assert not any(command.startswith("UID MOVE 40 ") for command in commands)
+    assert 'UID MOVE 42 "Archive.2023"' in commands
+
+
+def test_archive_without_native_move_rejects_before_create_over_uidplus_wire(
+    imap_server_factory, monkeypatch
+):
+    original = _LocalIMAPServerRunner._response
+
+    def respond(self, tag, command, rest):
+        if command == "CAPABILITY":
+            return (
+                b"* CAPABILITY IMAP4rev1 UIDPLUS\r\n"
+                + f"{tag} OK CAPABILITY completed\r\n".encode()
+            )
+        if command == "LIST":
+            return (f'* LIST () "/" "Archive"\r\n{tag} OK listed\r\n').encode()
+        if command == "UID":
+            action, uid_set, *args = rest.split()
+            if action == "FETCH" and args == ["(UID", "ENVELOPE", "INTERNALDATE)"]:
+                return (
+                    f"* 1 FETCH (UID {uid_set} ENVELOPE ".encode()
+                    + b'("3 Mar 2026 12:00:00 +0000" NIL NIL NIL NIL NIL NIL NIL NIL NIL) '
+                    + b'INTERNALDATE "03-Mar-2026 12:00:00 +0000")\r\n'
+                    + f"{tag} OK FETCH completed\r\n".encode()
+                )
+        return original(self, tag, command, rest)
+
+    monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
+    server = imap_server_factory(
+        support_move=False, selectable_mailboxes={"INBOX", "Archive"}
+    )
+    template = "Archive/{year}"
+    resolver = IMAPPolicyResolver(
+        folder_metadata={
+            template: IMAPFolderConfig(kind=IMAPFolderKind.ACTIVE_ARCHIVE)
+        },
+        policy=IMAPAccessPolicyConfig(
+            folder_access=IMAPFolderAccessConfig(
+                rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+            )
+        ),
+    )
+
+    items = _client(server).archive_message(
+        target=ArchiveTarget("INBOX", template, resolver), uids=["40"]
+    )
+
+    assert [item.status for item in items] == ["failed"]
+    assert items[0].error is not None
+    assert items[0].error.domain_code == "archive_unavailable"
+    commands = [line.split(" ", 1)[1] for line in server.commands]
+    assert not any(
+        command.startswith(
+            ("CREATE ", "UID MOVE ", "UID COPY ", "UID STORE ", "UID EXPUNGE ")
+        )
+        for command in commands
+    )
+
+
+def test_archive_uses_rev2_capability_after_compatible_connection(
+    imap_server_factory, monkeypatch
+):
+    original = _LocalIMAPServerRunner._response
+
+    def respond(self, tag, command, rest):
+        if command == "CAPABILITY":
+            return (
+                b"* CAPABILITY IMAP4rev1 IMAP4rev2 MOVE\r\n"
+                + f"{tag} OK CAPABILITY completed\r\n".encode()
+            )
+        if command == "LIST":
+            return b'* LIST () "/" "Archive.2026"\r\n' + f"{tag} OK listed\r\n".encode()
+        if command == "UID":
+            action, uid_set, *args = rest.split()
+            if action == "FETCH" and args == ["(UID", "ENVELOPE", "INTERNALDATE)"]:
+                rows: list[str] = []
+                for index, uid in enumerate(uid_set.split(","), 1):
+                    rows.append(
+                        f"* {index} FETCH (UID {uid} ENVELOPE "
+                        '("3 Mar 2026 12:00:00 +0000" NIL NIL NIL NIL NIL NIL NIL NIL NIL) '
+                        'INTERNALDATE "03-Mar-2026 12:00:00 +0000")\r\n'
+                    )
+                return "".join(rows).encode() + f"{tag} OK FETCH completed\r\n".encode()
+            if action == "MOVE":
+                return f"* OK [COPYUID 1 {uid_set} 90,92] moved\r\n{tag} OK MOVE completed\r\n".encode()
+        return original(self, tag, command, rest)
+
+    monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
+    server = imap_server_factory(
+        support_move=True,
+        selectable_mailboxes={"INBOX", "Archive.2026"},
+    )
+    resolver = IMAPPolicyResolver(
+        folder_metadata={
+            "Archive.{year}": IMAPFolderConfig(kind=IMAPFolderKind.ACTIVE_ARCHIVE)
+        },
+        policy=IMAPAccessPolicyConfig(
+            folder_access=IMAPFolderAccessConfig(
+                rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+            )
+        ),
+    )
+
+    items = _client(server).archive_message(
+        target=ArchiveTarget("INBOX", "Archive.{year}", resolver),
+        uids=["40", "42"],
+    )
+
+    assert [item.status for item in items] == ["moved", "moved"]
+    commands = [line.split(" ", 1)[1] for line in server.commands]
+    assert "CAPABILITY" in commands
+    assert [command for command in commands if command.startswith("UID MOVE ")] == [
+        'UID MOVE 40,42 "Archive.2026"'
+    ]
+
+
+@pytest.mark.parametrize("mode", ["conflict", "trailing", "lowercase"])
+def test_archive_copyuid_capture_handles_case_and_brackets(
+    imap_server_factory, monkeypatch, mode
+):
+    original = _LocalIMAPServerRunner._response
+
+    def respond(self, tag, command, rest):
+        if command == "LIST":
+            return f'* LIST () "/" "Saved"\r\n{tag} OK listed\r\n'.encode()
+        if command == "SELECT":
+            return b"* OK [PERMANENTFLAGS (\\Seen \\*)] permanent\r\n" + original(
+                self, tag, command, rest
+            )
+        if command == "UID":
+            if rest == "FETCH 42 (UID)":
+                return f"* 1 FETCH (UID 42)\r\n{tag} OK fetched\r\n".encode()
+            if rest.startswith("MOVE 42 "):
+                if mode == "conflict":
+                    return (
+                        b"* OK [COPYUID 1 42 142] moved\r\n"
+                        + f"{tag} OK [copyuid 1 42 144] moved\r\n".encode()
+                    )
+                code = "COPYUID" if mode == "trailing" else "copyuid"
+                detail = " [extra]" if mode == "trailing" else ""
+                return (
+                    f"* OK [{code} 1 42 142] moved{detail}\r\n" f"{tag} OK moved\r\n"
+                ).encode()
+            if rest == "STORE 142 +FLAGS.SILENT (arbiter-archived)":
+                return f"{tag} OK stored\r\n".encode()
+            if rest == "FETCH 142 (UID FLAGS)":
+                return (
+                    f"* 1 FETCH (UID 142 FLAGS (arbiter-archived))\r\n"
+                    f"{tag} OK fetched\r\n"
+                ).encode()
+        return original(self, tag, command, rest)
+
+    monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
+    server = imap_server_factory(
+        support_move=True, selectable_mailboxes={"INBOX", "Saved"}
+    )
+    resolver = IMAPPolicyResolver(
+        folder_metadata={"Saved": IMAPFolderConfig(kind=IMAPFolderKind.ACTIVE_ARCHIVE)},
+        policy=IMAPAccessPolicyConfig(
+            folder_access=IMAPFolderAccessConfig(
+                rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+            )
+        ),
+    )
+
+    items = _client(server).archive_message(
+        target=ArchiveTarget("INBOX", "Saved", resolver), uids=["42"]
+    )
+
+    commands = [line.split(" ", 1)[1] for line in server.commands]
+    if mode == "conflict":
+        assert items[0].status == "uncertain"
+        assert items[0].destination_uid is None
+        assert not any(command.startswith("UID STORE ") for command in commands)
+    else:
+        assert items[0].status == "moved"
+        assert items[0].destination_uid == "142"
+        assert items[0].managed
+        assert "UID STORE 142 +FLAGS.SILENT (arbiter-archived)" in commands
+
+
+@pytest.mark.parametrize(
+    "mode, expected_managed",
+    [("lowercase_and_brackets", True), ("mixed_validity_conflict", False)],
+)
+def test_archive_selection_response_codes_handle_case_and_brackets(
+    imap_server_factory, monkeypatch, mode, expected_managed
+):
+    original = _LocalIMAPServerRunner._response
+
+    def respond(self, tag, command, rest):
+        if command == "LIST":
+            return f'* LIST () "/" "Saved"\r\n{tag} OK listed\r\n'.encode()
+        if command == "SELECT" and self._mailbox_name(rest) == "Saved":
+            if mode == "mixed_validity_conflict":
+                validity = (
+                    b"* OK [uIdVaLiDiTy 98] conflicting\r\n"
+                    b"* OK [UIDVALIDITY 73] valid\r\n"
+                )
+                permanent = b"* OK [PERMANENTFLAGS (\\Seen \\*)] supported\r\n"
+            else:
+                validity = b"* OK [uIdVaLiDiTy 73] UIDs valid\r\n"
+                permanent = (
+                    b"* OK [pErMaNeNtFlAgS (\\Seen \\*)] supported [details]\r\n"
+                )
+            return (
+                b"* 1 EXISTS\r\n"
+                + validity
+                + permanent
+                + f"{tag} OK [READ-WRITE] SELECT completed\r\n".encode()
+            )
+        if command != "UID":
+            return original(self, tag, command, rest)
+        if rest == "FETCH 42 (UID)":
+            return f"* 1 FETCH (UID 42)\r\n{tag} OK fetched\r\n".encode()
+        if rest.startswith("MOVE 42 "):
+            return (
+                b"* OK [COPYUID 73 42 142] moved\r\n" + f"{tag} OK moved\r\n".encode()
+            )
+        if rest == "STORE 142 +FLAGS.SILENT (arbiter-archived)":
+            return f"{tag} OK stored\r\n".encode()
+        if rest == "FETCH 142 (UID FLAGS)":
+            return (
+                f"* 1 FETCH (UID 142 FLAGS (arbiter-archived))\r\n"
+                f"{tag} OK fetched\r\n"
+            ).encode()
+        return original(self, tag, command, rest)
+
+    monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
+    server = imap_server_factory(
+        support_move=True, selectable_mailboxes={"INBOX", "Saved"}
+    )
+    resolver = IMAPPolicyResolver(
+        folder_metadata={"Saved": IMAPFolderConfig(kind=IMAPFolderKind.ACTIVE_ARCHIVE)},
+        policy=IMAPAccessPolicyConfig(
+            folder_access=IMAPFolderAccessConfig(
+                rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+            )
+        ),
+    )
+
+    (item,) = _client(server).archive_message(
+        target=ArchiveTarget("INBOX", "Saved", resolver), uids=["42"]
+    )
+
+    commands = [line.split(" ", 1)[1] for line in server.commands]
+    stores = [command for command in commands if command.startswith("UID STORE ")]
+    marker_fetches = [
+        command for command in commands if command == "UID FETCH 142 (UID FLAGS)"
+    ]
+    assert item.status == "moved" and item.destination_uid == "142"
+    assert item.managed is expected_managed
+    assert len(stores) == int(expected_managed)
+    assert len(marker_fetches) == int(expected_managed)
+
+
+def test_archive_keeps_copyuid_received_before_connection_drop(
+    imap_server_factory, monkeypatch
+):
+    original = _LocalIMAPServerRunner._response
+
+    def respond(self, tag, command, rest):
+        if command == "LIST":
+            return (
+                b'* LIST () "/" "Archive.2026"\r\n'
+                b'* LIST () "/" "Archive.2023"\r\n' + f"{tag} OK listed\r\n".encode()
+            )
+        if command == "UID":
+            action, uid_set, *args = rest.split()
+            if action == "FETCH" and args == ["(UID", "ENVELOPE", "INTERNALDATE)"]:
+                rows: list[str] = []
+                for index, uid in enumerate(uid_set.split(","), 1):
+                    year = "2023" if uid == "43" else "2026"
+                    rows.append(
+                        f"* {index} FETCH (UID {uid} ENVELOPE "
+                        f'("3 Mar {year} 12:00:00 +0000" NIL NIL NIL NIL NIL NIL NIL NIL NIL) '
+                        f'INTERNALDATE "03-Mar-{year} 12:00:00 +0000")\r\n'
+                    )
+                return "".join(rows).encode() + f"{tag} OK FETCH completed\r\n".encode()
+            if action == "MOVE" and uid_set == "40,42":
+                self.close_after_response = True
+                return b"* OK [COPYUID 73 40,42 90,92] moved\r\n"
+        return original(self, tag, command, rest)
+
+    monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
+    server = imap_server_factory(
+        support_move=True,
+        selectable_mailboxes={"INBOX", "Archive.2026", "Archive.2023"},
+    )
+    resolver = IMAPPolicyResolver(
+        folder_metadata={
+            "Archive.{year}": IMAPFolderConfig(kind=IMAPFolderKind.ACTIVE_ARCHIVE)
+        },
+        policy=IMAPAccessPolicyConfig(
+            folder_access=IMAPFolderAccessConfig(
+                rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+            )
+        ),
+    )
+
+    items = _client(server).archive_message(
+        target=ArchiveTarget("INBOX", "Archive.{year}", resolver),
+        uids=["40", "42", "43"],
+    )
+
+    assert [item.status for item in items] == ["uncertain", "uncertain", "unattempted"]
+    assert [(item.destination_uid, item.validity) for item in items[:2]] == [
+        ("90", "73"),
+        ("92", "73"),
+    ]
+    assert items[2].error is not None and items[2].error.replay == "safe"
+    commands = [line.split(" ", 1)[1] for line in server.commands]
+    assert 'UID MOVE 40,42 "Archive.2026"' in commands
+    assert not any(command.startswith("UID MOVE 43 ") for command in commands)
+    assert not any(
+        command.startswith(("UID STORE ", "UID EXPUNGE ")) for command in commands
+    )
+
+
+@pytest.mark.parametrize("uids", [("42",), ("40", "42")])
+def test_move_only_archive_over_imap_uses_one_move_per_uid(
+    imap_server_factory, monkeypatch, uids
+):
+    original = _LocalIMAPServerRunner._response
+
+    def respond(self, tag, command, rest):
+        if command == "CAPABILITY":
+            return (
+                b"* CAPABILITY IMAP4rev1 MOVE\r\n"
+                + f"{tag} OK CAPABILITY completed\r\n".encode()
+            )
+        if command == "LIST":
+            return b'* LIST () "/" "Archive.2026"\r\n' + f"{tag} OK listed\r\n".encode()
+        if command == "SELECT":
+            return b"* OK [PERMANENTFLAGS (\\Seen \\*)] permanent\r\n" + original(
+                self, tag, command, rest
+            )
+        if command != "UID":
+            return original(self, tag, command, rest)
+        action, uid_set, *args = rest.split()
+        if action == "FETCH" and args == ["(UID", "ENVELOPE", "INTERNALDATE)"]:
+            rows: list[str] = []
+            for index, uid in enumerate(uid_set.split(","), 1):
+                rows.append(
+                    f"* {index} FETCH (UID {uid} ENVELOPE "
+                    '("3 Mar 2026 12:00:00 +0000" NIL NIL NIL NIL NIL NIL NIL NIL NIL) '
+                    'INTERNALDATE "03-Mar-2026 12:00:00 +0000")\r\n'
+                )
+            return "".join(rows).encode() + f"{tag} OK FETCH completed\r\n".encode()
+        if action == "MOVE":
+            return f"{tag} OK MOVE completed\r\n".encode()
+        return original(self, tag, command, rest)
+
+    monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
+    server = imap_server_factory(
+        support_move=True,
+        selectable_mailboxes={"INBOX", "Archive.2026"},
+    )
+    resolver = IMAPPolicyResolver(
+        folder_metadata={
+            "Archive.{year}": IMAPFolderConfig(kind=IMAPFolderKind.ACTIVE_ARCHIVE)
+        },
+        policy=IMAPAccessPolicyConfig(
+            folder_access=IMAPFolderAccessConfig(
+                rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+            )
+        ),
+    )
+
+    items = _client(server).archive_message(
+        target=ArchiveTarget("INBOX", "Archive.{year}", resolver), uids=list(uids)
+    )
+
+    assert [item.status for item in items] == ["moved"] * len(uids)
+    assert all(item.destination_uid is None and item.validity is None for item in items)
+    assert all(item.managed is False for item in items)
+    commands = [line.split(" ", 1)[1] for line in server.commands]
+    assert "CAPABILITY" in commands
+    assert sum(command.startswith("LOGIN ") for command in commands) == 1
+    assert [command for command in commands if command.startswith("UID MOVE ")] == [
+        f'UID MOVE {uid} "Archive.2026"' for uid in uids
+    ]
+    assert not any(
+        command.startswith(("UID COPY ", "UID STORE ", "UID EXPUNGE "))
+        for command in commands
+    )
+    assert 'SELECT "Archive.2026"' not in commands
+
+
+def test_archive_readonly_destination_logs_out_cleanly(
+    imap_server_factory, monkeypatch
+):
+    original_response = _LocalIMAPServerRunner._response
+
+    def respond(self, tag, command, rest):
+        if command == "LIST":
+            return b'* LIST () "/" "Archive.2026"\r\n' + f"{tag} OK listed\r\n".encode()
+        if command == "SELECT" and self._mailbox_name(rest) == "Archive.2026":
+            return (
+                b"* 1 EXISTS\r\n"
+                b"* OK [UIDVALIDITY 1] UIDs valid\r\n"
+                b"* OK [PERMANENTFLAGS (\\Seen \\*)] permanent\r\n"
+                + f"{tag} OK [READ-ONLY] SELECT completed\r\n".encode()
+            )
+        if command == "UID":
+            action, uid_set, *args = rest.split()
+            if action == "FETCH" and args == ["(UID", "ENVELOPE", "INTERNALDATE)"]:
+                return (
+                    f"* 1 FETCH (UID {uid_set} ENVELOPE ".encode()
+                    + b'("3 Mar 2026 12:00:00 +0000" NIL NIL NIL NIL NIL NIL NIL NIL NIL) '
+                    + b'INTERNALDATE "03-Mar-2026 12:00:00 +0000")\r\n'
+                    + f"{tag} OK FETCH completed\r\n".encode()
+                )
+            if action == "MOVE":
+                return (
+                    b"* OK [COPYUID 1 42 142] moved\r\n"
+                    + f"{tag} OK MOVE completed\r\n".encode()
+                )
+        return original_response(self, tag, command, rest)
+
+    monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
+    original_shutdown = imaplib.IMAP4.shutdown
+    shutdowns: list[imaplib.IMAP4] = []
+
+    def track_shutdown(server):
+        shutdowns.append(server)
+        original_shutdown(server)
+
+    monkeypatch.setattr(imaplib.IMAP4, "shutdown", track_shutdown)
+    server = imap_server_factory(
+        support_move=True,
+        selectable_mailboxes={"INBOX", "Archive.2026"},
+    )
+    resolver = IMAPPolicyResolver(
+        folder_metadata={
+            "Archive.{year}": IMAPFolderConfig(kind=IMAPFolderKind.ACTIVE_ARCHIVE)
+        },
+        policy=IMAPAccessPolicyConfig(
+            folder_access=IMAPFolderAccessConfig(
+                rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+            )
+        ),
+    )
+
+    items = _client(server).archive_message(
+        target=ArchiveTarget("INBOX", "Archive.{year}", resolver), uids=["42"]
+    )
+
+    assert len(items) == 1
+    assert items[0].status == "moved" and items[0].managed is False
+    commands = [line.split(" ", 1)[1] for line in server.commands]
+    assert 'SELECT "Archive.2026"' in commands
+    assert commands[-1] == "LOGOUT"
+    assert len(shutdowns) == 1
+    assert shutdowns[0].sock.fileno() == -1

@@ -80,7 +80,8 @@ LIST response fails explicitly instead of returning a partial folder inventory.
 
 ## Archiving
 
-Use `imap:archive_message` with a source message UID. Omit `folder` to use
+Use `imap:archive_message` with one UID or a nonempty list of distinct UID
+strings from the same account and folder. Omit `folder` to use
 the account default. Arbiter selects the [configured destination](./configure#archive-destination).
 Callers cannot supply a year or a destination.
 
@@ -92,17 +93,61 @@ arbiter op run imap:archive_message --args '{
 }'
 ```
 
+For example, UID `42` from 2024 and UIDs `50` and `53` from 2026 can share
+one call. With the template `Archives.{year}`, Arbiter groups them into one
+move to `Archives.2024` and one move to `Archives.2026`.
+
+```bash
+arbiter op run imap:archive_message --args '{
+  "account": "bot",
+  "folder": "INBOX",
+  "message_id": ["42", "50", "53"]
+}'
+```
+
+Arbiter rejects empty lists, duplicate UIDs and UID ranges before connecting.
+It accepts at most 500 UIDs per request. An empty list never means all mail.
+The operation uses one session, reads metadata without marking messages read
+and transfers only selected UIDs. It sends one metadata FETCH for the request.
+When UID mapping is supported, it sends one grouped MOVE per destination.
+MOVE-only servers receive one MOVE per UID. If an IMAP server has lower
+command or response limits, submit smaller batches. Arbiter does not split
+requests automatically.
+
+For an admitted list, an interruption during upstream setup before any UID is
+attempted returns one `unattempted` result per UID in request order with
+`replay: safe`. Invalid input and policy denial remain top-level errors.
+
+After a connection succeeds, archiving requires native UID MOVE support. A
+server qualifies when it advertises `MOVE` or `IMAP4rev2`. UIDPLUS alone is
+insufficient. Without either capability, Arbiter rejects the archive before
+creating a yearly folder or writing to either mailbox.
+
+When a server advertises MOVE without UIDPLUS or IMAP4rev2, Arbiter sends one
+UID MOVE per message. When it advertises MOVE with UIDPLUS, or it advertises
+IMAP4rev2, Arbiter groups UID MOVE commands and uses COPYUID mappings. Without
+COPYUID, Arbiter omits both destination identifiers and leaves `managed: false`.
+Python's `imaplib` currently requires IMAP4rev1 or IMAP4 in the initial
+capabilities, so an IMAP4rev2-only server cannot reach this routing.
+
+Archiving never uses UID COPY followed by source deletion as a fallback. A
+MOVE rejection does not trigger another transfer command for those UIDs.
+Arbiter can continue independent groups while the session remains usable. A
+failed MOVE can leave a newly created year folder empty. Reconcile both folders
+before retrying rejected or interrupted UIDs.
+
 For yearly archives, Arbiter reads the message's `Date` from the IMAP envelope
 and uses the calendar year in the Arbiter server's local time zone. If the
 date is absent or invalid, it uses IMAP `INTERNALDATE`. If neither date is
-usable, the operation fails. Archiving a 2024 message in 2026 still selects
-the 2024 folder.
+usable, that message fails and other messages can still move. Archiving a
+2024 message in 2026 still selects the 2024 folder.
 
 The source needs `archive: allow`. Check `operations.archive` on the source
 folder and the account's `ACTIVE_ARCHIVE` entry. An offline `arbiter op check`
 can verify the source policy and configuration. For a yearly destination,
 `destination_policy_pending: true` means Arbiter must read the message date
-before it can check access to the exact folder.
+before it can check access to the exact folder. The preview reports
+`message_count` and leaves `marker_verification_pending` true until execution.
 
 Only an authorized archive operation can create a missing yearly destination.
 The year must be in the final folder component and any parent must already
@@ -110,9 +155,58 @@ exist. Literal destinations must exist. Denied access, an unavailable
 destination, or a rejected creation leaves the source message in place.
 Archive permission grants neither general folder creation nor arbitrary moves.
 
-Success returns `ok`, `account`, `source_folder`, `destination_folder`, and the
-original `message_id`. The UID belongs to the source folder. Creation and
-moving are separate IMAP commands, so a failed move can leave an empty folder.
+### Reading archive results
+
+A single UID returns the original `message_id` and `destination_folder`
+at the top level. A list returns `results` in request order, even for one
+item. Both forms include `account`, `source_folder` and `ok`. A batch has
+`ok: true` only when every move is confirmed. Check each item's `status`.
+
+A scalar request that ends uncertain raises a structured operation error. Its
+`details` include the resolved `destination_folder`. They include
+`destination_message_id` and `destination_uid_validity` only when one reliable
+COPYUID mapping is available. Follow the error's replay guidance.
+
+| Status | What to do |
+| --- | --- |
+| `moved` | The move completed. Do not submit this item again. |
+| `missing` | The UID was absent from the source or disappeared before transfer. Refresh the source listing. |
+| `failed` | Check the error and correct the cause before retrying that UID. |
+| `unattempted` | The session stopped before this move. Recheck the source before retrying. |
+| `uncertain` | Inspect both folders. The server may have completed the move. |
+
+When `replay` is `unsafe`, never repeat the whole batch. Reconcile individual
+UIDs first. A missing or ambiguous IMAP `COPYUID` response on a UIDPLUS or
+IMAP4rev2 path leaves the outcome uncertain, even when the server accepted the
+command. If the connection drops after the server sends a valid `COPYUID`, the
+result retains those destination identifiers while reporting `uncertain`.
+Arbiter omits identifiers when the mapping is missing or ambiguous. A returned
+pair records the historical COPYUID response, even if the destination's
+current UIDVALIDITY differs. Before using `destination_message_id`, compare
+`destination_uid_validity` with the destination's current UIDVALIDITY. If they
+differ, treat the pair as reconciliation evidence only.
+On MOVE-only servers, an `OK` UID MOVE yields `moved`, but without COPYUID
+Arbiter cannot prove that the source UID did not vanish before the server
+processed the command. On grouped MOVE paths, an accepted command with a
+missing or ambiguous COPYUID leaves the item `uncertain` and unmarked.
+
+A tagged metadata rejection fails the selected UIDs because metadata is fetched
+together. A tagged yearly destination setup rejection fails only that
+destination. Arbiter continues independent destination groups while the
+session remains usable. A transport interruption stops later transfers.
+
+The source UID is valid only in the source folder. Use
+`destination_message_id` and `destination_uid_validity` together in the
+destination when returned. An uncertain status stays uncertain even when
+Arbiter retained a mapping.
+
+Arbiter tries to add the shared plaintext keyword `arbiter-archived` to
+confirmed destinations with unambiguous mappings. It checks UIDVALIDITY and
+persistent keyword support first. Only a verified marker gives `managed: true`. A move can
+succeed with `managed: false`. Do not repeat the move to retry marking.
+Other IMAP clients can copy or forge this keyword. Arbiter currently records
+no original-folder annotation and provides no unarchive operation
+(`undo_available: false`).
 
 ## Search and List Performance
 

@@ -6,6 +6,7 @@ import pytest
 
 from arbiter_server.artifacts import ArtifactDescriptor, PluginArtifactStore
 from arbiter_server.app import ArbiterApp
+from arbiter_imap.archive import ArchiveItem
 from arbiter_imap.config import (
     IMAPAccessPolicyConfig,
     IMAPConfig,
@@ -241,7 +242,7 @@ class FakeIMAPClient:
             self.messages[offset : offset + limit], len(self.messages), True
         )
 
-    def archive_message(self, *, target: object, uid: str) -> str:
+    def archive_message(self, *, target: object, uids: list[str]) -> list[ArchiveItem]:
         raise AssertionError("archive_message should not be called")
 
     def move_message(
@@ -657,6 +658,16 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
                 "account": "personal",
                 "message_id": "42",
                 "folder": None,
+            },
+        ),
+        (
+            "archive_message",
+            {"account": "personal", "message_id": ["42", "53"], "folder": "INBOX"},
+            {
+                "operation": "archive_message",
+                "account": "personal",
+                "message_id": ["42", "53"],
+                "folder": "INBOX",
             },
         ),
         (

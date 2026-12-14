@@ -14,13 +14,20 @@ import quopri
 import ssl
 from typing import Any, cast
 
-from .archive import ArchiveTarget
+from .archive import (
+    ArchiveItem,
+    ArchiveTarget,
+    archive_uids,
+    copy_uid_mapping,
+    unavailable,
+)
 from .drafts import appended_uid, draft_flags, draft_support, is_managed
 from .policy import IMAPPolicyResolver, resolve_folder_metadata
 from .doctor import folder_findings, parent_problem
 from .config import (
     IMAPConfig,
     IMAPFolderKind,
+    ARCHIVED_FLAG,
     MANAGED_DRAFT_FLAG,
     IMAPSystemFlag,
     MailTlsMode,
@@ -134,6 +141,19 @@ class IMAPOperationError(OperationError, RuntimeError):
         self.args = (diagnostic,)
 
 
+def _command_with_bad_status(
+    command: str, call: Any, *args: Any
+) -> tuple[str, list[Any]]:
+    try:
+        return call(*args)
+    except imaplib.IMAP4.error as exc:
+        if isinstance(exc, imaplib.IMAP4.abort) or not str(exc).startswith(
+            f"{command} command error: BAD "
+        ):
+            raise
+        return "BAD", [str(exc)]
+
+
 class IMAPClient:
     def __init__(self, config: IMAPConfig) -> None:
         validate_imap_limits(config.limits)
@@ -163,11 +183,16 @@ class IMAPClient:
         self, server: imaplib.IMAP4, *, hierarchy_for: str | None = None
     ) -> list[IMAPMailbox]:
         if hierarchy_for is None:
-            status, data = server.list()
+            status, data = _command_with_bad_status("LIST", server.list)
         else:
             # LIST with an empty pattern returns the reference's hierarchy
             # delimiter and root, which can be the empty string (RFC 3501 §6.3.8).
-            status, data = server.list(self._quote_mailbox(hierarchy_for), '""')
+            status, data = _command_with_bad_status(
+                "LIST", server.list, self._quote_mailbox(hierarchy_for), '""'
+            )
+        if status.upper() in {"NO", "BAD"}:
+            # imaplib retains untagged LIST rows after a rejected command.
+            server.response("LIST")
         self._expect_ok(status, data, "list folders")
         try:
             return parse_list_mailboxes(
@@ -372,54 +397,363 @@ class IMAPClient:
                 window.pagination_supported,
             )
 
-    def archive_message(self, *, target: ArchiveTarget, uid: str) -> str:
-        self._validate_uid(uid)
-        with self._session() as server:
-            self._select_folder(server, target.source, readonly=False)
-            # Confirm the source UID before creating anything. Keep the same
-            # selection through MOVE so the UID stays scoped to this mailbox.
-            fields = "(UID ENVELOPE INTERNALDATE)" if target.yearly else "(UID)"
-            with metadata_literal_guard(server):
-                status, data = server.uid("FETCH", uid, fields)
-            self._expect_ok(status, data, "fetch archive metadata")
-            if not data or data == [None]:
-                raise PluginValidationError(
-                    "imap",
-                    "Message does not exist",
-                    code="not_found",
-                    domain_code="message_not_found",
-                )
+    def archive_message(
+        self, *, target: ArchiveTarget, uids: list[str]
+    ) -> list[ArchiveItem]:
+        values = archive_uids(uids)
+        destination = None
+        if not target.yearly:
+            destination = target.derive_name({})
+            target.check_destination(destination)
+        items = [ArchiveItem(value, destination=destination) for value in values]
+        groups: dict[str, list[ArchiveItem]] = {}
+        try:
+            with self._session() as server:
+                self._select_folder(server, target.source, readonly=False)
+                try:
+                    self._route_archive(server, target, items, groups)
+                    if not groups:
+                        return items
+                    mailboxes = self._list_folders(server)
+                except OperationError as exc:
+                    if exc.details.get("imap_status") not in {"NO", "BAD"}:
+                        raise
+                    exc.replay = "safe"
+                    for item in items:
+                        if item.status == "unattempted":
+                            item.status, item.error = "failed", exc
+                    return items
+                readonly_error: OperationError | None = None
+                for destination, group in groups.items():
+                    try:
+                        self._ensure_archive(server, target, destination, mailboxes)
+                    except imaplib.IMAP4.readonly:
+                        server.response("READ-ONLY")
+                        readonly_error = unavailable("Archive source is read-only.")
+                        break
+                    except OperationError as exc:
+                        session_closed = getattr(
+                            server, "_response_limit_exceeded", False
+                        ) or exc.domain_code in {
+                            "response_too_large",
+                            "metadata_too_large",
+                        }
+                        tagged_rejection = exc.details.get("imap_status") in {
+                            "NO",
+                            "BAD",
+                        }
+                        if tagged_rejection or session_closed:
+                            exc.replay = "safe"
+                        if tagged_rejection or not session_closed:
+                            for item in group:
+                                item.status, item.error = "failed", exc
+                        if session_closed:
+                            raise
+                        continue
+                    try:
+                        self._transfer_archive(server, destination, group)
+                    except imaplib.IMAP4.readonly:
+                        server.response("READ-ONLY")
+                        readonly_error = unavailable("Archive source is read-only.")
+                        for item in group:
+                            if item.status == "uncertain" and item.error is None:
+                                item.status, item.error = "failed", readonly_error
+                        break
+
+                if readonly_error is not None:
+                    for item in items:
+                        if item.status == "unattempted" and item.error is None:
+                            item.error = readonly_error
+
+                # Keep the source selected through every move. Only then switch
+                # mailboxes to mark mapped destination UIDs, never source UIDs.
+                for destination, group in groups.items():
+                    moved = [item for item in group if item.status == "moved"]
+                    if moved:
+                        self._mark_archived(server, destination, moved)
+        except (OperationError, imaplib.IMAP4.error, OSError, ValueError) as exc:
+            # A broken session stops further writes. Keep earlier confirmations
+            # even if marking or LOGOUT lost the connection.
+            if all(item.status == "unattempted" for item in items):
+                if isinstance(exc, OperationError):
+                    exc.replay = "safe"
+                    error = exc
+                else:
+                    error = imap_operation_error(exc, replay="safe")
+                for item in items:
+                    item.error = error
+                return items
+            error = (
+                exc
+                if isinstance(exc, OperationError)
+                else imap_operation_error(exc, replay="safe")
+            )
+            uncertain_error = (
+                exc
+                if isinstance(exc, OperationError)
+                else imap_operation_error(exc, replay="unknown")
+            )
+            unattempted_error = OperationError(
+                error.code,
+                error.message,
+                plugin=error.plugin,
+                domain_code=error.domain_code,
+                details=error.details,
+                transient=error.transient,
+                replay="safe",
+            )
+            for item in items:
+                if item.status == "uncertain" and not item.error:
+                    item.error = uncertain_error
+                elif item.status == "unattempted" and not item.error:
+                    item.error = unattempted_error
+        return items
+
+    def _route_archive(
+        self,
+        server: imaplib.IMAP4,
+        target: ArchiveTarget,
+        items: list[ArchiveItem],
+        groups: dict[str, list[ArchiveItem]],
+    ) -> None:
+        uids = [item.uid for item in items]
+        fields = "(UID ENVELOPE INTERNALDATE)" if target.yearly else "(UID)"
+        with metadata_literal_guard(server):
+            status, data = _command_with_bad_status(
+                "UID", server.uid, "FETCH", ",".join(uids), fields
+            )
+        self._expect_ok(status, data, "fetch archive metadata")
+        invalid_uids: set[str] = set()
+        try:
+            rows = fetch_attributes_by_uid(
+                [] if data == [None] else data,
+                uids,
+                allow_missing=True,
+                invalid_uids=invalid_uids,
+                required_attribute=(
+                    (b"ENVELOPE", b"INTERNALDATE") if target.yearly else b"UID"
+                ),
+            )
+        except ValueError:
+            error = IMAPOperationError("Invalid archive metadata", replay="safe")
+            for item in items:
+                item.status, item.error = "failed", error
+            return
+        invalid_error = IMAPOperationError("Invalid archive metadata", replay="safe")
+        for item in items:
+            if item.uid in invalid_uids:
+                item.status, item.error = "failed", invalid_error
+                continue
+            if item.uid not in rows:
+                item.status = "missing"
+                continue
             try:
-                attributes = fetch_attributes(
-                    data,
-                    uid,
-                    required_attribute=(
-                        (b"ENVELOPE", b"INTERNALDATE") if target.yearly else b"UID"
-                    ),
-                )
-            except ValueError as exc:
-                raise IMAPOperationError(
-                    "Invalid archive metadata", replay="safe"
-                ) from exc
-            destination = target.destination(attributes)
-            mailboxes = self._list_folders(server)
-            if not target.exists(destination, mailboxes):
-                roots = self._list_folders(server, hierarchy_for=destination)
-                if len(roots) != 1:
-                    raise IMAPOperationError("Invalid archive hierarchy", replay="safe")
-                target.validate_creation(destination, mailboxes, roots[0].delimiter)
-                status, data = server.create(self._quote_mailbox(destination))
-                # A concurrent archive can create the same year between LIST and CREATE.
-                if not (
-                    status.upper() == "NO"
-                    and data
-                    and isinstance(data[0], bytes)
-                    and data[0].upper().startswith(b"[ALREADYEXISTS]")
-                    and target.exists(destination, self._list_folders(server))
-                ):
+                name = target.derive_name(rows[item.uid])
+                item.destination = name
+                target.check_destination(name)
+            except OperationError as exc:
+                item.status, item.error = "failed", exc
+                continue
+            groups.setdefault(name, []).append(item)
+
+    def _ensure_archive(
+        self,
+        server: imaplib.IMAP4,
+        target: ArchiveTarget,
+        destination: str,
+        mailboxes: list[IMAPMailbox],
+    ) -> None:
+        if not {"MOVE", "IMAP4REV2"}.intersection(server.capabilities):
+            raise unavailable("Archive requires native UID MOVE support.")
+        if not target.exists(destination, mailboxes):
+            roots = self._list_folders(server, hierarchy_for=destination)
+            if len(roots) != 1:
+                raise IMAPOperationError("Invalid archive hierarchy", replay="safe")
+            target.validate_creation(destination, mailboxes, roots[0].delimiter)
+            status, data = _command_with_bad_status(
+                "CREATE", server.create, self._quote_mailbox(destination)
+            )
+            # A concurrent archive can create the same year between LIST and CREATE.
+            if not (
+                status.upper() == "NO"
+                and data
+                and isinstance(data[0], bytes)
+                and data[0].upper().startswith(b"[ALREADYEXISTS]")
+                and target.exists(destination, self._list_folders(server))
+            ):
+                try:
                     self._expect_ok(status, data, "create archive folder")
-            self._move_selected(server, uid, destination)
-            return destination
+                except OperationError as exc:
+                    if status.upper() == "BAD":
+                        exc.replay = "safe"
+                    raise
+
+    def _transfer_archive(
+        self,
+        server: imaplib.IMAP4,
+        destination: str,
+        items: list[ArchiveItem],
+    ) -> None:
+        capabilities = set(server.capabilities)
+        if "MOVE" in capabilities and not capabilities.intersection(
+            {"UIDPLUS", "IMAP4REV2"}
+        ):
+            self._transfer_move_only(server, destination, items)
+            return
+        uids = [item.uid for item in items]
+        uid_set = ",".join(uids)
+        quoted = self._quote_mailbox(destination)
+        for item in items:
+            item.status = "uncertain"
+        server.response("COPYUID")
+        try:
+            status, data = self._try_move(server, uid_set, quoted)
+            _, codes = server.response("COPYUID")
+        except (OperationError, imaplib.IMAP4.error, OSError, ValueError):
+            _, interrupted_codes = server.response("COPYUID")
+            mapping = copy_uid_mapping(interrupted_codes, uids)
+            for item in items:
+                if pair := mapping.get(item.uid):
+                    item.destination_uid, item.validity = pair
+            raise
+        mapping = copy_uid_mapping(codes, uids)
+        for item in items:
+            if pair := mapping.get(item.uid):
+                item.destination_uid, item.validity = pair
+        try:
+            self._expect_ok(status, data, "move message")
+        except OperationError as exc:
+            # MOVE can make partial progress even on NO (RFC 6851).
+            normalized_status = status.upper()
+            definite_rejection = codes == [None] and normalized_status == "BAD"
+            if definite_rejection:
+                exc.replay = "safe"
+            for item in items:
+                if definite_rejection:
+                    item.status = "failed"
+                item.error = exc
+            return
+        if not mapping:
+            # Do not guess destination identifiers when MOVE omits COPYUID.
+            error = IMAPOperationError(
+                "Missing or ambiguous archive COPYUID",
+                code="partial_failure",
+                domain_code="archive_mapping_unknown",
+                message="Check both folders before retrying. The server did not identify the archived copies.",
+                replay="unsafe",
+            )
+            for item in items:
+                item.error = error
+            return
+        for item in items:
+            if item.uid not in mapping:
+                # Missing from an otherwise valid response: vanished after FETCH.
+                item.status = "missing"
+            else:
+                item.status = "moved"
+
+    def _transfer_move_only(
+        self, server: imaplib.IMAP4, destination: str, items: list[ArchiveItem]
+    ) -> None:
+        quoted = self._quote_mailbox(destination)
+        for item in items:
+            item.status = "uncertain"
+            status, data = self._try_move(server, item.uid, quoted)
+            try:
+                self._expect_ok(status, data, "move message")
+            except OperationError as exc:
+                if status.upper() == "BAD":
+                    item.status = "failed"
+                    exc.replay = "safe"
+                item.error = exc
+                continue
+            # MOVE without UIDPLUS has no COPYUID mapping. OK confirms the
+            # requested move, but destination identifiers remain unknown.
+            item.status = "moved"
+
+    def _mark_archived(
+        self, server: imaplib.IMAP4, destination: str, moved: list[ArchiveItem]
+    ) -> None:
+        if not any(item.destination_uid for item in moved):
+            return
+        try:
+            self._select_folder(server, destination, readonly=False)
+            validity = self._uid_validity(server)
+            _, permanent = server.response("PERMANENTFLAGS")
+            if len(permanent) != 1 or not isinstance(permanent[0], bytes):
+                return
+            payload = permanent[0]
+            if payload[:1] != b"(" or payload[-1:] != b")":
+                return
+            inner = payload[1:-1]
+            if any(byte < 32 or byte > 126 for byte in inner):
+                return
+            allowed: set[bytes] = set()
+            for flag in inner.split(b" "):
+                if flag == b"\\*":
+                    allowed.add(flag)
+                    continue
+                atom = flag[1:] if flag.startswith(b"\\") else flag
+                if not atom or any(byte in b'(){%*"\\]' for byte in atom):
+                    return
+                allowed.add(flag.lower())
+            if b"\\*" not in allowed and ARCHIVED_FLAG.encode() not in allowed:
+                return
+            by_uid = {
+                item.destination_uid: item
+                for item in moved
+                if item.destination_uid and item.validity == validity
+            }
+            if not by_uid:
+                return
+            uid_set = ",".join(by_uid)
+            status, _ = _command_with_bad_status(
+                "UID",
+                server.uid,
+                "STORE",
+                uid_set,
+                "+FLAGS.SILENT",
+                f"({ARCHIVED_FLAG})",
+            )
+            if status != "OK":
+                return
+            status, data = _command_with_bad_status(
+                "UID", server.uid, "FETCH", uid_set, "(UID FLAGS)"
+            )
+            if status != "OK":
+                return
+            try:
+                rows = fetch_attributes_by_uid(
+                    [] if data == [None] else data,
+                    list(by_uid),
+                    required_attribute=b"FLAGS",
+                    allow_missing=True,
+                    invalid_uids=set(),
+                )
+            except ValueError:
+                return
+            for uid, row in rows.items():
+                flags = row[b"FLAGS"]
+                if isinstance(flags, list) and all(isinstance(f, bytes) for f in flags):
+                    names = {f.lower() for f in flags if isinstance(f, bytes)}
+                    by_uid[uid].managed = (
+                        ARCHIVED_FLAG.encode() in names and b"\\deleted" not in names
+                    )
+        except imaplib.IMAP4.readonly:
+            # readonly subclasses abort, but this accepted selection is local
+            # to the destination whose marker is best effort.
+            server.response("READ-ONLY")
+            return
+        except imaplib.IMAP4.error as exc:
+            if isinstance(exc, imaplib.IMAP4.abort) or not str(exc).startswith(
+                "SELECT command error: BAD "
+            ):
+                raise
+            # imaplib raises tagged BAD SELECT instead of returning its status.
+            return
+        except OperationError:
+            # A marker is best effort. A failed check never undoes the move.
+            return
 
     def move_message(
         self, *, source_folder: str, uid: str, destination_folder: str
@@ -435,25 +769,20 @@ class IMAPClient:
         self, server: imaplib.IMAP4, uid: str, destination_folder: str
     ) -> None:
         quoted_destination = self._quote_mailbox(destination_folder)
-        try:
-            status, data = server.uid(
-                "MOVE",
-                uid,
-                quoted_destination,
-            )
-        except imaplib.IMAP4.error as exc:
-            # imaplib raises for tagged BAD replies instead of returning them.
-            # A transport abort still leaves the write outcome uncertain.
-            diagnostic = str(exc)
-            if isinstance(exc, imaplib.IMAP4.abort) or not diagnostic.startswith(
-                "UID command error: BAD "
-            ):
-                raise
-            status, data = "BAD", [diagnostic]
+        status, data = self._try_move(server, uid, quoted_destination)
         if self._move_status_supports_fallback(status, data):
             self._copy_then_delete(server, uid, destination_folder)
             return
         self._expect_ok(status, data, "move message")
+
+    def _try_move(
+        self, server: imaplib.IMAP4, uid: str, quoted_destination: str
+    ) -> tuple[str, list[Any]]:
+        # imaplib raises for tagged BAD replies instead of returning them. A
+        # transport abort still leaves the write outcome uncertain.
+        return _command_with_bad_status(
+            "UID", server.uid, "MOVE", uid, quoted_destination
+        )
 
     def mark_message_read(self, *, folder: str, uid: str, read: bool) -> None:
         validate_imap_string(folder, argument="folder")

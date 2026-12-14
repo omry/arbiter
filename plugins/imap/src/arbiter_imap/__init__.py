@@ -25,9 +25,15 @@ from arbiter_server.errors import (
 )
 from arbiter_server.version import distribution_version
 
-from .archive import ArchiveTarget, active_archive, unavailable
+from .archive import (
+    ArchiveItem,
+    ArchiveTarget,
+    active_archive,
+    archive_uids,
+    unavailable,
+)
 from .config import (
-    MANAGED_DRAFT_FLAG,
+    RESERVED_FLAGS,
     IMAPAccessPolicyConfig,
     IMAPConfig,
     IMAPFlagMode,
@@ -157,7 +163,9 @@ class IMAPClientProtocol(Protocol):
         gmail_query: str | None = None,
     ) -> IMAPMessagePage: ...
 
-    def archive_message(self, *, target: ArchiveTarget, uid: str) -> str: ...
+    def archive_message(
+        self, *, target: ArchiveTarget, uids: list[str]
+    ) -> list[ArchiveItem]: ...
 
     def move_message(
         self,
@@ -945,11 +953,11 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
     def _prepare_archive(
         self,
         account: str,
-        message_id: str,
+        message_id: str | list[str],
         folder: str | None,
-    ) -> tuple[IMAPConfig, ArchiveTarget, str]:
+    ) -> tuple[IMAPConfig, ArchiveTarget, list[str]]:
         config, source = self._resolve_context("archive_message", account, folder)
-        uid = self._normalize_message_uid(message_id)
+        uids = archive_uids(message_id)
         self._require_decision(
             self._folder_operation_decision(
                 account,
@@ -964,24 +972,53 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             raise unavailable("Archiving requires a configured ACTIVE_ARCHIVE folder.")
         target = ArchiveTarget(source.name, template, self._resolver(config))
         if not target.yearly:
-            target.destination({})
-        return config, target, uid
+            target.check_destination(target.derive_name({}))
+        return config, target, uids
 
     def archive_message(
         self,
         account: str,
-        message_id: str,
+        message_id: str | list[str],
         folder: str | None = None,
     ) -> dict[str, object]:
-        config, target, uid = self._prepare_archive(account, message_id, folder)
-        destination = self._make_client(config).archive_message(target=target, uid=uid)
-        return {
-            "ok": True,
+        config, target, uids = self._prepare_archive(account, message_id, folder)
+        items = self._make_client(config).archive_message(target=target, uids=uids)
+        result: dict[str, object] = {
+            "ok": all(item.status == "moved" for item in items),
             "account": account,
             "source_folder": target.source,
-            "destination_folder": destination,
-            "message_id": uid,
         }
+        if isinstance(message_id, list):
+            result["results"] = [item.result() for item in items]
+            if not result["ok"]:
+                result["replay"] = (
+                    "unsafe"
+                    if any(item.status in ("moved", "uncertain") for item in items)
+                    else "safe"
+                )
+        else:
+            item = items[0]
+            if item.error:
+                if item.status == "uncertain":
+                    details = dict(item.error.details)
+                    if item.destination is not None:
+                        details["destination_folder"] = item.destination
+                    if item.destination_uid and item.validity:
+                        details["destination_message_id"] = item.destination_uid
+                        details["destination_uid_validity"] = item.validity
+                    item.error.details = details
+                raise item.error
+            if item.status == "missing":
+                raise PluginValidationError(
+                    "imap",
+                    "Message does not exist",
+                    code="not_found",
+                    domain_code="message_not_found",
+                )
+            result.update(item.result())
+            if item.status == "moved":
+                result["message_id"] = message_id.strip()
+        return result
 
     def move_message(
         self,
@@ -1169,9 +1206,9 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     ],
                 }
             if operation == "archive_message":
-                _, target, _ = self._prepare_archive(
+                _, target, uids = self._prepare_archive(
                     account,
-                    cast(str, arguments.get("message_id")),
+                    cast(str | list[str], arguments.get("message_id")),
                     cast(str | None, arguments.get("folder")),
                 )
                 return {
@@ -1180,6 +1217,8 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     "evidence": {
                         "source_folder": target.source,
                         "archive_template": target.template,
+                        "message_count": len(uids),
+                        "marker_verification_pending": True,
                         "destination_policy_pending": target.yearly,
                     },
                 }
@@ -1956,8 +1995,8 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             stripped = flag.strip()
             if not stripped:
                 raise PluginValidationError("imap", "IMAP flag names must be non-empty")
-            if stripped.lower() == MANAGED_DRAFT_FLAG:
-                raise PluginValidationError("imap", "Reserved managed draft flag")
+            if stripped.lower() in RESERVED_FLAGS:
+                raise PluginValidationError("imap", "Reserved Arbiter management flag")
             normalized_flag = normalize_imap_flag_name(stripped)
             if resolve_system_flag(normalized_flag) is None:
                 try:
