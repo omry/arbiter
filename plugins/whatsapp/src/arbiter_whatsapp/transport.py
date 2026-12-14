@@ -8,7 +8,7 @@ import ssl
 import secrets
 import re
 from time import monotonic
-from urllib.parse import urlencode
+from urllib.parse import unquote_to_bytes, urlencode
 
 from arbiter_server.errors import OperationError, Replay, Transient
 
@@ -132,6 +132,24 @@ class _DeadlineReader(io.RawIOBase):
             super().close()
 
 
+MEDIA_ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
+_MEDIA_PATH = rf"/agent/v1/media/{MEDIA_ID.pattern}"
+_QUERY = r"(?:\?[!-\x22\x24-\x5b\x5d-\x7e]{0,8192})?"
+_CONTENT_PATH = _MEDIA_PATH + "/content" + _QUERY
+_DOWNLOAD_URL = re.compile(
+    r"(?ai:https://lookaside\.fbsbx\.com(?::443)?)/agent/v1/media/"
+    r"([A-Za-z0-9_%\-]{1,768})/content(" + _QUERY + ")"
+)
+
+
+def download_target(url: object, media_id: str) -> str:
+    """Copy only the opaque query. Avoid caching signed URLs in a URL parser."""
+    match = _DOWNLOAD_URL.fullmatch(url) if isinstance(url, str) else None
+    if not match or unquote_to_bytes(match[1]) != media_id.encode("ascii"):
+        raise failure("upstream_protocol_error", "invalid_media_response")
+    return f"/agent/v1/media/{media_id}/content" + match[2]
+
+
 class ProviderClient:
     """Fixed HTTPS origin; no proxy, redirect handling or hidden retries."""
 
@@ -152,28 +170,21 @@ class ProviderClient:
         response_limit: int = 4 * 1024 * 1024,
     ) -> ProviderResponse:
         upload = method == "POST" and path == "/agent/v1/media"
-        write = upload or (
-            method == "POST"
-            and path
-            in {
-                "/agent/v1/messages",
-                "/agent/v1/statuses",
-            }
-        )
+        media = re.fullmatch(_MEDIA_PATH, path) is not None
+        download = method == "GET" and re.fullmatch(_CONTENT_PATH, path) is not None
+        delete = method == "DELETE" and media
+        send = method == "POST" and path in {"/agent/v1/messages", "/agent/v1/statuses"}
+        poll = method == "GET" and path == "/agent/v1/updates"
+        write = send or upload or delete
         if (
-            not (write or (method == "GET" and path == "/agent/v1/updates"))
-            or (not write and json_body is not None)
-            or (write and query)
+            not (write or poll or download or (method == "GET" and media))
+            or (query and not poll)
+            or (not isinstance(json_body, dict) if send else json_body is not None)
             or (
-                write
-                and not upload
-                and (not isinstance(json_body, dict) or multipart is not None)
+                not isinstance(multipart, MediaUpload)
+                if upload
+                else multipart is not None
             )
-            or (
-                upload
-                and (json_body is not None or not isinstance(multipart, MediaUpload))
-            )
-            or (not write and multipart is not None)
         ):
             raise failure("validation_error", "unsupported_request")
         token_text(credential)
@@ -182,7 +193,7 @@ class ProviderClient:
         if upload:
             assert isinstance(multipart, MediaUpload)
             body, content_type = multipart.encode()
-        elif write:
+        elif send:
             try:
                 body = json.dumps(
                     json_body, sort_keys=True, separators=(",", ":"), allow_nan=False
@@ -204,7 +215,7 @@ class ProviderClient:
                 return left
 
             connection = self.connection_factory(
-                "api.whatsapp.com",
+                "lookaside.fbsbx.com" if download else "api.whatsapp.com",
                 443,
                 timeout=min(5.0, remaining()),
                 context=ssl.create_default_context(),
@@ -224,7 +235,7 @@ class ProviderClient:
 
             headers = {
                 "Authorization": "Bearer " + credential,
-                "Accept": "application/json",
+                "Accept": "*/*" if download else "application/json",
             }
             if body is not None:
                 headers["Content-Type"] = content_type
@@ -257,9 +268,10 @@ class ProviderClient:
             connection.response_class = TimedResponse
             set_io_timeout()
             response = connection.getresponse()
-            limit = (
-                response_limit if response.status < 400 else min(response_limit, 16384)
-            )
+            limit = response_limit
+            if not 200 <= response.status < 300:
+                # A media error is JSON, even when the expected file is empty.
+                limit = 16384 if download else min(response_limit, 16384)
             chunks: list[bytes] = []
             size = 0
             while True:
