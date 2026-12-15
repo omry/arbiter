@@ -68,6 +68,8 @@ from arbiter_server.errors import (
     Transient,
 )
 
+_RAW_SEARCH_CAPABILITIES = frozenset({"X-GM-EXT-1", "X-GM-RAW-PROTOTYPE-4"})
+
 
 @dataclass(frozen=True)
 class IMAPAttachment:
@@ -374,15 +376,15 @@ class IMAPClient:
             }
         )
         with self._session() as server:
-            if "gmail_query" in values and "X-GM-EXT-1" not in getattr(
-                server, "capabilities", ()
+            if "gmail_query" in values and _RAW_SEARCH_CAPABILITIES.isdisjoint(
+                getattr(server, "capabilities", ())
             ):
                 raise OperationError(
                     "upstream_rejected",
-                    "The upstream IMAP server does not support Gmail-native search.",
+                    "IMAP gmail_query requires X-GM-EXT-1 or X-GM-RAW-PROTOTYPE-4.",
                     plugin="imap",
                     domain_code="gmail_search_not_supported",
-                    details={"required_capabilities": ["X-GM-EXT-1"]},
+                    details={"required_capabilities": sorted(_RAW_SEARCH_CAPABILITIES)},
                     transient="no",
                     replay="safe",
                 )

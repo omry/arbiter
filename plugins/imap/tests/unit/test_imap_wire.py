@@ -406,9 +406,17 @@ def test_gmail_unicode_query_uses_existing_utf8_framing(monkeypatch, utf8_enable
 
 
 @pytest.mark.parametrize(
-    "capabilities", [(), ("IMAP4REV1",), ("X-GM-RAW-PROTOTYPE-1",)]
+    "capabilities",
+    [
+        (),
+        ("IMAP4REV1",),
+        ("X-GM-RAW",),
+        ("X-GM-RAW-PROTOTYPE-1",),
+        ("X-GM-RAW-PROTOTYPE-3",),
+        ("X-GM-RAW-PROTOTYPE-40",),
+    ],
 )
-def test_gmail_query_requires_actual_suite_capability_without_fallback(
+def test_gmail_query_requires_supported_capability_without_fallback(
     monkeypatch, capabilities
 ):
     client, server = wire_client(monkeypatch)
@@ -416,7 +424,9 @@ def test_gmail_query_requires_actual_suite_capability_without_fallback(
     with pytest.raises(OperationError) as caught:
         client.search_messages(folder="INBOX", gmail_query="private-query", limit=1)
     assert caught.value.domain_code == "gmail_search_not_supported"
-    assert caught.value.details == {"required_capabilities": ["X-GM-EXT-1"]}
+    assert caught.value.details == {
+        "required_capabilities": ["X-GM-EXT-1", "X-GM-RAW-PROTOTYPE-4"]
+    }
     assert "private-query" not in str(caught.value.to_dict())
     assert server.wire == [b"A0 LOGOUT\r\n"]
 
@@ -438,9 +448,12 @@ def test_gmail_query_at_byte_limit_is_accepted(monkeypatch):
     assert b"X-GM-RAW" in server.wire[1]
 
 
-def test_gmail_capability_does_not_change_ordinary_query_semantics(monkeypatch):
+@pytest.mark.parametrize("capability", ["X-GM-EXT-1", "X-GM-RAW-PROTOTYPE-4"])
+def test_gmail_capability_does_not_change_ordinary_query_semantics(
+    monkeypatch, capability
+):
     client, server = wire_client(monkeypatch)
-    server.capabilities = ("X-GM-EXT-1",)
+    server.capabilities = (capability,)
     client.search_messages(folder="INBOX", query="+Dino", limit=1)
     assert server.wire[1] == b'A1 UID SEARCH TEXT "+Dino"\r\n'
 
