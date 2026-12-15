@@ -6,7 +6,10 @@ from typing import cast
 from omegaconf import OmegaConf
 import pytest
 
+from arbiter_imap import IMAPRuntime
+from arbiter_imap.client import FetchedIMAPMessage, IMAPClient, IMAPMessagePage
 from arbiter_imap.config import (
+    IMAPConfig,
     IMAPAccessPolicyConfig,
     IMAPFlagMode,
     IMAPFolderAccessConfig,
@@ -21,6 +24,7 @@ from arbiter_imap.config import (
     IMAPSystemFlagsPolicyConfig,
     default_imap_system_flags_policy,
 )
+from arbiter_server.errors import PluginPolicyError
 from arbiter_imap.policy import (
     IMAPPolicyResolver,
     _match_metadata_pattern,
@@ -315,3 +319,155 @@ def test_folder_access_validation_requires_explicit_baseline() -> None:
                 )
             ),
         )
+
+
+@pytest.mark.parametrize("folder", ["INBOX", "inbox", "InBoX"])
+@pytest.mark.parametrize(
+    ("gate", "error"),
+    [
+        ("folder_access", "folder_access_denied"),
+        ("search_messages", "operation_denied"),
+        ("SEEN", "SEEN"),
+    ],
+)
+def test_inbox_search_policy_in_preview_and_execution(folder, gate, error):
+    rules = [IMAPFolderAccessRuleConfig(allow_glob="*")]
+    override = IMAPFolderOperationPolicyConfig()
+    if gate == "folder_access":
+        rules.append(IMAPFolderAccessRuleConfig(deny_exact="INBOX"))
+    elif gate == "search_messages":
+        override.search = IMAPOperationDecision.deny
+    else:
+        override.system_flags = IMAPSystemFlagsPolicyConfig(SEEN=IMAPFlagMode.hidden)
+
+    def unexpected_client(config: IMAPConfig) -> IMAPClient:
+        pytest.fail("denied search contacted the client")
+
+    runtime = IMAPRuntime(
+        accounts={"test": IMAPConfig()},
+        policies={
+            "bot": IMAPAccessPolicyConfig(
+                folder_access=IMAPFolderAccessConfig(rules=rules),
+                folders={"INBOX": override},
+            )
+        },
+        imap_client_factory=unexpected_client,
+    )
+    preview = runtime.check_operation(
+        "search_messages", {"account": "test", "folder": folder, "seen": False}
+    )
+    assert preview["allowed"] is False
+    assert preview["failed_gate"] == gate
+    with pytest.raises(PluginPolicyError) as denied:
+        runtime.search_messages(account="test", folder=folder, seen=False)
+    assert denied.value.domain_code == error
+
+
+def test_only_inbox_shares_a_policy_identity():
+    resolver = IMAPPolicyResolver(
+        folder_metadata={"inbox": IMAPFolderConfig(kind=IMAPFolderKind.INBOX)},
+        policy=IMAPAccessPolicyConfig(
+            folder_access=IMAPFolderAccessConfig(
+                rules=[
+                    IMAPFolderAccessRuleConfig(deny_glob="*"),
+                    IMAPFolderAccessRuleConfig(allow_exact="Inbox"),
+                    IMAPFolderAccessRuleConfig(allow_glob="INB*"),
+                    IMAPFolderAccessRuleConfig(allow_regex="^INBOX$"),
+                    IMAPFolderAccessRuleConfig(allow_exact="Sent"),
+                ]
+            ),
+            folders={
+                "inbox": IMAPFolderOperationPolicyConfig(
+                    read=IMAPOperationDecision.deny
+                )
+            },
+            operation_defaults=IMAPFolderPolicyDefaultsConfig(
+                move=IMAPMovePolicyConfig(allowed=True, to_exact=["Inbox"])
+            ),
+        ),
+    )
+    for name in ("INBOX", "inbox", "iNbOx"):
+        folder = resolver.resolve_folder(name)
+        assert folder.name == name
+        assert folder.metadata.kind is IMAPFolderKind.INBOX
+        assert [match.index for match in folder.access.matching_rules] == [1, 2, 3, 4]
+        assert folder.policy.read is IMAPOperationDecision.deny
+        assert destination_matches_move_policy(
+            folder.policy.move,
+            destination_folder=name,
+            destination_metadata=folder.metadata,
+        )
+    assert resolver.accessible("INBOX.child")
+    assert resolver.accessible("Sent")
+    for other in ("inbox.child", "sent", "ıNBOX"):
+        assert not resolver.accessible(other)
+
+
+def test_message_flags_follow_system_policy_and_preserve_keyword_case(monkeypatch):
+    config = IMAPConfig()
+    client = IMAPClient(config)
+    message = FetchedIMAPMessage(
+        uid="42",
+        subject="",
+        from_addr="",
+        to=[],
+        cc=[],
+        date="",
+        flags=[
+            r"\SEEN",
+            r"\flagged",
+            r"\AnSwErEd",
+            r"\DELETED",
+            r"\dRaFt",
+            "seen",
+            "Seen",
+            r"\Recent",
+        ],
+        rfc822_message_id=None,
+        text_body=None,
+        html_body=None,
+        snippet="",
+    )
+    monkeypatch.setattr(client, "get_message", lambda **kw: message)
+    monkeypatch.setattr(
+        client, "search_messages", lambda **kw: IMAPMessagePage([message], 1)
+    )
+    runtime = IMAPRuntime(
+        accounts={"test": config},
+        policies={
+            "bot": IMAPAccessPolicyConfig(
+                folder_access=IMAPFolderAccessConfig(
+                    rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+                ),
+                operation_defaults=IMAPFolderPolicyDefaultsConfig(
+                    user_flags={"seen": IMAPFlagMode.read_only}
+                ),
+                folders={
+                    "INBOX": IMAPFolderOperationPolicyConfig(
+                        system_flags=IMAPSystemFlagsPolicyConfig(
+                            SEEN=IMAPFlagMode.hidden,
+                            FLAGGED=IMAPFlagMode.hidden,
+                            ANSWERED=IMAPFlagMode.hidden,
+                            DELETED=IMAPFlagMode.hidden,
+                            DRAFT=IMAPFlagMode.hidden,
+                        )
+                    )
+                },
+            )
+        },
+        imap_client_factory=lambda _: client,
+    )
+    result = runtime.search_messages(account="test", folder="INBOX", query="invoice")
+    assert cast(list[dict], result["messages"])[0]["flags"] == ["seen", r"\Recent"]
+    fetched = runtime.get_message(account="test", folder="inbox", message_id="42")
+    assert cast(dict, fetched["message"])["flags"] == ["seen", r"\Recent"]
+    visible = runtime.get_message(account="test", folder="Sent", message_id="42")
+    assert cast(dict, visible["message"])["flags"] == [
+        "SEEN",
+        "FLAGGED",
+        "ANSWERED",
+        "DELETED",
+        "DRAFT",
+        "seen",
+        r"\Recent",
+    ]

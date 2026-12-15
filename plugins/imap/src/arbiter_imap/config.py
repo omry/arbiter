@@ -191,11 +191,13 @@ class IMAPAccessPolicyConfig(Policy):
 
 USER_FLAG_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 SYSTEM_FLAGS_BY_NAME = {flag.name: flag for flag in IMAPSystemFlag}
-SYSTEM_FLAGS_BY_VALUE = {flag.value: flag for flag in IMAPSystemFlag}
+SYSTEM_FLAGS_BY_VALUE = {flag.value.lower(): flag for flag in IMAPSystemFlag}
 
 
 def resolve_system_flag(flag_name: str) -> IMAPSystemFlag | None:
-    return SYSTEM_FLAGS_BY_NAME.get(flag_name) or SYSTEM_FLAGS_BY_VALUE.get(flag_name)
+    return SYSTEM_FLAGS_BY_NAME.get(flag_name) or SYSTEM_FLAGS_BY_VALUE.get(
+        flag_name.lower()
+    )
 
 
 def normalize_imap_flag_name(flag_name: str) -> str:
