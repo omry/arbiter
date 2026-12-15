@@ -162,7 +162,7 @@ class _LocalIMAPServerRunner:
         search_ok: bool = True,
         support_move: bool = True,
         support_partial_search: bool = False,
-        support_gmail_search: bool = False,
+        raw_search_capability: str | None = None,
         non_message_literal: bool = False,
         selectable_mailboxes: set[str] | None = None,
         search_uids: tuple[str, ...] = ("40", "41", "42"),
@@ -180,7 +180,7 @@ class _LocalIMAPServerRunner:
         self.search_ok = search_ok
         self.support_move = support_move
         self.support_partial_search = support_partial_search
-        self.support_gmail_search = support_gmail_search
+        self.raw_search_capability = raw_search_capability
         self.logged_in = False
         self.non_message_literal = non_message_literal
         self.selectable_mailboxes = selectable_mailboxes or {"INBOX", "Archive"}
@@ -297,8 +297,8 @@ class _LocalIMAPServerRunner:
             self.logged_in = True
             return f"{tag} OK LOGIN completed\r\n".encode()
         if command == "CAPABILITY":
-            if self.support_gmail_search and self.logged_in:
-                caps = "IMAP4rev1 X-GM-EXT-1"
+            if self.raw_search_capability and self.logged_in:
+                caps = f"IMAP4rev1 {self.raw_search_capability}"
                 if self.support_partial_search:
                     caps += " ESEARCH SEARCHRES CONTEXT=SEARCH"
                 return (
@@ -451,7 +451,7 @@ def imap_server_factory(
         search_ok: bool = True,
         support_move: bool = True,
         support_partial_search: bool = False,
-        support_gmail_search: bool = False,
+        raw_search_capability: str | None = None,
         non_message_literal: bool = False,
         selectable_mailboxes: set[str] | None = None,
         search_uids: tuple[str, ...] = ("40", "41", "42"),
@@ -463,7 +463,7 @@ def imap_server_factory(
             search_ok=search_ok,
             support_move=support_move,
             support_partial_search=support_partial_search,
-            support_gmail_search=support_gmail_search,
+            raw_search_capability=raw_search_capability,
             non_message_literal=non_message_literal,
             selectable_mailboxes=selectable_mailboxes,
             search_uids=search_uids,
@@ -1724,17 +1724,22 @@ def test_native_rejection_before_second_search_literal_does_not_leak_it_to_logou
 
 
 @pytest.mark.parametrize(
-    "query",
+    "capability,query",
     [
-        "+Dino",
-        "has:attachment in:unread",
-        "from:person@example.com subject:(invoice OR receipt)",
+        ("X-GM-EXT-1", "+Dino"),
+        ("X-GM-EXT-1", "has:attachment in:unread"),
+        ("X-GM-EXT-1", "from:person@example.com subject:(invoice OR receipt)"),
+        ("X-GM-RAW-PROTOTYPE-4", "+Dino"),
+        ("X-GM-RAW-PROTOTYPE-4", "subject:Dino"),
+        ("X-GM-RAW-PROTOTYPE-4", "from:person@example.com"),
+        ("X-GM-RAW-PROTOTYPE-4", "(+Dino OR +the) AND NOT subject:Dino"),
+        ("X-GM-EXT-1 X-GM-RAW-PROTOTYPE-4", "has:attachment in:unread"),
     ],
 )
 def test_gmail_native_search_uses_post_login_capability_and_truthful_count(
-    imap_server_factory, query
+    imap_server_factory, capability, query
 ):
-    server = imap_server_factory(support_gmail_search=True)
+    server = imap_server_factory(raw_search_capability=capability)
     page = _client(server).search_messages(folder="INBOX", gmail_query=query, limit=2)
     assert [m.uid for m in page.messages] == ["42", "41"]
     assert page.matched_count == 3
@@ -1745,15 +1750,16 @@ def test_gmail_native_search_uses_post_login_capability_and_truthful_count(
         " CAPABILITY" in c for c in server.commands[login_index + 1 : search_index]
     )
     searches = [c for c in server.commands if "UID SEARCH" in c]
-    assert len(searches) == 1 and "X-GM-RAW" in searches[0]
+    assert len(searches) == 1 and searches[0].endswith(f'UID SEARCH X-GM-RAW "{query}"')
     assert "RETURN" not in searches[0] and "TEXT" not in searches[0]
     assert any('EXAMINE "INBOX"' in c for c in server.commands)
 
 
+@pytest.mark.parametrize("capability", ["X-GM-EXT-1", "X-GM-RAW-PROTOTYPE-4"])
 def test_gmail_unicode_and_native_filter_share_real_literal_framing(
-    imap_server_factory,
+    imap_server_factory, capability
 ):
-    server = imap_server_factory(support_gmail_search=True)
+    server = imap_server_factory(raw_search_capability=capability)
     query = "subject:מסך +Dino"
     page = _client(server).search_messages(
         folder="INBOX", gmail_query=query, from_text="José", limit=1
@@ -1765,8 +1771,11 @@ def test_gmail_unicode_and_native_filter_share_real_literal_framing(
     assert any("UID SEARCH CHARSET UTF-8 FROM {5}" in c for c in server.commands)
 
 
-def test_gmail_query_rejection_never_falls_back_to_substring(imap_server_factory):
-    server = imap_server_factory(support_gmail_search=True, search_ok=False)
+@pytest.mark.parametrize("capability", ["X-GM-EXT-1", "X-GM-RAW-PROTOTYPE-4"])
+def test_gmail_query_rejection_never_falls_back_to_substring(
+    imap_server_factory, capability
+):
+    server = imap_server_factory(raw_search_capability=capability, search_ok=False)
     with pytest.raises(OperationError) as caught:
         _client(server).search_messages(
             folder="INBOX", gmail_query="private-query", limit=1
@@ -1787,10 +1796,13 @@ def test_non_gmail_server_rejects_explicit_gmail_query_before_selection(
     assert not any("EXAMINE" in c or "UID SEARCH" in c for c in server.commands)
 
 
+@pytest.mark.parametrize("capability", ["X-GM-EXT-1", "X-GM-RAW-PROTOTYPE-4"])
 def test_gmail_raw_search_uses_real_partial_extension_only_when_advertised(
-    imap_server_factory,
+    imap_server_factory, capability
 ):
-    server = imap_server_factory(support_gmail_search=True, support_partial_search=True)
+    server = imap_server_factory(
+        raw_search_capability=capability, support_partial_search=True
+    )
     page = _client(server).search_messages(
         folder="INBOX", gmail_query="+Dino", limit=1, offset=1
     )
@@ -1803,7 +1815,8 @@ def test_gmail_raw_search_uses_real_partial_extension_only_when_advertised(
 
 def test_gmail_native_search_retains_upstream_response_byte_budget(imap_server_factory):
     server = imap_server_factory(
-        support_gmail_search=True, search_uids=tuple(str(uid) for uid in range(1, 151))
+        raw_search_capability="X-GM-EXT-1",
+        search_uids=tuple(str(uid) for uid in range(1, 151)),
     )
     client = _client(server)
     client._config.limits.upstream_server.max_response_bytes = 200

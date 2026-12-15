@@ -172,9 +172,13 @@ class _SearchFiltersInput:
         metadata={
             "description": (
                 "Optional Gmail search syntax sent verbatim through X-GM-RAW. "
-                "Requires upstream X-GM-EXT-1; at most 4096 UTF-8 bytes. "
+                "Requires X-GM-EXT-1 or X-GM-RAW-PROTOTYPE-4 after login. "
+                "The prototype supports a subset: +word for a whole word, subject:/from:/"
+                "to:/cc:/bcc:, AND/OR/NOT and parentheses; bare terms are rejected. "
+                "Field operators are word or address searches, not exact equality. "
+                "Limit 4096 UTF-8 bytes. "
                 "Combines with other filters using AND within the selected folder. "
-                "Gmail defines word/field semantics; no local matching or fallback."
+                "The server defines matching. No local matching or fallback."
             ),
         },
     )
@@ -500,7 +504,7 @@ IMAP_OPERATION_DESCRIPTORS = (
         name="search_messages",
         description=(
             "Search one folder or an explicit list of folders using native IMAP filters "
-            "or optional Gmail-native search syntax. Lists return results keyed by exact folder name."
+            "or optional Gmail search syntax. Lists return results keyed by exact folder name."
         ),
         input_schema=SearchMessagesInput,
     ),
