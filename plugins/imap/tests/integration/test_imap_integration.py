@@ -166,6 +166,7 @@ class _LocalIMAPServerRunner:
         non_message_literal: bool = False,
         selectable_mailboxes: set[str] | None = None,
         search_uids: tuple[str, ...] = ("40", "41", "42"),
+        unseen_uids: tuple[str, ...] | None = None,
         messages: dict[str, bytes] | None = None,
     ) -> None:
         self.host = host
@@ -185,6 +186,8 @@ class _LocalIMAPServerRunner:
         self.non_message_literal = non_message_literal
         self.selectable_mailboxes = selectable_mailboxes or {"INBOX", "Archive"}
         self.search_uids = search_uids
+        self.unseen_uids = unseen_uids
+        self.saved_unseen = False
         self.messages = messages or {}
         self._stop = threading.Event()
         self._ready = threading.Event()
@@ -349,22 +352,29 @@ class _LocalIMAPServerRunner:
         if subcommand == "SEARCH":
             if not self.search_ok:
                 return f"{tag} NO SEARCH failed\r\n".encode()
+            if not args.endswith("UID $"):
+                self.saved_unseen = args.split()[-1] == "UNSEEN"
+            matched = (
+                self.unseen_uids
+                if self.saved_unseen and self.unseen_uids is not None
+                else self.search_uids
+            )
             if args.startswith("RETURN (SAVE COUNT)") or args == "RETURN (COUNT) UID $":
                 return (
-                    f'* ESEARCH (TAG "{tag}") UID COUNT {len(self.search_uids)}\r\n'
+                    f'* ESEARCH (TAG "{tag}") UID COUNT {len(matched)}\r\n'
                     f"{tag} OK SEARCH completed\r\n"
                 ).encode()
             partial = re.fullmatch(
                 r"RETURN \(COUNT PARTIAL ([0-9]+):([0-9]+)\) UID \$", args
             )
             if partial:
-                uids = self.search_uids[int(partial[1]) - 1 : int(partial[2])]
+                uids = matched[int(partial[1]) - 1 : int(partial[2])]
                 uid_list = ",".join(uids) or "NIL"
                 return (
-                    f'* ESEARCH (TAG "{tag}") UID COUNT {len(self.search_uids)} PARTIAL ({partial[1]}:{partial[2]} {uid_list})\r\n'
+                    f'* ESEARCH (TAG "{tag}") UID COUNT {len(matched)} PARTIAL ({partial[1]}:{partial[2]} {uid_list})\r\n'
                     f"{tag} OK SEARCH completed\r\n"
                 ).encode()
-            uid_list = " ".join(self.search_uids)
+            uid_list = " ".join(matched)
             return f"* SEARCH {uid_list}\r\n{tag} OK SEARCH completed\r\n".encode()
         if subcommand == "FETCH":
             uid, _, fetch_items = args.partition(" ")
@@ -421,7 +431,9 @@ class _LocalIMAPServerRunner:
                 return f"{tag} BAD MOVE unsupported\r\n".encode()
             return f"{tag} OK MOVE completed\r\n".encode()
         if subcommand == "STORE":
-            uid, _, _flags = args.partition(" ")
+            uid, _, flags = args.partition(" ")
+            if self.unseen_uids is not None and "+FLAGS" in flags and "\\Seen" in flags:
+                self.unseen_uids = tuple(u for u in self.unseen_uids if u != uid)
             return (
                 f"* {uid} FETCH (UID {uid} FLAGS (\\Seen))\r\n"
                 f"{tag} OK STORE completed\r\n"
@@ -455,6 +467,7 @@ def imap_server_factory(
         non_message_literal: bool = False,
         selectable_mailboxes: set[str] | None = None,
         search_uids: tuple[str, ...] = ("40", "41", "42"),
+        unseen_uids: tuple[str, ...] | None = None,
         messages: dict[str, bytes] | None = None,
     ) -> LocalIMAPServer:
         runner = _LocalIMAPServerRunner(
@@ -467,6 +480,7 @@ def imap_server_factory(
             non_message_literal=non_message_literal,
             selectable_mailboxes=selectable_mailboxes,
             search_uids=search_uids,
+            unseen_uids=unseen_uids,
             messages=messages,
         )
         runners.append(runner)
@@ -2550,3 +2564,104 @@ def test_archive_readonly_destination_logs_out_cleanly(
     assert commands[-1] == "LOGOUT"
     assert len(shutdowns) == 1
     assert shutdowns[0].sock.fileno() == -1
+
+
+def _summary_fetch_uids(server: LocalIMAPServer) -> list[str]:
+    fetched = [c for c in server.commands if "UID FETCH" in c and "ENVELOPE" in c]
+    return [
+        uid for c in fetched for uid in c.split("UID FETCH ")[1].split()[0].split(",")
+    ]
+
+
+def test_unread_search_finds_unread_mail_older_than_a_page_of_read_mail(
+    imap_server_factory,
+):
+    # UID 3 is unread; UIDs 4-30 are newer read mail, more than one 20-message page.
+    server = imap_server_factory(
+        search_uids=tuple(str(uid) for uid in range(1, 31)), unseen_uids=("3",)
+    )
+    everything = _client(server).search_messages(
+        folder="INBOX", since="2000-01-01", limit=20
+    )
+    assert "3" not in [message.uid for message in everything.messages]
+    server.commands.clear()
+
+    page = _client(server).search_messages(folder="INBOX", seen=False, limit=20)
+    assert [message.uid for message in page.messages] == ["3"]
+    assert page.matched_count == 1
+    assert _summary_fetch_uids(server) == ["3"]
+    assert any(c.endswith('EXAMINE "INBOX"') for c in server.commands)
+    searches = [c for c in server.commands if "UID SEARCH" in c]
+    assert len(searches) == 1 and searches[0].endswith("UID SEARCH UNSEEN")
+    assert not any(" STORE " in c or " SELECT " in c for c in server.commands)
+
+
+def test_unread_search_paginates_over_the_filtered_set(imap_server_factory):
+    unseen = tuple(str(uid) for uid in range(1, 51, 2))
+    server = imap_server_factory(
+        support_partial_search=True,
+        search_uids=tuple(str(uid) for uid in range(1, 51)),
+        unseen_uids=unseen,
+    )
+    page = _client(server).search_messages(
+        folder="INBOX", seen=False, limit=10, offset=10
+    )
+    assert [m.uid for m in page.messages] == list(reversed(unseen))[10:20]
+    assert page.matched_count == len(unseen) and page.pagination_supported
+    searches = [c for c in server.commands if "UID SEARCH" in c]
+    assert "RETURN (SAVE COUNT) UNSEEN" in searches[0]
+
+
+def test_unread_search_with_no_matches_fetches_nothing(imap_server_factory):
+    server = imap_server_factory(unseen_uids=())
+    page = _client(server).search_messages(folder="INBOX", seen=False, limit=20)
+    assert page.messages == [] and page.matched_count == 0
+    assert not any("UID FETCH" in c for c in server.commands)
+
+
+def test_personal_inbox_unread_search_and_read_preserve_the_unread_set(
+    imap_server_factory,
+):
+    # Default personal policy: SEEN is read_only and mark_read is deny.
+    from arbiter_imap import IMAPRuntime
+    from arbiter_server.errors import PluginPolicyError
+
+    server = imap_server_factory(
+        search_uids=("1", "2", "3"), unseen_uids=("3",), support_partial_search=True
+    )
+    runtime = IMAPRuntime(
+        accounts={"test": _client(server)._config},
+        imap_client_factory=IMAPClient,
+        policies={
+            "bot": IMAPAccessPolicyConfig(
+                folder_access=IMAPFolderAccessConfig(
+                    rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+                )
+            )
+        },
+    )
+
+    def unread_uids() -> list[str]:
+        result = runtime.search_messages(account="test", folder="INBOX", seen=False)
+        return [m["uid"] for m in cast(list[dict[str, Any]], result["messages"])]
+
+    assert unread_uids() == ["3"]
+    message = runtime.get_message(account="test", message_id="3", folder="INBOX")
+    assert cast(dict[str, Any], message["message"])["uid"] == "3"
+    assert unread_uids() == ["3"]
+
+    commands_before_denials = len(server.commands)
+    with pytest.raises(PluginPolicyError):
+        runtime.mark_message_read(account="test", message_id="3", folder="INBOX")
+    with pytest.raises(PluginPolicyError):
+        runtime.update_message_flags(
+            account="test", message_id="3", folder="INBOX", add_flags=["\\Seen"]
+        )
+    assert len(server.commands) == commands_before_denials
+    assert unread_uids() == ["3"]
+
+    commands = server.commands
+    assert not any(" STORE " in c or " SELECT " in c for c in commands)
+    assert any(c.endswith('EXAMINE "INBOX"') for c in commands)
+    assert any("UID FETCH 3 (BODY.PEEK[" in c for c in commands)
+    assert not any(re.search(r"BODY\[", c) and "PEEK" not in c for c in commands)

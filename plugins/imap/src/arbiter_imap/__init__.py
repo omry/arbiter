@@ -3,12 +3,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 import imaplib
-from typing import Callable, Protocol, TypeVar, cast
+from typing import Any, Callable, Protocol, TypeVar, cast
 
 from hydra.core.config_store import ConfigStore
 
 from arbiter_server.artifacts import PluginArtifactStore
-from arbiter_server.decisions import DecisionResult
+from arbiter_server.decisions import AndDecision, DecisionResult
 from arbiter_server.services import (
     CapabilityDescriptor,
     ConfigCheckError,
@@ -58,7 +58,7 @@ from .errors import imap_operation_error
 from .drafts import draft_guidance, is_managed
 from .doctor import folder_findings
 from .wire import validate_imap_string
-from .criteria import SEARCH_FIELDS, normalize_search
+from .criteria import SEARCH_FIELDS, normalize_search, search_flags
 from .discovery import public_account_config, public_policy_config
 
 from .runtime_policy import (
@@ -161,6 +161,7 @@ class IMAPClientProtocol(Protocol):
         since: str | None = None,
         before: str | None = None,
         gmail_query: str | None = None,
+        seen: bool | None = None,
     ) -> IMAPMessagePage: ...
 
     def archive_message(
@@ -301,8 +302,9 @@ IMAP_OPERATION_ARGUMENTS: Mapping[str, tuple[_OperationArgumentSpec, ...]] = {
         ("limit", 20),
         ("offset", 0),
         *SEARCH_FIELDS,
+        "seen",
     ),
-    "search_account": ("account", ("limit_per_folder", 20), *SEARCH_FIELDS),
+    "search_account": ("account", ("limit_per_folder", 20), *SEARCH_FIELDS, "seen"),
     "search_folders": ("account", "query", "root", ("recursive", True)),
     "archive_message": ("account", "message_id", "folder"),
     "move_message": ("account", "message_id", "destination_folder", "folder"),
@@ -790,6 +792,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         since: str | None = None,
         before: str | None = None,
         gmail_query: str | None = None,
+        seen: bool | None = None,
     ) -> dict[str, object]:
         criteria = {
             "query": query,
@@ -810,6 +813,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 limit,
                 offset,
                 criteria,
+                seen,
             )
         imap_config, folder_resolution = self._resolve_context(
             "search_messages", account, folder
@@ -822,10 +826,22 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             folder_resolution.policy.search,
         )
 
-        values = normalize_search(criteria)
+        values = normalize_search(criteria, seen=seen)
+        flags = search_flags(values, seen=seen)
+        if flags:
+            self._require_decision(
+                self._search_flags_decision(
+                    account=account, folder=folder_resolution, flags=flags
+                ).evaluate()
+            )
 
         normalized_limit = self._normalize_limit(limit)
         normalized_offset = self._normalize_offset(offset)
+        optional_filters: dict[str, Any] = {}
+        if "gmail_query" in values:
+            optional_filters["gmail_query"] = values["gmail_query"]
+        if seen is not None:
+            optional_filters["seen"] = seen
         page = self._make_client(imap_config).search_messages(
             folder=folder_resolution.name,
             query=values.get("query"),
@@ -836,19 +852,16 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             body=values.get("body"),
             since=values.get("since"),
             before=values.get("before"),
-            **(
-                {"gmail_query": values["gmail_query"]}
-                if "gmail_query" in values
-                else {}
-            ),
             limit=normalized_limit,
             offset=normalized_offset,
+            **optional_filters,
         )
         return {
             "account": account,
             "folder": folder_resolution.name,
             "query": values.get("query"),
             **{name: value for name, value in values.items() if name != "query"},
+            **({"seen": seen} if seen is not None else {}),
             "limit": normalized_limit,
             "offset": normalized_offset,
             "pagination_supported": page.pagination_supported,
@@ -866,10 +879,11 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         self,
         account: str,
         limit_per_folder: int = 20,
+        seen: bool | None = None,
         **criteria: str | None,
     ) -> dict[str, object]:
         return self._search_folder_pages(
-            "search_account", account, None, limit_per_folder, 0, criteria
+            "search_account", account, None, limit_per_folder, 0, criteria, seen
         )
 
     def _search_folder_pages(
@@ -880,9 +894,10 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         limit_per_folder: int,
         offset: int,
         criteria: Mapping[str, str | None],
+        seen: bool | None,
     ) -> dict[str, object]:
         self._resolve_account_config(operation, account)
-        values = normalize_search(criteria)
+        values = normalize_search(criteria, seen=seen)
         limit = self._normalize_limit(limit_per_folder)
         offset = self._normalize_offset(offset)
         names = self._account_search_folders(account) if folders is None else folders
@@ -897,6 +912,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                         folder=folder,
                         limit=limit,
                         offset=offset,
+                        seen=seen,
                         **values,
                     ),
                 )
@@ -1163,11 +1179,13 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 self._normalize_limit(cast(int, arguments.get(limit_name, 20)))
                 if operation == "search_messages":
                     self._normalize_offset(cast(int, arguments.get("offset", 0)))
+                seen = cast(bool | None, arguments.get("seen"))
                 values = normalize_search(
                     {
                         name: cast(str | None, arguments.get(name))
                         for name in SEARCH_FIELDS
-                    }
+                    },
+                    seen=seen,
                 )
                 try:
                     folders = (
@@ -1189,7 +1207,12 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                         folder,
                         self.check_operation(
                             "search_messages",
-                            {"account": account, "folder": folder, **values},
+                            {
+                                "account": account,
+                                "folder": folder,
+                                "seen": seen,
+                                **values,
+                            },
                         ),
                     )
                     for folder in folders
@@ -1272,13 +1295,27 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 operation, account, folder
             )
             del imap_config
-            decision = self._folder_operation_decision(
+            folder_decision = self._folder_operation_decision(
                 account,
                 operation,
                 folder_resolution,
                 self._operation_decision_for_check(operation, folder_resolution),
                 access_why_not="folder is not accessible for account",
-            ).evaluate()
+            )
+            decision = folder_decision.evaluate()
+            if decision.allowed and operation == "search_messages":
+                seen = cast(bool | None, arguments.get("seen"))
+                gmail_query = cast(str | None, arguments.get("gmail_query"))
+                if seen is not None or gmail_query is not None:
+                    values = normalize_search({"gmail_query": gmail_query}, seen=seen)
+                    flags = search_flags(values, seen=seen)
+                    if flags:
+                        decision = AndDecision(
+                            folder_decision,
+                            self._search_flags_decision(
+                                account=account, folder=folder_resolution, flags=flags
+                            ),
+                        ).evaluate()
             result = self._decision_check_result(operation_id, decision)
             if decision.allowed:
                 return result

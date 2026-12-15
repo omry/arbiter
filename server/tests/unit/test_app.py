@@ -599,6 +599,7 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
                 "since": None,
                 "before": None,
                 "gmail_query": None,
+                "seen": None,
             },
         ),
         (
@@ -630,6 +631,7 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
                 "since": None,
                 "before": None,
                 "gmail_query": None,
+                "seen": None,
             },
         ),
         (
@@ -648,6 +650,7 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
                 "since": None,
                 "before": None,
                 "gmail_query": None,
+                "seen": None,
             },
         ),
         (
@@ -2075,7 +2078,7 @@ def test_invalid_imap_result_offset_does_not_contact_upstream(
 def test_field_only_search_forwards_all_native_filters_and_pagination() -> None:
     factory = RecordingIMAPClientFactory()
     runtime = _imap_runtime(imap_client_factory=factory)
-    filters = {
+    filters: dict[str, Any] = {
         "from_text": "sender",
         "to_text": "recipient",
         "cc_text": "copy",

@@ -226,6 +226,7 @@ exact-field match. Those matching modes are separate from field scoping.
 | `body` | `BODY` |
 | `since` | `SINCE` (inclusive internal calendar date) |
 | `before` | `BEFORE` (exclusive internal calendar date) |
+| `seen` | `UNSEEN` when `false`, `SEEN` when `true` |
 
 Supply a query or at least one filter. Omit `query` for field-only or date-only
 searches. Provided values must be nonempty and contain no control characters.
@@ -239,6 +240,33 @@ Dates must be valid `YYYY-MM-DD` values. When both are supplied, `since` must
 precede `before`. These criteria compare IMAP INTERNALDATE's calendar date,
 disregarding time and timezone, not the message's `Date` header. They have no
 timestamp precision and Arbiter performs no client-timezone conversion.
+
+### Read-status filter
+
+Pass `seen: false` to find unread messages or `seen: true` to find read ones.
+The upstream server applies the filter before Arbiter selects a result window,
+so an unread message older than a full page of read mail is still found, and
+counts, truncation and pagination reflect only matching messages. `seen` may be
+the only criterion or combine with the other filters using AND. Omit it to
+search regardless of read status. It works in single-folder, folder-list and
+account-wide search.
+
+`seen` takes a JSON boolean. Like other typed operation arguments, Arbiter's
+[operation validation](../../extend/plugins.md#5-invoke-operations) converts the
+strings `"true"` and `"false"` (and `1` and `0`) to booleans before the plugin
+runs, and rejects values it cannot convert.
+
+```json
+{"account": "personal", "folder": "INBOX", "seen": false, "limit": 20}
+```
+
+Search and message inspection open the folder read-only, so they never change
+read status. Marking messages read stays a separate `imap:mark_message_read`
+call. A `SEEN` flag mode of `read_only` is enough to search, so an assistant can
+list unread mail while `mark_read: deny` keeps the owner's unread set intact.
+When a folder's `SEEN` mode is `hidden`, a search that uses `seen` is denied with
+domain code `SEEN`; folder-list and account-wide search report that folder as
+an error and continue with the others.
 
 Non-ASCII search terms use UTF-8 synchronizing literals and `CHARSET UTF-8`,
 including multiple literals in a combined search. If UTF8=ACCEPT is already
@@ -261,7 +289,20 @@ returns `gmail_search_not_supported` before selecting a folder. Ordinary
 The server interprets operators, Unicode, case and word boundaries. On Gmail,
 see [Google's IMAP extension](https://developers.google.com/workspace/gmail/imap/imap-extensions)
 and [Gmail search operators](https://support.google.com/mail/answer/7190?hl=en).
-Arbiter passes the full Gmail syntax through unchanged.
+Arbiter passes the full Gmail syntax through unchanged, with one policy check:
+a search cannot select by a flag that the folder's policy hides. When a folder's
+`SEEN`, `FLAGGED` or `DRAFT` mode is `hidden`, a `gmail_query` that uses an
+operator for that flag is denied with that flag as the domain code:
+
+| Flag | Gmail operators |
+| --- | --- |
+| `SEEN` | `is:unread`, `is:read`, `label:unread`, `label:^u` |
+| `FLAGGED` | `is:starred`, `label:^t`, `has:yellow-star` and the other star icons |
+| `DRAFT` | `is:draft`, `in:drafts`, `label:^r` |
+
+Gmail has no search operators for `ANSWERED` or `DELETED`. Detection also covers
+the `in:`, `label:` and `l:` spellings and is deliberately broad, so a quoted
+phrase such as `"is:unread"` is also denied in that folder.
 
 Neither capability provides exact field equality. `from:` and the other address
 operators are field searches, not strict parsed-address equality: they can match

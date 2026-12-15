@@ -178,7 +178,19 @@ class _SearchFiltersInput:
                 "Field operators are word or address searches, not exact equality. "
                 "Limit 4096 UTF-8 bytes. "
                 "Combines with other filters using AND within the selected folder. "
-                "The server defines matching. No local matching or fallback."
+                "The server defines matching. No local matching or fallback. "
+                "Flag operators such as is:unread or is:starred are denied "
+                "where the folder policy hides that flag."
+            ),
+        },
+    )
+    seen: bool | None = field(
+        default=None,
+        metadata={
+            "description": (
+                "Optional read-status filter: false sends native IMAP UNSEEN (unread), "
+                "true sends SEEN (read). May be the only criterion. Requires a SEEN "
+                "flag policy other than hidden. Search never changes read status."
             ),
         },
     )
