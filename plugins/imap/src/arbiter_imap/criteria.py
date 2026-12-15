@@ -6,6 +6,7 @@ import re
 
 from arbiter_server.errors import PluginValidationError
 
+from .config import IMAPSystemFlag
 from .wire import quote_imap_string, validate_imap_string
 
 
@@ -36,11 +37,60 @@ _MONTHS = (
 )
 
 
+def _gmail_operators(prefixes: str, values: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"(?<!\w)(?:{prefixes})\s*:\s*(?:[\"(]\s*)?(?:{values})(?![\w-])",
+        re.IGNORECASE,
+    )
+
+
+# Gmail operators that select messages by a system flag. A folder that hides a
+# flag must not let search reveal it. Matching is deliberately broad: a false
+# positive only costs a denial in a folder where that flag is hidden. Gmail has
+# no search operators for \Answered or \Deleted.
+_GMAIL_FLAG_OPERATORS = {
+    IMAPSystemFlag.SEEN: _gmail_operators("is|in|label|l", r"unread|read|\^u"),
+    IMAPSystemFlag.FLAGGED: (
+        _gmail_operators("is|in|label|l", r"starred|flagged|\^t|\^ss_\w+")
+    ),
+    IMAPSystemFlag.DRAFT: _gmail_operators("is|in|label|l", r"drafts?|\^r"),
+}
+_GMAIL_STAR_OPERATOR = re.compile(
+    r"(?<!\w)has\s*:\s*(?:[\"(]\s*)?[a-z]+-(?:star|bang|guillemet|check|info|question)"
+    r"(?![\w-])",
+    re.IGNORECASE,
+)
+
+
+def gmail_query_flags(query: str | None) -> frozenset[IMAPSystemFlag]:
+    """Return the system flags a Gmail query can select messages by."""
+    if not isinstance(query, str):
+        return frozenset()
+    flags = {
+        flag for flag, pattern in _GMAIL_FLAG_OPERATORS.items() if pattern.search(query)
+    }
+    if _GMAIL_STAR_OPERATOR.search(query):
+        flags.add(IMAPSystemFlag.FLAGGED)
+    return frozenset(flags)
+
+
+def search_flags(
+    values: Mapping[str, str], *, seen: bool | None
+) -> frozenset[IMAPSystemFlag]:
+    """Return the system flags a normalized search selects messages by."""
+    flags = gmail_query_flags(values.get("gmail_query"))
+    return flags | {IMAPSystemFlag.SEEN} if seen is not None else flags
+
+
 class SearchLiteral(bytes):
     """A string that must use IMAP literal framing rather than quoting."""
 
 
-def normalize_search(values: Mapping[str, str | None]) -> dict[str, str]:
+def normalize_search(
+    values: Mapping[str, str | None], *, seen: bool | None = None
+) -> dict[str, str]:
+    if seen is not None and not isinstance(seen, bool):
+        raise PluginValidationError("imap", "IMAP seen must be true or false")
     result: dict[str, str] = {}
     for name, value in values.items():
         if value is None:
@@ -72,7 +122,7 @@ def normalize_search(values: Mapping[str, str | None]) -> dict[str, str]:
                     "imap", f"IMAP {name} must be a calendar date in YYYY-MM-DD format"
                 ) from None
         result[name] = value.strip() if name == "query" else value
-    if not result:
+    if not result and seen is None:
         raise PluginValidationError(
             "imap", "search_messages requires a query or at least one filter"
         )
@@ -82,7 +132,7 @@ def normalize_search(values: Mapping[str, str | None]) -> dict[str, str]:
 
 
 def search_criteria(
-    values: Mapping[str, str], *, utf8_enabled: bool
+    values: Mapping[str, str], *, utf8_enabled: bool, seen: bool | None = None
 ) -> tuple[str | bytes, ...]:
     criteria: list[str | bytes] = []
     if not utf8_enabled and any(not value.isascii() for value in values.values()):
@@ -100,4 +150,6 @@ def search_criteria(
                 if utf8_enabled
                 else quote_imap_string(value, argument=name)
             )
+    if seen is not None:
+        criteria.append("SEEN" if seen else "UNSEEN")
     return tuple(criteria)

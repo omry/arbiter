@@ -360,6 +360,7 @@ class IMAPClient:
         since: str | None = None,
         before: str | None = None,
         gmail_query: str | None = None,
+        seen: bool | None = None,
     ) -> IMAPMessagePage:
         validate_imap_string(folder, argument="folder")
         values = normalize_search(
@@ -373,7 +374,8 @@ class IMAPClient:
                 "since": since,
                 "before": before,
                 "gmail_query": gmail_query,
-            }
+            },
+            seen=seen,
         )
         with self._session() as server:
             if "gmail_query" in values and _RAW_SEARCH_CAPABILITIES.isdisjoint(
@@ -390,7 +392,9 @@ class IMAPClient:
                 )
             self._select_folder(server, folder, readonly=True)
             criteria = search_criteria(
-                values, utf8_enabled=getattr(server, "utf8_enabled", False)
+                values,
+                utf8_enabled=getattr(server, "utf8_enabled", False),
+                seen=seen,
             )
             window = self._latest_uids(server, limit, *criteria, offset=offset)
             return IMAPMessagePage(

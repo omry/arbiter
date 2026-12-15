@@ -326,6 +326,26 @@ class _IMAPRuntimePolicyMixin:
             failed_gate="SEEN",
         )
 
+    def _search_flags_decision(
+        self,
+        *,
+        account: str,
+        folder: IMAPFolderResolution,
+        flags: frozenset[IMAPSystemFlag],
+    ) -> Decision:
+        hidden = [
+            flag
+            for flag in IMAPSystemFlag
+            if flag in flags and flag_mode(folder.policy, flag) is IMAPFlagMode.hidden
+        ]
+        if not hidden:
+            return AllowDecision()
+        return DenyDecision(
+            f"search_messages cannot search by hidden flag {hidden[0].name} "
+            f"for account: {account}",
+            failed_gate=hidden[0].name,
+        )
+
     def _move_message_policy_decision(
         self,
         *,

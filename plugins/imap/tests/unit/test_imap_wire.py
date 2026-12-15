@@ -547,3 +547,27 @@ def test_gmail_native_syntax_cannot_bypass_folder_policy():
         runtime.search_messages(
             account="primary", folder="Private", gmail_query="in:anywhere +Dino"
         )
+
+
+@pytest.mark.parametrize(("seen", "key"), [(False, "UNSEEN"), (True, "SEEN")])
+def test_seen_alone_is_a_valid_search_and_sends_native_key(monkeypatch, seen, key):
+    client, server = wire_client(monkeypatch)
+    client.search_messages(folder="INBOX", seen=seen, limit=1)
+    assert server.wire[0] == b'A0 EXAMINE "INBOX"\r\n'
+    assert server.wire[1] == f"A1 UID SEARCH {key}\r\n".encode()
+
+
+def test_seen_combines_with_other_filters_using_and(monkeypatch):
+    client, server = wire_client(monkeypatch)
+    client.search_messages(
+        folder="INBOX", from_text="store", since="2026-01-01", seen=False, limit=1
+    )
+    assert server.wire[1] == b'A1 UID SEARCH FROM "store" SINCE 01-Jan-2026 UNSEEN\r\n'
+
+
+@pytest.mark.parametrize("value", [0, 1, "false", "true", "", [], {}])
+def test_non_boolean_seen_is_rejected_before_connection(monkeypatch, value):
+    client, server = wire_client(monkeypatch)
+    with pytest.raises(PluginValidationError):
+        client.search_messages(folder="INBOX", seen=value, limit=1)
+    assert server.wire == []
