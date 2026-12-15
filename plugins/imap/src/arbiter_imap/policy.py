@@ -237,6 +237,11 @@ def validate_move_policy(move: IMAPMovePolicyConfig, *, context: str) -> None:
     )
 
 
+def _policy_name(name: str) -> str:
+    # Only the complete INBOX name has a protocol-defined case equivalence.
+    return "INBOX" if name.isascii() and name.upper() == "INBOX" else name
+
+
 def _folder_captures(
     pattern: str, config: IMAPFolderConfig, folder_name: str
 ) -> dict[str, str] | None:
@@ -316,10 +321,12 @@ def destination_matches_move_policy(
         return False
     if move.broad:
         return True
-    if destination_folder in move.to_exact:
+    destination_folder = _policy_name(destination_folder)
+    if any(destination_folder == _policy_name(name) for name in move.to_exact):
         return True
     if any(
-        fnmatch.fnmatchcase(destination_folder, pattern) for pattern in move.to_glob
+        fnmatch.fnmatchcase(destination_folder, _policy_name(pattern))
+        for pattern in move.to_glob
     ):
         return True
     if any(re.search(pattern, destination_folder) for pattern in move.to_regex):
@@ -566,10 +573,11 @@ def _rule_matches(
     folder_name: str,
     metadata: IMAPResolvedFolderMetadata,
 ) -> bool:
+    folder_name = _policy_name(folder_name)
     if key.endswith("_exact"):
-        return folder_name == value
+        return folder_name == _policy_name(value)
     if key.endswith("_glob"):
-        return fnmatch.fnmatchcase(folder_name, str(value))
+        return fnmatch.fnmatchcase(folder_name, _policy_name(str(value)))
     if key.endswith("_regex"):
         return re.search(str(value), folder_name) is not None
     if key.endswith("_kind"):
@@ -627,15 +635,18 @@ def _match_metadata_pattern(
     pattern: str,
     folder_name: str,
 ) -> dict[str, str] | None:
-    match = _compile_metadata_pattern(pattern).match(folder_name)
+    match = _compile_metadata_pattern(_policy_name(pattern)).match(
+        _policy_name(folder_name)
+    )
     if match is None:
         return None
+    # The ASCII INBOX fold preserves spans. Descriptions use the original text.
     captures = {
         (
             key.removeprefix(_POSITIONAL_CAPTURE_PREFIX)
             if key.startswith(_POSITIONAL_CAPTURE_PREFIX)
             else key
-        ): value
+        ): folder_name[match.start(key) : match.end(key)]
         for key, value in match.groupdict().items()
         if value is not None
     }

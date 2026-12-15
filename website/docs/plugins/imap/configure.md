@@ -179,7 +179,13 @@ operation_defaults:
 ```
 
 Per-folder policy overrides can narrow or extend the defaults for matching
-folders.
+folders. All spellings of the mailbox `INBOX` share one policy. Literal
+`inbox` and `Inbox` selectors also refer to `INBOX`. Write wildcard patterns
+and regular expressions against the canonical name `INBOX`. Other folder
+names, including `INBOX` subfolders, keep their original case.
+
+System flags such as `\Seen` and `\SEEN` use the same flag policy. User
+keywords retain their configured spelling.
 
 To let agents save drafts with `imap:save_draft`, configure a `DRAFTS` folder on
 the account and allow appends plus the draft flags on that folder:
