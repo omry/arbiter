@@ -434,6 +434,7 @@ def test_plugin_config_check_warns_delete_with_denied_trash() -> None:
 
 class FakeIMAPServer:
     def __init__(self) -> None:
+        self.capabilities: tuple[str, ...] = ("IMAP4REV1",)
         self.selected: list[dict[str, object]] = []
         self.uid_calls: list[tuple[str, tuple[object, ...]]] = []
         self.login_args: tuple[str, str] | None = None
@@ -648,7 +649,13 @@ def test_connection_probe_quotes_mailbox_names_with_spaces(
 
 class _NoReplyCalls:
     def restore_message(
-        self, *, restore: Restore, folder: str, uid: str, uid_validity: str
+        self,
+        *,
+        restore: Restore,
+        resolver: object,
+        folder: str,
+        uid: str,
+        uid_validity: str,
     ) -> dict[str, object]:
         raise AssertionError("restore_message should not be called")
 

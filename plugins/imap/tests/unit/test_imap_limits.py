@@ -8,6 +8,8 @@ from arbiter_server.errors import OperationError
 
 
 class SizeAwareServer:
+    capabilities = ("IMAP4REV1",)
+
     def __init__(self, size: int, content: bytes = b"Subject: small\r\n\r\nbody"):
         self.size = size
         self.content = content

@@ -290,8 +290,16 @@ def test_missing_drafts_blocks_delete_without_append(
     "caps,flags,expected",
     [
         (("MOVE", "UIDPLUS"), rb"(\*)", "INBOX-only unarchive"),
-        (("MOVE",), rb"(\*)", "native MOVE and UIDPLUS"),
-        (("IMAP4REV2",), b"()", "persistent archive keywords could not be verified"),
+        (
+            ("MOVE",),
+            rb"(\*)",
+            "unarchive unavailable or unverified: native MOVE and UIDPLUS",
+        ),
+        (
+            ("IMAP4REV2",),
+            b"()",
+            "unarchive unavailable or unverified: persistent archive keywords could not be verified",
+        ),
     ],
 )
 def test_unarchive_doctor_is_read_only(monkeypatch, caps, flags, expected) -> None:
@@ -311,12 +319,12 @@ def test_unarchive_doctor_is_read_only(monkeypatch, caps, flags, expected) -> No
     runtime._policies["bot"].operation_defaults.undelete = IMAPOperationDecision.allow
     runtime._policies["bot"].operation_defaults.unarchive = IMAPOperationDecision.allow
     report = str(runtime.test_accounts()["bot"])
-    assert expected in report
+    assert "Archives/2022: " + expected in report
     assert (
-        expected.replace("unarchive", "undelete").replace("archive", "trash") in report
+        "Trash: "
+        + expected.replace("unarchive", "undelete").replace("archive", "trash")
+        in report
     )
-    assert "Trash:" in report
-    assert "Original-folder restoration is unavailable" in report
     assert not server.creates
 
 
@@ -348,6 +356,9 @@ def test_doctor_reports_mailbox_annotations_without_writes(
         raising=False,
     )
     runtime = runtime_for(server, monkeypatch, {"Trash": IMAPFolderKind.TRASH})
+    runtime._policies["bot"].operation_defaults.undelete = IMAPOperationDecision.allow
     report = str(runtime.test_accounts()["bot"])
+    if code in (b"2048", b"READ-ONLY"):
+        assert "checks the recorded folder" in report
     assert "Trash: Private message annotations" in report
     assert expected in report
