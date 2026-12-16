@@ -204,9 +204,48 @@ Arbiter tries to add the shared plaintext keyword `arbiter-archived` to
 confirmed destinations with unambiguous mappings. It checks UIDVALIDITY and
 persistent keyword support first. Only a verified marker gives `managed: true`. A move can
 succeed with `managed: false`. Do not repeat the move to retry marking.
-Other IMAP clients can copy or forge this keyword. Arbiter currently records
-no original-folder annotation and provides no unarchive operation
-(`undo_available: false`).
+Other IMAP clients can copy or forge this keyword. It indicates shared
+management and cannot prove which client moved the message.
+`undo_available: true` means the marker was verified and current policy
+permits restoration to INBOX. The message or permissions can change later.
+
+## Unarchiving
+
+To restore one message, use the archive result's `destination_folder`,
+`destination_message_id` and `destination_uid_validity` in that order.
+For example, if the archive returned folder `Archives.2026`, UID `142`
+and UIDVALIDITY `73`, run
+
+```bash
+arbiter op run imap:unarchive_message --args '{
+  "account": "bot",
+  "folder": "Archives.2026",
+  "message_id": "142",
+  "uid_validity": "73"
+}'
+```
+
+Restoration always goes to INBOX, even for mail archived from another
+folder. Arbiter does not yet record or read original-folder annotations.
+There is no destination argument. An offline policy check verifies
+[folder access and unarchive permission](./configure#enable-unarchive).
+At execution, Arbiter checks the archive's UIDVALIDITY and looks for
+`arbiter-archived` on that UID. Unmarked messages, messages flagged for
+deletion and unverifiable markers cannot be restored this way.
+
+The server must support native MOVE and UID mapping (`MOVE` with `UIDPLUS`
+or `IMAP4rev2`) and persistent archive keywords. After the move, Arbiter
+checks the mapped INBOX UIDVALIDITY, removes only the archive keyword and
+verifies its absence. Read status and unrelated flags stay intact.
+
+- Success returns `status: moved`, the new INBOX identifiers and
+  `marker_cleanup: cleared`.
+- If the move is uncertain, inspect both folders before trying again.
+  Error details include the destination identifiers when available.
+- If error details say `status: moved`, do not repeat the move. Inspect
+  the mapped message in INBOX. Cleanup may be `unattempted` if Arbiter
+  could not verify the mailbox, `failed` after a rejection or retained
+  marker, or `uncertain` if confirmation was lost.
 
 ## Search and List Performance
 

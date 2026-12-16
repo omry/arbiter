@@ -245,6 +245,11 @@ class FakeIMAPClient:
     def archive_message(self, *, target: object, uids: list[str]) -> list[ArchiveItem]:
         raise AssertionError("archive_message should not be called")
 
+    def unarchive_message(
+        self, *, folder: str, uid: str, uid_validity: str
+    ) -> dict[str, object]:
+        raise AssertionError("unarchive_message should not be called")
+
     def move_message(
         self, *, source_folder: str, uid: str, destination_folder: str
     ) -> None:
@@ -467,6 +472,7 @@ def _expected_imap_operations(
         "mark_read": "deny",
         "delete": "deny",
         "archive": "deny",
+        "unarchive": "deny",
         "update_draft": "deny",
         "delete_draft": "deny",
         "folder_append": folder_append,
@@ -674,6 +680,22 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
             },
         ),
         (
+            "unarchive_message",
+            {
+                "account": "personal",
+                "folder": "Archive",
+                "message_id": "51",
+                "uid_validity": "2",
+            },
+            {
+                "operation": "unarchive_message",
+                "account": "personal",
+                "folder": "Archive",
+                "message_id": "51",
+                "uid_validity": "2",
+            },
+        ),
+        (
             "move_message",
             {
                 "account": "personal",
@@ -818,6 +840,7 @@ def test_list_accounts_returns_service_grouped_summaries() -> None:
                         "mark_read": "deny",
                         "delete": "deny",
                         "archive": "deny",
+                        "unarchive": "deny",
                         "update_draft": "deny",
                         "delete_draft": "deny",
                         "folder_append": "deny",

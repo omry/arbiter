@@ -26,10 +26,12 @@ from arbiter_server.errors import (
 from arbiter_server.version import distribution_version
 
 from .archive import (
+    ARCHIVE_KINDS,
     ArchiveItem,
     ArchiveTarget,
     active_archive,
     archive_uids,
+    unarchive_denial,
     unavailable,
 )
 from .config import (
@@ -167,6 +169,10 @@ class IMAPClientProtocol(Protocol):
     def archive_message(
         self, *, target: ArchiveTarget, uids: list[str]
     ) -> list[ArchiveItem]: ...
+
+    def unarchive_message(
+        self, *, folder: str, uid: str, uid_validity: str
+    ) -> dict[str, object]: ...
 
     def move_message(
         self,
@@ -307,6 +313,7 @@ IMAP_OPERATION_ARGUMENTS: Mapping[str, tuple[_OperationArgumentSpec, ...]] = {
     "search_account": ("account", ("limit_per_folder", 20), *SEARCH_FIELDS, "seen"),
     "search_folders": ("account", "query", "root", ("recursive", True)),
     "archive_message": ("account", "message_id", "folder"),
+    "unarchive_message": ("account", "folder", "message_id", "uid_validity"),
     "move_message": ("account", "message_id", "destination_folder", "folder"),
     "mark_message_read": ("account", "message_id", "folder", ("read", True)),
     "get_message_flags": ("account", "message_id", "folder"),
@@ -510,12 +517,33 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 resolver = self._resolver(imap_config)
                 trashes = _accessible_trash_folders(resolver, server_folders)
                 trash = trashes[0].name if trashes else None
+                checked_drafts = False
                 for name, problem in support.items():
-                    warn, hint = draft_guidance(
-                        resolver.resolve_folder(name), trash, problem
-                    )
+                    folder = resolver.resolve_folder(name)
+                    if folder.metadata.kind in ARCHIVE_KINDS:
+                        denial = unarchive_denial(resolver, name)
+                        if denial:
+                            guidance.append(f"{name}: unarchive unavailable. {denial}")
+                        elif not any(
+                            n.isascii() and n.upper() == "INBOX" for n in server_folders
+                        ):
+                            warning_messages.append(
+                                f"{name}: unarchive unavailable. INBOX is not selectable."
+                            )
+                        else:
+                            status = (
+                                f"unarchive unavailable or unverified: {problem}"
+                                if problem
+                                else "INBOX-only unarchive for verified markers"
+                            )
+                            warning_messages.append(
+                                f"{name}: {status}. Original-folder restoration is unavailable."
+                            )
+                        continue
+                    checked_drafts = True
+                    warn, hint = draft_guidance(folder, trash, problem)
                     (warning_messages if warn else guidance).append(hint)
-                if not support:
+                if not checked_drafts:
                     reason = "configure a folder with kind DRAFTS"
                     configured = _draft_folder_names(imap_config)
                     if configured:
@@ -966,6 +994,51 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 domain_code=decision.failed_gate or "operation_denied",
             )
 
+    @staticmethod
+    def _validate_managed_ids(message_id: str, uid_validity: str) -> None:
+        for name, value in (("message_id", message_id), ("uid_validity", uid_validity)):
+            if not isinstance(value, str) or not (
+                value.isascii()
+                and value.isdigit()
+                and len(value) <= 10
+                and not value.startswith("0")
+                and int(value) <= 4294967295
+            ):
+                raise PluginValidationError(
+                    "imap", f"{name} must be a positive IMAP identifier"
+                )
+
+    def _prepare_unarchive(
+        self, account: str, folder: str, message_id: str, uid_validity: str
+    ) -> IMAPConfig:
+        config = self._resolve_account_config("unarchive_message", account)
+        if not isinstance(folder, str) or not folder:
+            raise PluginValidationError(
+                "imap", "Unarchive requires an explicit archive folder"
+            )
+        validate_imap_string(folder, argument="folder")
+        self._validate_managed_ids(message_id, uid_validity)
+        denial = unarchive_denial(self._resolver(config), folder)
+        if denial:
+            raise PluginPolicyError("imap", denial, domain_code="unarchive_denied")
+        return config
+
+    def unarchive_message(
+        self, account: str, folder: str, message_id: str, uid_validity: str
+    ) -> dict[str, object]:
+        config = self._prepare_unarchive(account, folder, message_id, uid_validity)
+        result = self._make_client(config).unarchive_message(
+            folder=folder, uid=message_id, uid_validity=uid_validity
+        )
+        return {
+            "ok": True,
+            "account": account,
+            "source_folder": folder,
+            "message_id": message_id,
+            "uid_validity": uid_validity,
+            **result,
+        }
+
     def _prepare_archive(
         self,
         account: str,
@@ -1004,8 +1077,22 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             "account": account,
             "source_folder": target.source,
         }
+        # The marker and current policy establish eligibility. Restore rechecks both.
+        eligible = {
+            name: unarchive_denial(target.resolver, name) is None
+            for name in {
+                item.destination for item in items if item.managed and item.destination
+            }
+        }
+
+        def archive_result(item: ArchiveItem) -> dict[str, object]:
+            return item.result(
+                undo_available=item.managed
+                and eligible.get(item.destination or "", False)
+            )
+
         if isinstance(message_id, list):
-            result["results"] = [item.result() for item in items]
+            result["results"] = [archive_result(item) for item in items]
             if not result["ok"]:
                 result["replay"] = (
                     "unsafe"
@@ -1031,7 +1118,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     code="not_found",
                     domain_code="message_not_found",
                 )
-            result.update(item.result())
+            result.update(archive_result(item))
             if item.status == "moved":
                 result["message_id"] = message_id.strip()
         return result
@@ -1227,6 +1314,25 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     "folders": [
                         {"folder": folder, "check": check} for folder, check in checks
                     ],
+                }
+            if operation == "unarchive_message":
+                folder = cast(str, arguments.get("folder"))
+                self._prepare_unarchive(
+                    account,
+                    folder,
+                    cast(str, arguments.get("message_id")),
+                    cast(str, arguments.get("uid_validity")),
+                )
+                return {
+                    "operation": operation_id,
+                    "allowed": True,
+                    "evidence": {
+                        "source_folder": folder,
+                        "destination_folder": "INBOX",
+                        "uid_validity_check_pending": True,
+                        "marker_verification_pending": True,
+                        "server_support_pending": True,
+                    },
                 }
             if operation == "archive_message":
                 _, target, uids = self._prepare_archive(
@@ -1500,17 +1606,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         folder: str | None,
         message: str | None,
     ) -> _PreparedAppend:
-        for name, value in (("message_id", message_id), ("uid_validity", uid_validity)):
-            if not isinstance(value, str) or not (
-                value.isascii()
-                and value.isdigit()
-                and len(value) <= 10
-                and not value.startswith("0")
-                and int(value) <= 4294967295
-            ):
-                raise PluginValidationError(
-                    "imap", f"{name} must be a positive IMAP identifier"
-                )
+        self._validate_managed_ids(message_id, uid_validity)
         update = operation == "update_draft"
         prepared = self._prepare_save_draft(
             account=account,
@@ -1838,6 +1934,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     else {"allowed": imap_policy.operation_defaults.move.allowed}
                 ),
                 "archive": imap_policy.operation_defaults.archive.value,
+                "unarchive": imap_policy.operation_defaults.unarchive.value,
                 "mark_read": imap_policy.operation_defaults.mark_read.value,
                 "delete": imap_policy.operation_defaults.delete.value,
                 "update_draft": imap_policy.operation_defaults.update_draft.value,
@@ -2164,6 +2261,7 @@ operation_defaults:
   search: allow
   move: false
   archive: deny
+  unarchive: deny
   mark_read: deny
   delete: deny
   folder_append: deny

@@ -15,7 +15,7 @@ from arbiter_server.errors import (
     PluginValidationError,
 )
 
-from .config import IMAPConfig, IMAPFolderKind
+from .config import IMAPConfig, IMAPFolderKind, IMAPOperationDecision
 from .fetch import Value
 from .mailbox import IMAPMailbox
 from .policy import IMAPPolicyResolver
@@ -44,6 +44,24 @@ def active_archive(config: IMAPConfig) -> str | None:
             "ACTIVE_ARCHIVE requires a literal folder or one {year} placeholder"
         )
     return name
+
+
+ARCHIVE_KINDS = (IMAPFolderKind.ARCHIVE, IMAPFolderKind.ACTIVE_ARCHIVE)
+
+
+def unarchive_denial(resolver: IMAPPolicyResolver, folder: str) -> str | None:
+    source = resolver.resolve_folder(folder)
+    if not source.access.allowed:
+        return "The source folder is not accessible."
+    if source.metadata.kind not in ARCHIVE_KINDS or (
+        folder.isascii() and folder.upper() == "INBOX"
+    ):
+        return "Unarchive requires an ARCHIVE or ACTIVE_ARCHIVE folder distinct from INBOX."
+    if source.policy.unarchive is not IMAPOperationDecision.allow:
+        return "Unarchive is not allowed on this folder."
+    if not resolver.accessible("INBOX"):
+        return "The INBOX destination is not accessible."
+    return None
 
 
 def archive_year(attributes: Mapping[bytes, Value]) -> str:
@@ -174,13 +192,13 @@ class ArchiveItem:
     managed: bool = False
     error: OperationError | None = None
 
-    def result(self) -> dict[str, object]:
+    def result(self, *, undo_available: bool = False) -> dict[str, object]:
         row: dict[str, object] = {
             "message_id": self.uid,
             "destination_folder": self.destination,
             "status": self.status,
             "managed": self.managed,
-            "undo_available": False,  # No unarchive operation yet (#147).
+            "undo_available": undo_available,
         }
         if self.destination_uid:
             row.update(

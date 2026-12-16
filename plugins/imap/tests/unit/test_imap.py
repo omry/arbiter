@@ -76,6 +76,7 @@ def test_operation_schemas_describe_imap_inputs() -> None:
         "search_messages",
         "search_account",
         "archive_message",
+        "unarchive_message",
         "move_message",
         "mark_message_read",
         "get_message_flags",
@@ -96,6 +97,7 @@ def test_operation_schemas_describe_imap_inputs() -> None:
         "search_messages": ["account"],
         "search_account": ["account"],
         "archive_message": ["account", "message_id"],
+        "unarchive_message": ["account", "folder", "message_id", "uid_validity"],
         "move_message": ["account", "message_id", "destination_folder"],
         "mark_message_read": ["account", "message_id"],
         "get_message_flags": ["account", "message_id"],
@@ -707,6 +709,11 @@ class LiveCheckRecordingIMAPClient(_NoReplyCalls):
     def archive_message(self, *, target: object, uids: list[str]) -> list[ArchiveItem]:
         raise AssertionError("archive_message should not be called")
 
+    def unarchive_message(
+        self, *, folder: str, uid: str, uid_validity: str
+    ) -> dict[str, object]:
+        raise AssertionError("unarchive_message should not be called")
+
     def move_message(
         self,
         *,
@@ -791,6 +798,11 @@ def test_runtime_tests_configured_folders_read_only() -> None:
             self, *, target: object, uids: list[str]
         ) -> list[ArchiveItem]:
             raise AssertionError("archive_message should not be called")
+
+        def unarchive_message(
+            self, *, folder: str, uid: str, uid_validity: str
+        ) -> dict[str, object]:
+            raise AssertionError("unarchive_message should not be called")
 
         def move_message(
             self,
@@ -1095,6 +1107,11 @@ def test_runtime_live_check_scopes_probe_to_metadata_patterns() -> None:
         ) -> list[ArchiveItem]:
             raise AssertionError("archive_message should not be called")
 
+        def unarchive_message(
+            self, *, folder: str, uid: str, uid_validity: str
+        ) -> dict[str, object]:
+            raise AssertionError("unarchive_message should not be called")
+
         def move_message(
             self,
             *,
@@ -1210,6 +1227,11 @@ def test_runtime_skips_folder_probe_when_no_folders_are_configured() -> None:
         ) -> list[ArchiveItem]:
             raise AssertionError("archive_message should not be called")
 
+        def unarchive_message(
+            self, *, folder: str, uid: str, uid_validity: str
+        ) -> dict[str, object]:
+            raise AssertionError("unarchive_message should not be called")
+
         def move_message(
             self,
             *,
@@ -1306,6 +1328,11 @@ def test_runtime_sanitizes_byte_authentication_failures() -> None:
             self, *, target: object, uids: list[str]
         ) -> list[ArchiveItem]:
             raise AssertionError("archive_message should not be called")
+
+        def unarchive_message(
+            self, *, folder: str, uid: str, uid_validity: str
+        ) -> dict[str, object]:
+            raise AssertionError("unarchive_message should not be called")
 
         def move_message(
             self,
