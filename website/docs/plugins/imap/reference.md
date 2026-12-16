@@ -118,8 +118,8 @@ The IMAP policy gates:
 - read
 - search
 - move
-- [undelete](./behavior#undeleting) for one marked Trash message to INBOX, denied by default
-- [unarchive](./behavior#unarchiving) for one marked archive message to INBOX, denied by default
+- [undelete](./behavior#undeleting) for one marked Trash message to its recorded folder or INBOX, denied by default
+- [unarchive](./behavior#unarchiving) for one marked archive message to its recorded folder or INBOX, denied by default
 - [archive](./behavior#archiving) for one UID or a list of up to 500 in the same source folder, requires native UID MOVE, denied by default
 - delete
 - mark read/unread

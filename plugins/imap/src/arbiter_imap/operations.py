@@ -569,7 +569,7 @@ IMAP_OPERATION_DESCRIPTORS = (
     OperationDescriptor(
         name="unarchive_message",
         description=(
-            "Restore one managed message from an ARCHIVE or ACTIVE_ARCHIVE folder to INBOX. "
+            "Restore one managed message from ARCHIVE or ACTIVE_ARCHIVE to its recorded folder or INBOX fallback. "
             "Requires unarchive permission, access to both folders, native MOVE and UID mapping. "
             "Use the archive destination identifiers. Check both folders before retrying an uncertain move."
         ),
@@ -578,7 +578,7 @@ IMAP_OPERATION_DESCRIPTORS = (
     OperationDescriptor(
         name="undelete_message",
         description=(
-            "Restore one verified arbiter-deleted message from TRASH to INBOX only. "
+            "Restore one verified arbiter-deleted message from TRASH to its recorded folder or INBOX fallback. "
             "Requires undelete permission, access to both folders, native MOVE, UID mapping "
             "and persistent keywords. Use the Trash identifiers returned by delete_message."
         ),

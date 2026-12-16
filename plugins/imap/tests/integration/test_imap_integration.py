@@ -1886,7 +1886,7 @@ def test_managed_replacement_over_imap(imap_server_factory, monkeypatch):
 
 
 @pytest.fixture
-def managed_server(imap_server_factory, monkeypatch):
+def managed_server(imap_server_factory, monkeypatch, request):
     from arbiter_imap import IMAPRuntime
 
     original = _LocalIMAPServerRunner._response
@@ -1896,18 +1896,30 @@ def managed_server(imap_server_factory, monkeypatch):
         "Archive.2026": {},
         "Trash": {},
     }
+    annotated = getattr(request, "param", False)
+    origins: dict[tuple[str, str, str], str] = {}
+    if annotated:
+        mail["Résumé"] = {}
     selected = ""
 
     def respond(self, tag, command, rest):
         nonlocal selected
+        if annotated and command == "CAPABILITY":
+            return f"* CAPABILITY IMAP4rev1 UIDPLUS MOVE ENABLE UTF8=ACCEPT ANNOTATE-EXPERIMENT-1\r\n{tag} OK done\r\n".encode()
+        if annotated and command == "ENABLE":
+            return f"* ENABLED UTF8=ACCEPT\r\n{tag} OK done\r\n".encode()
         if command == "LIST":
             return (
-                f'* LIST () "/" "Archive.2026"\r\n* LIST () "/" "Trash"\r\n{tag} OK listed\r\n'
+                "".join(f'* LIST () "/" "{name}"\r\n' for name in mail)
+                + f"{tag} OK listed\r\n"
             ).encode()
         if command == "SELECT":
             selected = self._mailbox_name(rest)
-            return b"* OK [PERMANENTFLAGS (\\Seen \\*)] permanent\r\n" + original(
-                self, tag, command, rest
+            support = b"* OK [ANNOTATIONS 2048] supported\r\n" if annotated else b""
+            return (
+                support
+                + b"* OK [PERMANENTFLAGS (\\Seen \\*)] permanent\r\n"
+                + original(self, tag, command, rest)
             )
         if command != "UID":
             return original(self, tag, command, rest)
@@ -1917,7 +1929,14 @@ def managed_server(imap_server_factory, monkeypatch):
         source = mail[selected]
         done = f"{tag} OK done\r\n"
         if action == "FETCH":
-            if rest.endswith("(UID FLAGS)"):
+            if annotated and args.startswith("(UID ANNOTATION "):
+                entry = args.split()[2][1:]
+                rows = [
+                    f"UID {uid} ANNOTATION ({entry} (value.priv {origins.get((selected, uid, entry), 'NIL')}))"
+                    for uid in ids
+                    if uid in source
+                ]
+            elif rest.endswith("(UID FLAGS)"):
                 rows = [
                     f"UID {uid} FLAGS ({' '.join(source[uid])})"
                     for uid in ids
@@ -1934,13 +1953,31 @@ def managed_server(imap_server_factory, monkeypatch):
                 + done
             ).encode()
         if action == "MOVE":
-            destination = mail[self._mailbox_name(args)]
+            folder = self._mailbox_name(args)
+            destination = mail[folder]
             moved = [str(int(uid) + 50) for uid in ids]
             for uid, new_uid in zip(ids, moved):
                 destination[new_uid] = source.pop(uid)
+                for box, old, entry in list(origins):
+                    if (box, old) == (selected, uid):
+                        origins[folder, new_uid, entry] = origins.pop((box, old, entry))
             code = f"[COPYUID 1 {uid_set} {','.join(moved)}]"
             return f"* OK {code} moved\r\n".encode() + done.encode()
         if action == "STORE":
+            if annotated and args.startswith("ANNOTATION "):
+                match = re.fullmatch(
+                    r"ANNOTATION \((/vendor/arbiter/(?:archive|trash)-origin) \(value.priv (.*)\)\)",
+                    args,
+                )
+                assert match
+                entry, value = match.groups()
+                for uid in ids:
+                    assert uid in source
+                    if value == "NIL":
+                        origins.pop((selected, uid, entry), None)
+                    else:
+                        origins[selected, uid, entry] = value
+                return done.encode()
             op, marker = args.split()
             assert op in {"+FLAGS.SILENT", "-FLAGS.SILENT"}
             assert marker in {"(arbiter-archived)", "(arbiter-deleted)"}
@@ -1971,6 +2008,44 @@ def managed_server(imap_server_factory, monkeypatch):
     )
     runtime = IMAPRuntime({"test": config}, {"bot": policy}, lambda _: _client(server))
     return runtime, mail, server
+
+
+@pytest.mark.parametrize("managed_server", [True], indirect=True)
+def test_recorded_origins_survive_mixed_archive_and_trash_cycles(managed_server):
+    runtime, mail, server = managed_server
+    mail["Résumé"] = {"1": {"project"}, "2": {r"\Seen"}}
+    mail["Work"]["3"] = set()
+    batch = runtime.archive_message("test", ["1", "2"], "Résumé")["results"]
+    work = runtime.archive_message("test", "3", "Work")
+    for result, folder in [(work, "Work"), (batch[1], "Résumé"), (batch[0], "Résumé")]:
+        assert result["origin_status"] == "verified" and result["undo_available"]
+        restored = runtime.unarchive_message(
+            "test", "Archive.2026", result["destination_message_id"], "1"
+        )
+        assert restored["destination_folder"] == folder
+        assert restored["origin_cleanup"] == restored["marker_cleanup"] == "cleared"
+    assert mail["Résumé"] == {"101": {"project"}, "102": {r"\Seen"}}
+    assert mail["Work"] == {"103": set()}
+    for uid in ("101", "201"):
+        deleted = runtime.delete_message("test", uid, "Résumé")
+        assert deleted["origin_status"] == "verified" and deleted["undo_available"]
+        restored = runtime.undelete_message(
+            "test", "Trash", deleted["destination_message_id"], "1"
+        )
+        assert (
+            restored["destination_folder"] == "Résumé"
+            and restored["origin_cleanup"] == "cleared"
+        )
+    assert mail["Résumé"] == {"301": {"project"}, "102": {r"\Seen"}}
+    assert not mail["Trash"] and not mail["Archive.2026"] and not mail["INBOX"]
+    assert any(
+        "UID STORE 51,52 ANNOTATION (/vendor/arbiter/archive-origin" in c
+        for c in server.commands
+    )
+    assert any(
+        "UID STORE 301 ANNOTATION (/vendor/arbiter/trash-origin (value.priv NIL))" in c
+        for c in server.commands
+    )
 
 
 def test_archive_batch_over_imap(managed_server):

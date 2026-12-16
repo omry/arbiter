@@ -648,7 +648,13 @@ def test_connection_probe_quotes_mailbox_names_with_spaces(
 
 class _NoReplyCalls:
     def restore_message(
-        self, *, restore: Restore, folder: str, uid: str, uid_validity: str
+        self,
+        *,
+        restore: Restore,
+        resolver: object,
+        folder: str,
+        uid: str,
+        uid_validity: str,
     ) -> dict[str, object]:
         raise AssertionError("restore_message should not be called")
 
