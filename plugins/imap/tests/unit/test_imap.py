@@ -76,6 +76,8 @@ def test_operation_schemas_describe_imap_inputs() -> None:
         "search_messages",
         "search_account",
         "archive_message",
+        "quarantine_message",
+        "undo_quarantine",
         "unarchive_message",
         "undelete_message",
         "move_message",
@@ -98,6 +100,8 @@ def test_operation_schemas_describe_imap_inputs() -> None:
         "search_messages": ["account"],
         "search_account": ["account"],
         "archive_message": ["account", "message_id"],
+        "quarantine_message": ["account", "message_id"],
+        "undo_quarantine": ["account", "receipt"],
         "undelete_message": ["account", "folder", "message_id", "uid_validity"],
         "unarchive_message": ["account", "folder", "message_id", "uid_validity"],
         "move_message": ["account", "message_id", "destination_folder"],
@@ -648,6 +652,9 @@ def test_connection_probe_quotes_mailbox_names_with_spaces(
 
 
 class _NoReplyCalls:
+    def quarantine_move(self, **kwargs: object) -> NoReturn:
+        raise AssertionError("unexpected quarantine move")
+
     def restore_message(
         self,
         *,
