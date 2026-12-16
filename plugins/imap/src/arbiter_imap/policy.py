@@ -43,6 +43,7 @@ OPERATION_POLICY_FIELDS = (
     "search",
     "archive",
     "unarchive",
+    "undelete",
     "mark_read",
     "delete",
     "update_draft",
@@ -87,6 +88,7 @@ class IMAPResolvedFolderPolicy:
     move: IMAPResolvedMovePolicy
     archive: IMAPOperationDecision
     unarchive: IMAPOperationDecision
+    undelete: IMAPOperationDecision
     mark_read: IMAPOperationDecision
     delete: IMAPOperationDecision
     update_draft: IMAPOperationDecision

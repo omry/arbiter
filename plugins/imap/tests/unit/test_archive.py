@@ -41,6 +41,7 @@ class Mailbox:
         self.validity = b"73"
         self.permanent = rb"(\*)"
         self.flag_rows: list[bytes | None] | None = None
+        self.marker = "Arbiter-Archived"
         self.marked: set[str] = set()
         self.lost: set[str] = set()
         self.mapping: dict[str, bytes] = {}
@@ -74,12 +75,12 @@ class Mailbox:
                 if self.flag_rows is not None:
                     return "OK", self.flag_rows
                 return "OK", [
-                    f"{i} (UID {uid} FLAGS ({'Arbiter-Archived' if uid in self.marked else ''}))".encode()
+                    f"{i} (UID {uid} FLAGS ({self.marker if uid in self.marked else ''}))".encode()
                     for i, uid in enumerate(uids, 1)
                 ]
             return "OK", self.metadata
-        if command == "MOVE":
-            if "MOVE" not in self.capabilities:
+        if command in ("MOVE", "COPY"):
+            if command == "MOVE" and "MOVE" not in self.capabilities:
                 return "BAD", [b"MOVE unsupported"]
             destinations = [str(int(uid) + 100) for uid in uids]
             for uid, dest in zip(uids, destinations):
@@ -87,8 +88,11 @@ class Mailbox:
                     self.marked.remove(uid)
                     self.marked.add(dest)
             mapping = f"73 {args[0]} {','.join(destinations)}".encode()
-            self.codes = [self.mapping.get(args[0], mapping)]
-        if command == "STORE" and args[-1] == "(arbiter-archived)":
+            if "UIDPLUS" in self.capabilities or "IMAP4REV2" in self.capabilities:
+                self.codes = [self.mapping.get(args[0], mapping) or None]
+            else:
+                self.codes = [None]
+        if command == "STORE" and args[-1] == f"({self.marker.lower()})":
             if args[1] == "-FLAGS.SILENT":
                 self.marked.difference_update(uids)
             else:
@@ -1833,6 +1837,7 @@ def test_undo_eligibility_uses_destination_policy_and_verified_marker(restore) -
     assert [row["undo_available"] for row in rows] == [False, True]
     projection: Any = public_policy_config(policy)
     assert projection["operation_defaults"]["unarchive"] == "deny"
+    assert projection["operation_defaults"]["undelete"] == "deny"
     del policy.folders["Archives/*"]
     result = runtime.archive_message("me", "42")
     assert result["managed"] is True and result["undo_available"] is False
@@ -1900,10 +1905,17 @@ def test_unarchive_preflight_refuses_before_any_write(restore, reason) -> None:
         ("verification", "moved", "uncertain"),
     ],
 )
-def test_unarchive_partial_results(
-    restore, monkeypatch, problem, outcome, cleanup
+@pytest.mark.parametrize("undelete", [False, True])
+def test_restore_partial_results(
+    restore, trash, undelete, monkeypatch, problem, outcome, cleanup
 ) -> None:
-    runtime, server, _, _ = restore
+    if undelete:
+        runtime, server, _ = trash
+        server.marked.add("142")
+        operation, args = runtime.undelete_message, TRASH
+    else:
+        runtime, server, _, _ = restore
+        operation, args = runtime.unarchive_message, RESTORE
     original = server.uid
 
     def respond(command, *args):
@@ -1917,7 +1929,7 @@ def test_unarchive_partial_results(
                 raise imaplib.IMAP4.abort("private")
             return reply
         if command == "STORE":
-            assert args == ("242", "-FLAGS.SILENT", "(arbiter-archived)")
+            assert args == ("242", "-FLAGS.SILENT", f"({server.marker.lower()})")
             if problem == "retained":
                 return "OK", []
             if problem == "lost":
@@ -1930,7 +1942,7 @@ def test_unarchive_partial_results(
 
     monkeypatch.setattr(server, "uid", respond)
     with pytest.raises(OperationError) as failure:
-        runtime.unarchive_message(**RESTORE)
+        operation(**args)
     error = failure.value
     assert error.code == "partial_failure" and error.replay == "unsafe"
     assert error.details["status"] == outcome
@@ -1971,3 +1983,238 @@ def test_unarchive_policy_preview_and_restore_without_move(restore, kind) -> Non
         ("STORE", "242", "-FLAGS.SILENT", "(arbiter-archived)"),
         ("FETCH", "242", "(UID FLAGS)"),
     ]
+
+
+TRASH = {**RESTORE, "folder": "Trash"}
+
+
+@pytest.fixture
+def trash(monkeypatch):
+    runtime, server, config, policy = runtime_for(monkeypatch)
+    config.folders["Trash"] = IMAPFolderConfig(kind=IMAPFolderKind.TRASH)
+    policy.folders["INBOX"].delete = IMAPOperationDecision.allow
+    policy.folders["Trash"] = IMAPFolderOperationPolicyConfig(
+        undelete=IMAPOperationDecision.allow
+    )
+    server.rows.append(b'() "/" "Trash"')
+    server.marker = "Arbiter-Deleted"
+    return runtime, server, policy
+
+
+@pytest.mark.parametrize(
+    "reason", ["permission", "kind", "source", "destination", "uid", "validity"]
+)
+def test_undelete_denied_before_connecting(trash, reason) -> None:
+    runtime, server, policy = trash
+    args = dict(TRASH)
+    if reason == "permission":
+        policy.operation_defaults.move = True
+        policy.operation_defaults.unarchive = IMAPOperationDecision.allow
+        del policy.folders["Trash"]
+    elif reason == "kind":
+        args["folder"] = "Archives/2022"
+        policy.operation_defaults.undelete = IMAPOperationDecision.allow
+    elif reason in {"source", "destination"}:
+        policy.folder_access.rules.append(
+            IMAPFolderAccessRuleConfig(
+                deny_exact="Trash" if reason == "source" else "inbox"
+            )
+        )
+    else:
+        args["message_id" if reason == "uid" else "uid_validity"] = "0"
+    assert not runtime.check_operation("undelete_message", args)["allowed"]
+    with pytest.raises(OperationError):
+        runtime.undelete_message(**args)
+    assert not server.calls
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        b"",
+        b"arbiter-archived",
+        rb"\Draft arbiter-managed",
+        rb"\Deleted arbiter-deleted",
+    ],
+)
+def test_undelete_requires_its_own_marker(trash, flags) -> None:
+    runtime, server, _ = trash
+    server.flag_rows = [b"1 (UID 142 FLAGS (" + flags + b"))"]
+    with pytest.raises(OperationError) as exc:
+        runtime.undelete_message(**TRASH)
+    assert exc.value.domain_code == "trash_not_managed"
+    assert not server.writes
+
+
+def test_undelete_rechecks_validity_and_policy(trash) -> None:
+    runtime, server, policy = trash
+    del policy.folders["Trash"]
+    result = runtime.delete_message("me", "42")
+    assert result["managed"] and not result["undo_available"]
+    policy.operation_defaults.undelete = IMAPOperationDecision.allow
+    assert runtime.check_operation("undelete_message", TRASH)["allowed"]
+    server.calls.clear()
+    with pytest.raises(OperationError) as exc:
+        runtime.undelete_message(**{**TRASH, "uid_validity": "74"})
+    assert exc.value.replay == "safe" and not server.writes
+    assert runtime.undelete_message(**TRASH)["marker_cleanup"] == "cleared"
+
+
+@pytest.mark.parametrize(
+    "problem, expected_domain_code",
+    [
+        ("marked", "trash_not_managed"),
+        ("unverified", "trash_flags_unverified"),
+    ],
+)
+def test_generic_move_into_trash_refuses_stale_or_unverified_marker(
+    trash, problem, expected_domain_code
+) -> None:
+    runtime, server, _ = trash
+    if problem == "marked":
+        server.marked.add("42")
+    else:
+        server.flag_rows = [b"1 (UID 42)"]
+
+    with pytest.raises(OperationError) as exc:
+        runtime.move_message("me", "42", "Trash", folder="INBOX")
+
+    assert exc.value.domain_code == expected_domain_code
+    assert exc.value.replay == "safe"
+    assert server.calls == [
+        ("SELECT", '"INBOX"'),
+        ("FETCH", "42", "(UID FLAGS)"),
+    ]
+
+
+def test_generic_unmarked_move_into_trash_remains_allowed(trash) -> None:
+    runtime, server, _ = trash
+
+    runtime.move_message("me", "42", "Trash", folder="INBOX")
+
+    assert server.calls == [
+        ("SELECT", '"INBOX"'),
+        ("FETCH", "42", "(UID FLAGS)"),
+        ("MOVE", "42", '"Trash"'),
+    ]
+    assert not server.marked
+
+
+@pytest.mark.parametrize(
+    "scenario, expected_code, expected_domain_code, expected_replay",
+    [
+        ("move_bad", "upstream_rejected", "command_rejected", "safe"),
+        ("copy_bad", "upstream_rejected", "command_rejected", "safe"),
+        ("copy_no", "upstream_rejected", "command_rejected", "safe"),
+        ("move_no", "partial_failure", "delete_move_uncertain", "unsafe"),
+    ],
+)
+def test_delete_move_rejection_classification(
+    trash,
+    monkeypatch,
+    scenario,
+    expected_code,
+    expected_domain_code,
+    expected_replay,
+) -> None:
+    runtime, server, _ = trash
+    if scenario in {"copy_bad", "copy_no"}:
+        server.capabilities = ("UIDPLUS",)
+    original = server.uid
+
+    def reject(command, *args):
+        if scenario == "move_bad" and command == "MOVE":
+            server.calls.append((command, *args))
+            return "BAD", [b"invalid syntax"]
+        if scenario == "move_no" and command == "MOVE":
+            server.calls.append((command, *args))
+            return "NO", [b"permission denied"]
+        if scenario == "copy_bad" and command == "COPY":
+            server.calls.append((command, *args))
+            raise imaplib.IMAP4.error("UID command error: BAD invalid syntax")
+        if scenario == "copy_no" and command == "COPY":
+            server.calls.append((command, *args))
+            return "NO", [b"[NOPERM] permission denied"]
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", reject)
+
+    with pytest.raises(OperationError) as exc:
+        runtime.delete_message("me", "42")
+
+    assert exc.value.code == expected_code
+    assert exc.value.domain_code == expected_domain_code
+    assert exc.value.replay == expected_replay
+    assert not any(call[0] in {"STORE", "EXPUNGE"} for call in server.calls)
+    assert not server.marked
+
+
+@pytest.mark.parametrize("problem", ["unknown", "wrong_uid", "stale", "lost", "copy"])
+def test_trash_move_reports_mapping_and_management_separately(trash, problem) -> None:
+    runtime, server, _ = trash
+    if problem == "copy":
+        server.capabilities = ("UIDPLUS",)
+    elif problem == "lost":
+        server.lost.add("142")
+    else:
+        server.mapping["42"] = {
+            "unknown": b"",
+            "wrong_uid": b"73 41 142",
+            "stale": b"74 42 142",
+        }[problem]
+    if problem in {"unknown", "wrong_uid"}:
+        with pytest.raises(OperationError) as exc:
+            runtime.delete_message("me", "42")
+        assert exc.value.code == "partial_failure"
+        assert exc.value.domain_code == "delete_mapping_unknown"
+        assert exc.value.replay == "unsafe"
+        assert exc.value.details["status"] == "uncertain"
+        assert not any(call[0] == "STORE" for call in server.calls)
+        return
+    result = runtime.delete_message("me", "42")
+    assert result["status"] == "moved"
+    assert not result["undo_available"]
+    assert result["managed"] is (problem == "copy")
+    assert result["destination_message_id"] == "142"
+    assert result["destination_uid_validity"] == ("74" if problem == "stale" else "73")
+    if problem not in {"copy", "lost"}:
+        assert server.writes == [("MOVE", "42", '"Trash"')]
+
+
+def test_move_only_delete_reports_confirmed_move_without_mapping(trash) -> None:
+    runtime, server, _ = trash
+    server.capabilities = ("MOVE",)
+
+    result = runtime.delete_message("me", "42")
+
+    assert result["status"] == "moved"
+    assert not result["managed"] and not result["undo_available"]
+    assert "destination_message_id" not in result
+    assert server.writes == [("MOVE", "42", '"Trash"')]
+
+
+@pytest.mark.parametrize("stage", ["MOVE", "STORE"])
+def test_trash_disconnect_preserves_confirmed_progress(
+    trash, monkeypatch, stage
+) -> None:
+    runtime, server, _ = trash
+    original = server.uid
+
+    def disconnect(command, *args):
+        result = original(command, *args)
+        if command == stage:
+            raise TimeoutError()
+        return result
+
+    monkeypatch.setattr(server, "uid", disconnect)
+    if stage == "MOVE":
+        with pytest.raises(OperationError) as exc:
+            runtime.delete_message("me", "42")
+        assert exc.value.domain_code == "delete_move_uncertain"
+        assert exc.value.replay == "unsafe"
+        assert exc.value.details["destination_message_id"] == "142"
+        assert not server.marked
+    else:
+        result = runtime.delete_message("me", "42")
+        assert result["status"] == "moved" and not result["managed"]
+        assert not result["undo_available"]

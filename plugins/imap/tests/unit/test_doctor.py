@@ -297,13 +297,24 @@ def test_missing_drafts_blocks_delete_without_append(
 def test_unarchive_doctor_is_read_only(monkeypatch, caps, flags, expected) -> None:
     server = MailboxServer()
     server.folders["Archives/2022"] = ""
+    server.folders["Trash"] = ""
     monkeypatch.setattr(server, "capabilities", caps)
     monkeypatch.setattr(server, "response", lambda name: (name, [flags]), raising=False)
     runtime = runtime_for(
-        server, monkeypatch, {"Archives/{year}": IMAPFolderKind.ACTIVE_ARCHIVE}
+        server,
+        monkeypatch,
+        {
+            "Archives/{year}": IMAPFolderKind.ACTIVE_ARCHIVE,
+            "Trash": IMAPFolderKind.TRASH,
+        },
     )
+    runtime._policies["bot"].operation_defaults.undelete = IMAPOperationDecision.allow
     runtime._policies["bot"].operation_defaults.unarchive = IMAPOperationDecision.allow
     report = str(runtime.test_accounts()["bot"])
     assert expected in report
+    assert (
+        expected.replace("unarchive", "undelete").replace("archive", "trash") in report
+    )
+    assert "Trash:" in report
     assert "Original-folder restoration is unavailable" in report
     assert not server.creates

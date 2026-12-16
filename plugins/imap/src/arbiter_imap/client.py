@@ -15,7 +15,9 @@ import ssl
 from typing import Any, cast
 
 from .archive import (
-    ARCHIVE_KINDS,
+    Restore,
+    UNDELETE,
+    restore_for_kind,
     ArchiveItem,
     ArchiveTarget,
     archive_uids,
@@ -157,7 +159,7 @@ def _command_with_bad_status(
         return "BAD", [str(exc)]
 
 
-def _persistent_archive_keyword(server: imaplib.IMAP4) -> bool:
+def _persistent_keyword(server: imaplib.IMAP4, marker: str) -> bool:
     _, permanent = server.response("PERMANENTFLAGS")
     if len(permanent) != 1 or not isinstance(permanent[0], bytes):
         return False
@@ -176,17 +178,21 @@ def _persistent_archive_keyword(server: imaplib.IMAP4) -> bool:
         if not atom or any(byte in b'(){%*"\\]' for byte in atom):
             return False
         allowed.add(flag.lower())
-    if b"\\*" not in allowed and ARCHIVED_FLAG.encode() not in allowed:
+    if b"\\*" not in allowed and marker.encode() not in allowed:
         return False
     return True
 
 
-def _unarchive_support(server: imaplib.IMAP4) -> str | None:
+def _supports_mapped_move(server: imaplib.IMAP4) -> bool:
     caps = set(server.capabilities)
-    if "IMAP4REV2" not in caps and not {"MOVE", "UIDPLUS"} <= caps:
+    return "IMAP4REV2" in caps or {"MOVE", "UIDPLUS"} <= caps
+
+
+def _restore_support(server: imaplib.IMAP4, restore: Restore) -> str | None:
+    if not _supports_mapped_move(server):
         return "native MOVE and UIDPLUS are required"
-    if not _persistent_archive_keyword(server):
-        return "persistent archive keywords could not be verified"
+    if not _persistent_keyword(server, restore.marker):
+        return f"persistent {restore.source} keywords could not be verified"
     return None
 
 
@@ -207,8 +213,8 @@ class IMAPClient:
                 kind = resolve_folder_metadata(self._config.folders, folder).kind
                 if kind == IMAPFolderKind.DRAFTS:
                     support[folder] = draft_support(server)
-                elif kind in ARCHIVE_KINDS:
-                    support[folder] = _unarchive_support(server)
+                elif restore := restore_for_kind(kind):
+                    support[folder] = _restore_support(server, restore)
         return support
 
     def list_folders(self) -> list[IMAPMailbox]:
@@ -491,7 +497,7 @@ class IMAPClient:
                             raise
                         continue
                     try:
-                        self._transfer_archive(server, destination, group)
+                        self._transfer_managed(server, destination, group)
                     except imaplib.IMAP4.readonly:
                         server.response("READ-ONLY")
                         readonly_error = unavailable("Archive source is read-only.")
@@ -510,7 +516,7 @@ class IMAPClient:
                 for destination, group in groups.items():
                     moved = [item for item in group if item.status == "moved"]
                     if moved:
-                        self._mark_archived(server, destination, moved)
+                        self._mark_moved(server, destination, moved, ARCHIVED_FLAG)
         except (OperationError, imaplib.IMAP4.error, OSError, ValueError) as exc:
             # A broken session stops further writes. Keep earlier confirmations
             # even if marking or LOGOUT lost the connection.
@@ -628,7 +634,7 @@ class IMAPClient:
                         exc.replay = "safe"
                     raise
 
-    def _transfer_archive(
+    def _transfer_managed(
         self,
         server: imaplib.IMAP4,
         destination: str,
@@ -711,15 +717,19 @@ class IMAPClient:
             # requested move, but destination identifiers remain unknown.
             item.status = "moved"
 
-    def _mark_archived(
-        self, server: imaplib.IMAP4, destination: str, moved: list[ArchiveItem]
+    def _mark_moved(
+        self,
+        server: imaplib.IMAP4,
+        destination: str,
+        moved: list[ArchiveItem],
+        marker: str,
     ) -> None:
         if not any(item.destination_uid for item in moved):
             return
         try:
             self._select_folder(server, destination, readonly=False)
             validity = self._uid_validity(server)
-            if not _persistent_archive_keyword(server):
+            if not _persistent_keyword(server, marker):
                 return
             by_uid = {
                 item.destination_uid: item
@@ -735,7 +745,7 @@ class IMAPClient:
                 "STORE",
                 uid_set,
                 "+FLAGS.SILENT",
-                f"({ARCHIVED_FLAG})",
+                f"({marker})",
             )
             if status != "OK":
                 return
@@ -759,7 +769,7 @@ class IMAPClient:
                 if isinstance(flags, list) and all(isinstance(f, bytes) for f in flags):
                     names = {f.lower() for f in flags if isinstance(f, bytes)}
                     by_uid[uid].managed = (
-                        ARCHIVED_FLAG.encode() in names and b"\\deleted" not in names
+                        marker.encode() in names and b"\\deleted" not in names
                     )
         except imaplib.IMAP4.readonly:
             # readonly subclasses abort, but this accepted selection is local
@@ -777,18 +787,20 @@ class IMAPClient:
             # A marker is best effort. A failed check never undoes the move.
             return
 
-    def _archive_flags(self, server: imaplib.IMAP4, uid: str) -> set[bytes]:
+    def _restore_flags(
+        self, server: imaplib.IMAP4, uid: str, restore: Restore
+    ) -> set[bytes]:
         status, data = server.uid("FETCH", uid, "(UID FLAGS)")
-        self._expect_ok(status, data, "fetch archive flags")
+        self._expect_ok(status, data, "fetch message flags")
         if not data or data == [None]:
             raise IMAPOperationError(
-                "Requested UID is no longer in the selected archive folder",
+                "Requested UID is no longer in the selected folder",
                 code="not_found",
                 domain_code="message_not_found",
                 transient="no",
                 replay="safe",
                 message=(
-                    "This message is no longer in the selected archive folder. "
+                    "This message is no longer in the selected folder. "
                     "Check INBOX or refresh the message identifiers."
                 ),
             )
@@ -798,15 +810,15 @@ class IMAPClient:
             flags = None
         if not isinstance(flags, list) or not all(isinstance(f, bytes) for f in flags):
             raise IMAPOperationError(
-                "Unverified archive flags",
-                domain_code="archive_flags_unverified",
+                "Unverified message flags",
+                domain_code=f"{restore.source}_flags_unverified",
                 message="Could not verify flags for this UID.",
                 replay="safe",
             )
         return {f.lower() for f in flags if isinstance(f, bytes)}
 
-    def unarchive_message(
-        self, *, folder: str, uid: str, uid_validity: str
+    def restore_message(
+        self, *, restore: Restore, folder: str, uid: str, uid_validity: str
     ) -> dict[str, object]:
         self._validate_uid(uid)
         item = ArchiveItem(uid, destination="INBOX")
@@ -817,26 +829,29 @@ class IMAPClient:
                 self._select_folder(server, folder, readonly=False)
                 if self._uid_validity(server) != uid_validity:
                     raise unavailable(
-                        "Archive UIDVALIDITY changed. Refresh the message identifiers."
+                        f"{restore.source.capitalize()} UIDVALIDITY changed. Refresh the message identifiers.",
+                        restore.source,
                     )
-                problem = _unarchive_support(server)
+                problem = _restore_support(server, restore)
                 if problem:
-                    raise unavailable(f"Cannot unarchive: {problem}.")
-                flags = self._archive_flags(server, uid)
-                if ARCHIVED_FLAG.encode() not in flags or b"\\deleted" in flags:
+                    raise unavailable(
+                        f"Cannot {restore.permission}: {problem}.", restore.source
+                    )
+                flags = self._restore_flags(server, uid, restore)
+                if restore.marker.encode() not in flags or b"\\deleted" in flags:
                     raise PluginValidationError(
                         "imap",
-                        "Cannot verify a managed, non-deleted archive message.",
+                        f"Missing {restore.source} marker or message flagged for deletion.",
                         code="conflict",
-                        domain_code="archive_not_managed",
+                        domain_code=f"{restore.source}_not_managed",
                     )
 
                 # Use the same native MOVE and exact COPYUID pairing as archive.
-                self._transfer_archive(server, "INBOX", [item])
+                self._transfer_managed(server, "INBOX", [item])
                 if item.error:
                     raise item.error
                 if not item.destination_uid or not item.validity:
-                    raise IMAPOperationError("Missing unarchive mapping")
+                    raise IMAPOperationError("Missing restore mapping")
                 result.update(
                     status="moved",
                     destination_message_id=item.destination_uid,
@@ -844,9 +859,11 @@ class IMAPClient:
                 )
                 self._select_folder(server, "INBOX", readonly=False)
                 if self._uid_validity(server) != item.validity:
-                    raise unavailable("INBOX UIDVALIDITY changed.")
-                if not _persistent_archive_keyword(server):
-                    raise unavailable("Cannot verify persistent keywords on INBOX.")
+                    raise unavailable("INBOX UIDVALIDITY changed.", restore.source)
+                if not _persistent_keyword(server, restore.marker):
+                    raise unavailable(
+                        "Cannot verify persistent keywords on INBOX.", restore.source
+                    )
                 cleanup = "uncertain"
                 status, data = _command_with_bad_status(
                     "UID",
@@ -854,16 +871,16 @@ class IMAPClient:
                     "STORE",
                     item.destination_uid,
                     "-FLAGS.SILENT",
-                    f"({ARCHIVED_FLAG})",
+                    f"({restore.marker})",
                 )
                 if status.upper() in {"BAD", "NO"}:
                     cleanup = "failed"
-                self._expect_ok(status, data, "remove archive marker")
-                if ARCHIVED_FLAG.encode() in self._archive_flags(
-                    server, item.destination_uid
+                self._expect_ok(status, data, "remove management marker")
+                if restore.marker.encode() in self._restore_flags(
+                    server, item.destination_uid, restore
                 ):
                     cleanup = "failed"
-                    raise IMAPOperationError("Archive marker still present")
+                    raise IMAPOperationError("Management marker still present")
                 cleanup = "cleared"
         except (OperationError, imaplib.IMAP4.error, OSError, ValueError) as exc:
             if item.status in ("unattempted", "failed"):
@@ -879,9 +896,9 @@ class IMAPClient:
                     )
                 raise OperationError(
                     "partial_failure",
-                    "Could not confirm the move. Check the archive and INBOX before retrying.",
+                    f"Could not confirm the move. Check the {restore.source} folder and INBOX before retrying.",
                     plugin="imap",
-                    domain_code="unarchive_move_uncertain",
+                    domain_code=f"{restore.permission}_move_uncertain",
                     replay="unsafe",
                     details={
                         **result,
@@ -894,12 +911,88 @@ class IMAPClient:
                     "partial_failure",
                     "Moved to INBOX. Check the destination marker. Do not repeat the move.",
                     plugin="imap",
-                    domain_code="unarchive_cleanup_incomplete",
+                    domain_code=f"{restore.permission}_cleanup_incomplete",
                     replay="unsafe",
                     details={**result, "marker_cleanup": cleanup},
                 ) from None
             # LOGOUT cannot undo a confirmed move and verified cleanup.
         return {**result, "marker_cleanup": cleanup}
+
+    def move_to_trash(self, *, folder: str, uid: str, trash: str) -> ArchiveItem:
+        self._validate_uid(uid)
+        validate_imap_string(trash, argument="destination_folder")
+        item = ArchiveItem(uid, destination=trash)
+        codes: list[Any] = [None]
+        copyuid_read = False
+        try:
+            with self._session() as server:
+                self._select_folder(server, folder, readonly=False)
+                server.response("COPYUID")
+                item.status = "uncertain"
+                try:
+                    native = self._move_selected(server, uid, trash, track_copy=True)
+                    item.status = "moved"
+                    item.restore_supported = native and _supports_mapped_move(server)
+                finally:
+                    _, codes = server.response("COPYUID")
+                    copyuid_read = True
+                    if pair := copy_uid_mapping(codes, [uid]).get(uid):
+                        item.destination_uid, item.validity = pair
+                if item.restore_supported and not item.destination_uid:
+                    item.restore_supported = False
+                    item.status = "uncertain"
+                    raise IMAPOperationError(
+                        "Missing or ambiguous delete COPYUID",
+                        code="partial_failure",
+                        domain_code="delete_mapping_unknown",
+                        message=(
+                            "Could not confirm the move. Check the source and "
+                            "Trash before retrying."
+                        ),
+                        replay="unsafe",
+                    )
+                # Moving within Trash must never grant undo for unrelated mail.
+                if (
+                    resolve_folder_metadata(self._config.folders, folder).kind
+                    != IMAPFolderKind.TRASH
+                ):
+                    self._mark_moved(server, trash, [item], UNDELETE.marker)
+        except (OperationError, imaplib.IMAP4.error, OSError, ValueError) as exc:
+            if item.status == "unattempted":
+                raise
+            if item.status == "uncertain":
+                if (
+                    isinstance(exc, OperationError)
+                    and exc.domain_code == "move_cleanup_failed"
+                ):
+                    exc.details = {**exc.details, **item.result()}
+                    raise
+                if isinstance(exc, OperationError):
+                    details = exc.details or {}
+                    stage = details.get("stage")
+                    status = details.get("imap_status")
+                    definite_rejection = (
+                        stage == "move_message"
+                        and status == "BAD"
+                        and copyuid_read
+                        and codes == [None]
+                    ) or (stage == "copy_message" and status in {"BAD", "NO"})
+                    if definite_rejection:
+                        exc.replay = "safe"
+                        raise
+                    if exc.domain_code == "delete_mapping_unknown":
+                        exc.details = {**details, **item.result()}
+                        raise
+                raise OperationError(
+                    "partial_failure",
+                    "Could not confirm the move. Check the source and Trash before retrying.",
+                    plugin="imap",
+                    domain_code="delete_move_uncertain",
+                    replay="unsafe",
+                    details=item.result(),
+                ) from None
+            # A failed marker check or logout cannot undo a confirmed move.
+        return item
 
     def move_message(
         self, *, source_folder: str, uid: str, destination_folder: str
@@ -909,17 +1002,46 @@ class IMAPClient:
         self._validate_uid(uid)
         with self._session() as server:
             self._select_folder(server, source_folder, readonly=False)
+            if (
+                resolve_folder_metadata(self._config.folders, destination_folder).kind
+                == IMAPFolderKind.TRASH
+            ):
+                try:
+                    flags = self._restore_flags(server, uid, UNDELETE)
+                except OperationError as exc:
+                    exc.replay = "safe"
+                    raise
+                except (imaplib.IMAP4.error, OSError, ValueError) as exc:
+                    raise imap_operation_error(exc, replay="safe") from None
+                if UNDELETE.marker.encode() in flags:
+                    error = PluginValidationError(
+                        "imap",
+                        "Cannot move a message with the delete marker into Trash.",
+                        code="conflict",
+                        domain_code="trash_not_managed",
+                    )
+                    error.replay = "safe"
+                    raise error
             self._move_selected(server, uid, destination_folder)
 
     def _move_selected(
-        self, server: imaplib.IMAP4, uid: str, destination_folder: str
-    ) -> None:
+        self,
+        server: imaplib.IMAP4,
+        uid: str,
+        destination_folder: str,
+        *,
+        track_copy: bool = False,
+    ) -> bool:
+        """Return whether the server completed a native MOVE."""
         quoted_destination = self._quote_mailbox(destination_folder)
         status, data = self._try_move(server, uid, quoted_destination)
         if self._move_status_supports_fallback(status, data):
+            if track_copy and server.response("COPYUID")[1] != [None]:
+                raise IMAPOperationError("Conflicting MOVE response")
             self._copy_then_delete(server, uid, destination_folder)
-            return
+            return False
         self._expect_ok(status, data, "move message")
+        return True
 
     def _try_move(
         self, server: imaplib.IMAP4, uid: str, quoted_destination: str
@@ -1668,7 +1790,13 @@ class IMAPClient:
         uid: str,
         destination_folder: str,
     ) -> None:
-        status, data = server.uid("COPY", uid, self._quote_mailbox(destination_folder))
+        status, data = _command_with_bad_status(
+            "UID",
+            server.uid,
+            "COPY",
+            uid,
+            self._quote_mailbox(destination_folder),
+        )
         self._expect_ok(status, data, "copy message")
         steps: dict[str, object] = {
             "copy": "succeeded",

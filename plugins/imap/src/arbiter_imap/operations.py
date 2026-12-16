@@ -101,19 +101,21 @@ class ArchiveMessageInput:
 
 
 @dataclass(frozen=True)
-class UnarchiveMessageInput:
+class RestoreMessageInput:
     account: str = field(metadata={"description": "Configured IMAP account name."})
     folder: str = field(
-        metadata={"description": "Exact archive folder containing the message."}
+        metadata={
+            "description": "Exact archive or Trash folder containing the message."
+        }
     )
     message_id: str = field(
         metadata={
-            "description": "UID in the archive, returned as destination_message_id."
+            "description": "UID in that folder, returned as destination_message_id."
         }
     )
     uid_validity: str = field(
         metadata={
-            "description": "Archive UIDVALIDITY returned as destination_uid_validity."
+            "description": "Folder UIDVALIDITY returned as destination_uid_validity."
         }
     )
 
@@ -571,7 +573,16 @@ IMAP_OPERATION_DESCRIPTORS = (
             "Requires unarchive permission, access to both folders, native MOVE and UID mapping. "
             "Use the archive destination identifiers. Check both folders before retrying an uncertain move."
         ),
-        input_schema=UnarchiveMessageInput,
+        input_schema=RestoreMessageInput,
+    ),
+    OperationDescriptor(
+        name="undelete_message",
+        description=(
+            "Restore one verified arbiter-deleted message from TRASH to INBOX only. "
+            "Requires undelete permission, access to both folders, native MOVE, UID mapping "
+            "and persistent keywords. Use the Trash identifiers returned by delete_message."
+        ),
+        input_schema=RestoreMessageInput,
     ),
     OperationDescriptor(
         name="move_message",
@@ -632,8 +643,8 @@ IMAP_OPERATION_DESCRIPTORS = (
     OperationDescriptor(
         name="delete_message",
         description=(
-            "Delete one message by IMAP UID from a configured folder on the selected "
-            "account."
+            "Move one message to Trash or delete permanently if requested or Trash is unavailable. "
+            "Check permanent and undo_available. Use only destination identifiers for undelete."
         ),
         input_schema=DeleteMessageInput,
     ),

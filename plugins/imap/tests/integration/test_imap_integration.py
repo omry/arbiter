@@ -1886,17 +1886,24 @@ def test_managed_replacement_over_imap(imap_server_factory, monkeypatch):
 
 
 @pytest.fixture
-def archive_server(imap_server_factory, monkeypatch):
+def managed_server(imap_server_factory, monkeypatch):
     from arbiter_imap import IMAPRuntime
 
     original = _LocalIMAPServerRunner._response
-    mail: dict[str, dict[str, set[str]]] = {"INBOX": {}, "Work": {}, "Archive.2026": {}}
+    mail: dict[str, dict[str, set[str]]] = {
+        "INBOX": {},
+        "Work": {},
+        "Archive.2026": {},
+        "Trash": {},
+    }
     selected = ""
 
     def respond(self, tag, command, rest):
         nonlocal selected
         if command == "LIST":
-            return (f'* LIST () "/" "Archive.2026"\r\n{tag} OK listed\r\n').encode()
+            return (
+                f'* LIST () "/" "Archive.2026"\r\n* LIST () "/" "Trash"\r\n{tag} OK listed\r\n'
+            ).encode()
         if command == "SELECT":
             selected = self._mailbox_name(rest)
             return b"* OK [PERMANENTFLAGS (\\Seen \\*)] permanent\r\n" + original(
@@ -1911,7 +1918,11 @@ def archive_server(imap_server_factory, monkeypatch):
         done = f"{tag} OK done\r\n"
         if action == "FETCH":
             if rest.endswith("(UID FLAGS)"):
-                rows = [f"UID {uid} FLAGS ({' '.join(source[uid])})" for uid in ids]
+                rows = [
+                    f"UID {uid} FLAGS ({' '.join(source[uid])})"
+                    for uid in ids
+                    if uid in source
+                ]
             else:
                 rows = [
                     f'UID {uid} INTERNALDATE "12-Mar-2026 00:00:00 +0000"'
@@ -1930,19 +1941,22 @@ def archive_server(imap_server_factory, monkeypatch):
             code = f"[COPYUID 1 {uid_set} {','.join(moved)}]"
             return f"* OK {code} moved\r\n".encode() + done.encode()
         if action == "STORE":
+            op, marker = args.split()
+            assert op in {"+FLAGS.SILENT", "-FLAGS.SILENT"}
+            assert marker in {"(arbiter-archived)", "(arbiter-deleted)"}
             for uid in ids:
-                if args == "+FLAGS.SILENT (arbiter-archived)":
-                    source[uid].add("arbiter-archived")
-                else:
-                    assert args == "-FLAGS.SILENT (arbiter-archived)"
-                    source[uid].remove("arbiter-archived")
+                flags = source[uid]
+                (flags.add if op.startswith("+") else flags.remove)(marker[1:-1])
             return done.encode()
         pytest.fail(action)
 
     monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
     server = imap_server_factory(selectable_mailboxes=set(mail))
     config = IMAPConfig(
-        folders={"Archive.{year}": IMAPFolderConfig(kind=IMAPFolderKind.ACTIVE_ARCHIVE)}
+        folders={
+            "Archive.{year}": IMAPFolderConfig(kind=IMAPFolderKind.ACTIVE_ARCHIVE),
+            "Trash": IMAPFolderConfig(kind=IMAPFolderKind.TRASH),
+        }
     )
     policy = IMAPAccessPolicyConfig(
         folder_access=IMAPFolderAccessConfig(
@@ -1951,14 +1965,16 @@ def archive_server(imap_server_factory, monkeypatch):
         operation_defaults=IMAPFolderPolicyDefaultsConfig(
             archive=IMAPOperationDecision.allow,
             unarchive=IMAPOperationDecision.allow,
+            delete=IMAPOperationDecision.allow,
+            undelete=IMAPOperationDecision.allow,
         ),
     )
     runtime = IMAPRuntime({"test": config}, {"bot": policy}, lambda _: _client(server))
     return runtime, mail, server
 
 
-def test_archive_batch_over_imap(archive_server):
-    runtime, mail, server = archive_server
+def test_archive_batch_over_imap(managed_server):
+    runtime, mail, server = managed_server
     mail["INBOX"] = {"40": set(), "41": {r"\Seen"}, "42": set(), "43": {r"\Deleted"}}
     batch = runtime.archive_message("test", ["40", "42"], folder="INBOX")
     assert batch["ok"] and [item["managed"] for item in batch["results"]] == [
@@ -1983,8 +1999,66 @@ def test_archive_batch_over_imap(archive_server):
     ]
 
 
-def test_unarchive_round_trip_to_inbox_over_imap(archive_server) -> None:
-    runtime, mail, _ = archive_server
+def test_undelete_uses_only_the_mapped_trash_uid(managed_server) -> None:
+    runtime, mail, server = managed_server
+    mail["Work"]["1"] = {"project"}
+    mail["Trash"]["1"] = {r"\Seen"}
+    deleted = runtime.delete_message("test", "1", folder="Work")
+    assert deleted["managed"] and deleted["undo_available"] and not deleted["permanent"]
+    assert deleted["destination_message_id"] == "51"
+    assert mail["Trash"]["51"] == {"project", "arbiter-deleted"}
+    args = dict(
+        account="test",
+        folder=deleted["destination_folder"],
+        message_id=deleted["destination_message_id"],
+        uid_validity=deleted["destination_uid_validity"],
+    )
+    restored = runtime.undelete_message(**args)
+    assert restored["marker_cleanup"] == "cleared"
+    assert restored["destination_message_id"] == "101"
+    assert mail["INBOX"] == {"101": {"project"}}
+    assert not mail["Work"] and mail["Trash"] == {"1": {r"\Seen"}}
+    with pytest.raises(OperationError) as exc:
+        runtime.undelete_message(**args)
+    assert exc.value.domain_code == "message_not_found"
+    assert sum(" UID MOVE " in cmd for cmd in server.commands) == 2
+
+
+def test_generic_move_cannot_carry_delete_marker_back_into_trash(
+    managed_server,
+) -> None:
+    runtime, mail, server = managed_server
+    mail["Work"]["1"] = {"project"}
+    deleted = runtime.delete_message("test", "1", folder="Work")
+    assert deleted["undo_available"]
+    original_args = {
+        "account": "test",
+        "folder": "Trash",
+        "message_id": deleted["destination_message_id"],
+        "uid_validity": deleted["destination_uid_validity"],
+    }
+
+    client = _client(server)
+    client._config.folders["Trash"] = IMAPFolderConfig(kind=IMAPFolderKind.TRASH)
+    client.move_message(source_folder="Trash", uid="51", destination_folder="Work")
+    assert mail["Work"]["101"] == {"project", "arbiter-deleted"}
+
+    with pytest.raises(OperationError) as exc:
+        client.move_message(source_folder="Work", uid="101", destination_folder="Trash")
+
+    assert exc.value.domain_code == "trash_not_managed"
+    assert mail["Work"]["101"] == {"project", "arbiter-deleted"}
+    assert "151" not in mail["Trash"]
+    assert not any(
+        command.endswith('UID MOVE 101 "Trash"') for command in server.commands
+    )
+    with pytest.raises(OperationError) as exc:
+        runtime.undelete_message(**original_args)
+    assert exc.value.domain_code == "message_not_found"
+
+
+def test_unarchive_round_trip_to_inbox_over_imap(managed_server) -> None:
+    runtime, mail, _ = managed_server
     mail["INBOX"]["1"] = {r"\Seen", "project"}
     mail["Work"]["2"] = {"other"}
     archive = mail["Archive.2026"]

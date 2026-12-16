@@ -6,7 +6,7 @@ import pytest
 
 from arbiter_server.artifacts import ArtifactDescriptor, PluginArtifactStore
 from arbiter_server.app import ArbiterApp
-from arbiter_imap.archive import ArchiveItem
+from arbiter_imap.archive import ArchiveItem, Restore
 from arbiter_imap.config import (
     IMAPAccessPolicyConfig,
     IMAPConfig,
@@ -245,10 +245,14 @@ class FakeIMAPClient:
     def archive_message(self, *, target: object, uids: list[str]) -> list[ArchiveItem]:
         raise AssertionError("archive_message should not be called")
 
-    def unarchive_message(
-        self, *, folder: str, uid: str, uid_validity: str
+    def restore_message(
+        self, *, restore: Restore, folder: str, uid: str, uid_validity: str
     ) -> dict[str, object]:
-        raise AssertionError("unarchive_message should not be called")
+        raise AssertionError("restore_message should not be called")
+
+    def move_to_trash(self, *, folder: str, uid: str, trash: str) -> ArchiveItem:
+        self.move_message(source_folder=folder, uid=uid, destination_folder=trash)
+        return ArchiveItem(uid, destination=trash, status="moved")
 
     def move_message(
         self, *, source_folder: str, uid: str, destination_folder: str
@@ -473,6 +477,7 @@ def _expected_imap_operations(
         "delete": "deny",
         "archive": "deny",
         "unarchive": "deny",
+        "undelete": "deny",
         "update_draft": "deny",
         "delete_draft": "deny",
         "folder_append": folder_append,
@@ -696,6 +701,22 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
             },
         ),
         (
+            "undelete_message",
+            {
+                "account": "personal",
+                "folder": "Trash",
+                "message_id": "51",
+                "uid_validity": "2",
+            },
+            {
+                "operation": "undelete_message",
+                "account": "personal",
+                "folder": "Trash",
+                "message_id": "51",
+                "uid_validity": "2",
+            },
+        ),
+        (
             "move_message",
             {
                 "account": "personal",
@@ -841,6 +862,7 @@ def test_list_accounts_returns_service_grouped_summaries() -> None:
                         "delete": "deny",
                         "archive": "deny",
                         "unarchive": "deny",
+                        "undelete": "deny",
                         "update_draft": "deny",
                         "delete_draft": "deny",
                         "folder_append": "deny",
@@ -1826,6 +1848,8 @@ def test_imap_mutations_use_configured_account_policy() -> None:
         "folder": "INBOX",
         "message_id": "42",
         "permanent": True,
+        "managed": False,
+        "undo_available": False,
         "destination_folder": None,
     }
     assert factory.clients[0].move_calls == [
@@ -1850,6 +1874,9 @@ def test_delete_message_soft_deletes_to_accessible_trash_folder() -> None:
         "folder": "INBOX",
         "message_id": "42",
         "permanent": False,
+        "managed": False,
+        "undo_available": False,
+        "status": "moved",
         "destination_folder": "Trash",
     }
     assert factory.clients[1].move_calls == [
@@ -1873,6 +1900,8 @@ def test_delete_message_falls_back_to_permanent_without_accessible_trash() -> No
         "folder": "INBOX",
         "message_id": "42",
         "permanent": True,
+        "managed": False,
+        "undo_available": False,
         "destination_folder": None,
     }
     assert factory.clients[0].delete_calls == [{"folder": "INBOX", "uid": "42"}]
