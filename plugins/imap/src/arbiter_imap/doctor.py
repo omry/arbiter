@@ -28,6 +28,8 @@ def _impact(
     kind = folder.metadata.kind
     allow = IMAPOperationDecision.allow
     operations = []
+    if kind == IMAPFolderKind.QUARANTINE:
+        return "blocks quarantine and message visibility checks"
     if kind == IMAPFolderKind.DRAFTS:
         if folder.policy.folder_append == allow:
             operations.append("save_draft")
@@ -93,7 +95,7 @@ def folder_findings(
         box = listed.get(name)
         if box is not None and box.selectable:
             continue
-        if not folder.access.allowed:
+        if not folder.access.allowed and kind != IMAPFolderKind.QUARANTINE:
             state = "access denied by policy"
         elif box is not None:
             state = "listed but not selectable"

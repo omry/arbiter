@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
@@ -25,6 +25,12 @@ from .archive import (
     archive_uids,
     copy_uid_mapping,
     unavailable,
+)
+from .quarantine import (
+    QuarantineMove,
+    identity_key,
+    message_identity,
+    quarantine_folder,
 )
 from .drafts import appended_uid, draft_flags, draft_support, is_managed
 from .policy import IMAPPolicyResolver, canonical_folder_name, resolve_folder_metadata
@@ -190,6 +196,32 @@ def _supports_mapped_move(server: imaplib.IMAP4) -> bool:
     return "IMAP4REV2" in caps or {"MOVE", "UIDPLUS"} <= caps
 
 
+def _quarantine_problem(
+    server: imaplib.IMAP4, boxes: Sequence[IMAPMailbox], target: str
+) -> str | None:
+    if not _supports_mapped_move(server):
+        return "Quarantine requires native MOVE and UID mapping."
+    matching = [box for box in boxes if box.name.casefold() == target.casefold()]
+    if len(matching) != 1 or matching[0].name != target or not matching[0].selectable:
+        return "The quarantine mailbox is missing, ambiguous or not selectable."
+    if any(
+        flag.lower()
+        in {
+            r"\all",
+            r"\flagged",
+            r"\important",
+            r"\trash",
+            r"\junk",
+            r"\drafts",
+            r"\sent",
+            r"\archive",
+        }
+        for flag in matching[0].flags
+    ):
+        return "Quarantine requires a dedicated mailbox."
+    return None
+
+
 def _restore_support(server: imaplib.IMAP4, restore: Restore) -> str | None:
     if not _supports_mapped_move(server):
         return "native MOVE and UIDPLUS are required"
@@ -221,6 +253,26 @@ class IMAPClient:
                     support[folder] = _restore_support(
                         server, restore
                     ), annotation_support(server)
+            if target := quarantine_folder(self._config):
+                problem = _quarantine_problem(
+                    server, self._list_folders(server), target
+                )
+                annotations = AnnotationSupport("unverified")
+                if not problem:
+                    probe_guid = identity_key(server) == "X-GUID"
+                    try:
+                        self._quarantined_ids(server, target)
+                        annotations = annotation_support(server)
+                        if probe_guid:
+                            self._check_guid_support(server, folders)
+                    except OperationError as exc:
+                        if (
+                            not probe_guid
+                            or exc.domain_code != "quarantine_unavailable"
+                        ):
+                            raise
+                        problem = exc.message
+                support[target] = problem, annotations
         return support
 
     def list_folders(self) -> list[IMAPMailbox]:
@@ -306,24 +358,166 @@ class IMAPClient:
                 return False, "CREATE acknowledged but folder is not selectable"
             return True, "created"
 
+    def _identities(
+        self,
+        server: imaplib.IMAP4,
+        uids: Sequence[str],
+        *,
+        missing: set[str] | None = None,
+    ) -> list[str]:
+        key = identity_key(server)
+        identities = []
+        for start in range(0, len(uids), 100):
+            batch = uids[start : start + 100]
+            with metadata_literal_guard(server):
+                status, data = server.uid("FETCH", ",".join(batch), f"(UID {key})")
+            self._expect_ok(status, data, "fetch message identities")
+            invalid: set[str] = set()
+            try:
+                rows = fetch_attributes_by_uid(
+                    [] if data == [None] else data,
+                    batch,
+                    required_attribute=key.encode(),
+                    allow_missing=missing is not None,
+                    invalid_uids=invalid,
+                )
+                if invalid:
+                    raise ValueError
+            except ValueError:
+                raise unavailable(
+                    "Cannot verify message identities.", "quarantine"
+                ) from None
+            # Only ordinary source operations can skip vanished UIDs. Never
+            # skip a missing identity when establishing quarantine membership.
+            if missing is not None:
+                missing.update(set(batch) - rows.keys())
+            identities.extend(
+                message_identity(key, row[key.encode()]) for row in rows.values()
+            )
+        return identities
+
+    def _quarantined_ids(self, server: imaplib.IMAP4, target: str) -> set[str]:
+        # The mailbox is authoritative even after restart or manual recovery.
+        self._select_folder(server, target, readonly=True)
+        uids = self._search_uids(server, "ALL", require_response=True)
+        if not uids and identity_key(server) == "X-GUID":
+            # Even an empty quarantine must reject servers without GUID search.
+            try:
+                matches = self._search_uids(
+                    server, "X-GUID", '"arbiter-probe"', require_response=True
+                )
+            except IMAPOperationError as exc:
+                if exc.domain_code != "command_rejected":
+                    raise
+                raise unavailable(
+                    "Quarantine requires OBJECTID, Gmail message IDs or Dovecot X-GUID.",
+                    "quarantine",
+                ) from None
+            if matches:
+                raise unavailable("Quarantine membership changed.", "quarantine")
+        return set(self._identities(server, uids))
+
+    def _check_guid_support(
+        self, server: imaplib.IMAP4, folders: Sequence[str]
+    ) -> None:
+        # Doctor starts in quarantine. Only examine an accessible folder if empty.
+        for folder in (None, *folders):
+            if folder is not None:
+                self._select_folder(server, folder, readonly=True)
+            uids = self._search_uids(server, "UID", "*", require_response=True)
+            if uids:
+                self._move_identity(server, uids[-1])
+                return
+        raise unavailable(
+            "Cannot verify X-GUID until a checked mailbox contains a message.",
+            "quarantine",
+        )
+
+    def _move_identity(self, server: imaplib.IMAP4, uid: str) -> str:
+        (identity,) = self._identities(server, [uid])
+        if identity_key(server) == "X-GUID":
+            # Scope both tests to this UID since copies can share a GUID.
+            if self._search_uids(
+                server, "UID", uid, "X-GUID", identity, require_response=True
+            ) != [uid] or self._search_uids(
+                server, "UID", uid, "NOT", "X-GUID", identity, require_response=True
+            ):
+                raise unavailable("Cannot verify X-GUID search.", "quarantine")
+        return identity
+
+    def _select_messages(
+        self,
+        server: imaplib.IMAP4,
+        folder: str,
+        uids: Sequence[str] = (),
+        *,
+        readonly: bool,
+        missing: set[str] | None = None,
+    ) -> set[str]:
+        target = quarantine_folder(self._config)
+        hidden = self._quarantined_ids(server, target) if target else set()
+        self._select_folder(server, folder, readonly=readonly)
+        if hidden and uids:
+            absent = set() if missing is None else missing
+            if hidden.intersection(self._identities(server, uids, missing=absent)):
+                raise PluginPolicyError(
+                    "imap",
+                    "Message access denied.",
+                    domain_code="message_access_denied",
+                )
+            if absent and missing is None:
+                raise IMAPOperationError(
+                    "Requested message no longer exists",
+                    code="not_found",
+                    domain_code="message_not_found",
+                    transient="no",
+                    replay="safe",
+                )
+        return hidden
+
+    def _visible_page(
+        self,
+        server: imaplib.IMAP4,
+        folder: str,
+        limit: int,
+        offset: int,
+        *criteria: str | bytes,
+    ) -> IMAPMessagePage:
+        hidden = self._select_messages(server, folder, readonly=True)
+        # Apply exclusions before COUNT, SAVE and PARTIAL, including Gmail raw queries.
+        exclusions = [
+            arg
+            for value in sorted(hidden)
+            for arg in ("NOT", identity_key(server), value)
+        ]
+        window = self._latest_uids(server, limit, *criteria, *exclusions, offset=offset)
+        missing: set[str] = set()
+        if hidden and hidden.intersection(
+            self._identities(server, window.uids, missing=missing)
+        ):
+            raise unavailable(
+                "Server returned a quarantined search result.", "quarantine"
+            )
+        return IMAPMessagePage(
+            self._fetch_summaries(
+                server, [uid for uid in window.uids if uid not in missing]
+            ),
+            window.count,
+            window.pagination_supported,
+        )
+
     def list_messages(
         self, *, folder: str, limit: int, offset: int = 0
     ) -> IMAPMessagePage:
         validate_imap_string(folder, argument="folder")
         with self._session() as server:
-            self._select_folder(server, folder, readonly=True)
-            window = self._latest_uids(server, limit, "ALL", offset=offset)
-            return IMAPMessagePage(
-                self._fetch_summaries(server, window.uids),
-                window.count,
-                window.pagination_supported,
-            )
+            return self._visible_page(server, folder, limit, offset, "ALL")
 
     def get_message(self, *, folder: str, uid: str) -> FetchedIMAPMessage:
         validate_imap_string(folder, argument="folder")
         self._validate_uid(uid)
         with self._session() as server:
-            self._select_folder(server, folder, readonly=True)
+            self._select_messages(server, folder, [uid], readonly=True)
             return self._fetch_message(server, uid)
 
     def get_attachment(
@@ -336,7 +530,7 @@ class IMAPClient:
         validate_imap_string(folder, argument="folder")
         self._validate_uid(uid)
         with self._session() as server:
-            self._select_folder(server, folder, readonly=True)
+            self._select_messages(server, folder, [uid], readonly=True)
             message_bytes = self._fetch_message_bytes(server, uid)
         email_message = BytesParser(policy=policy.default).parsebytes(message_bytes)
         return self._extract_attachment_content(
@@ -358,14 +552,14 @@ class IMAPClient:
 
     def read_reply_source(self, *, folder: str, uid: str) -> tuple[bytes, str]:
         with self._session() as server:
-            self._select_folder(server, folder, readonly=True)
+            self._select_messages(server, folder, [uid], readonly=True)
             validity = self._uid_validity(server)
             return self._fetch_message_bytes(server, uid), validity
 
     def mark_answered(self, *, folder: str, uid: str, uid_validity: str) -> None:
         self._validate_uid(uid)
         with self._session() as server:
-            self._select_folder(server, folder, readonly=False)
+            self._select_messages(server, folder, [uid], readonly=False)
             if self._uid_validity(server) != uid_validity:
                 raise IMAPOperationError("Reply source mailbox changed")
             # A successful STORE can match zero messages. Require the updated flags.
@@ -388,7 +582,7 @@ class IMAPClient:
         validate_imap_string(folder, argument="folder")
         self._validate_uid(uid)
         with self._session() as server:
-            self._select_folder(server, folder, readonly=True)
+            self._select_messages(server, folder, [uid], readonly=True)
             return self._fetch_message_bytes(server, uid)
 
     def search_messages(
@@ -436,18 +630,12 @@ class IMAPClient:
                     transient="no",
                     replay="safe",
                 )
-            self._select_folder(server, folder, readonly=True)
             criteria = search_criteria(
                 values,
                 utf8_enabled=getattr(server, "utf8_enabled", False),
                 seen=seen,
             )
-            window = self._latest_uids(server, limit, *criteria, offset=offset)
-            return IMAPMessagePage(
-                self._fetch_summaries(server, window.uids),
-                window.count,
-                window.pagination_supported,
-            )
+            return self._visible_page(server, folder, limit, offset, *criteria)
 
     def archive_message(
         self, *, target: ArchiveTarget, uids: list[str]
@@ -461,9 +649,18 @@ class IMAPClient:
         groups: dict[str, list[ArchiveItem]] = {}
         try:
             with self._session() as server:
-                self._select_folder(server, target.source, readonly=False)
+                missing: set[str] = set()
+                self._select_messages(
+                    server, target.source, values, readonly=False, missing=missing
+                )
+                for item in items:
+                    if item.uid in missing:
+                        item.status = "missing"
+                present = [item for item in items if item.status != "missing"]
+                if not present:
+                    return items
                 try:
-                    self._route_archive(server, target, items, groups)
+                    self._route_archive(server, target, present, groups)
                     if not groups:
                         return items
                     mailboxes = self._list_folders(server)
@@ -829,8 +1026,8 @@ class IMAPClient:
                     verified.add(uid)
         return verified
 
-    def _restore_flags(
-        self, server: imaplib.IMAP4, uid: str, restore: Restore
+    def _verified_flags(
+        self, server: imaplib.IMAP4, uid: str, source: str
     ) -> set[bytes]:
         status, data = server.uid("FETCH", uid, "(UID FLAGS)")
         self._expect_ok(status, data, "fetch message flags")
@@ -853,7 +1050,7 @@ class IMAPClient:
         if not isinstance(flags, list) or not all(isinstance(f, bytes) for f in flags):
             raise IMAPOperationError(
                 "Unverified message flags",
-                domain_code=f"{restore.source}_flags_unverified",
+                domain_code=f"{source}_flags_unverified",
                 message="Could not verify flags for this UID.",
                 replay="safe",
             )
@@ -912,7 +1109,7 @@ class IMAPClient:
         cleanup = "unattempted"
         try:
             with self._session() as server:
-                self._select_folder(server, folder, readonly=False)
+                self._select_messages(server, folder, [uid], readonly=False)
                 if self._uid_validity(server) != uid_validity:
                     raise unavailable(
                         f"{restore.source.capitalize()} UIDVALIDITY changed. Refresh the message identifiers.",
@@ -923,7 +1120,7 @@ class IMAPClient:
                     raise unavailable(
                         f"Cannot {restore.permission}: {problem}.", restore.source
                     )
-                flags = self._restore_flags(server, uid, restore)
+                flags = self._verified_flags(server, uid, restore.source)
                 if restore.marker.encode() not in flags or b"\\deleted" in flags:
                     raise PluginValidationError(
                         "imap",
@@ -972,8 +1169,8 @@ class IMAPClient:
                 if status.upper() in {"BAD", "NO"}:
                     cleanup = "failed"
                 self._expect_ok(status, data, "remove management marker")
-                if restore.marker.encode() in self._restore_flags(
-                    server, item.destination_uid, restore
+                if restore.marker.encode() in self._verified_flags(
+                    server, item.destination_uid, restore.source
                 ):
                     cleanup = "failed"
                     raise IMAPOperationError("Management marker still present")
@@ -1036,6 +1233,102 @@ class IMAPClient:
             # LOGOUT cannot undo a confirmed move and verified cleanup.
         return {**result, "marker_cleanup": cleanup}
 
+    def quarantine_move(
+        self,
+        *,
+        source: str,
+        destination: str,
+        uid: str,
+        undo: QuarantineMove | None = None,
+        claim: Callable[[], None] | None = None,
+    ) -> QuarantineMove:
+        """Move one UID, with no COPY fallback and no caller-chosen recovery target."""
+        if (undo is None) != (claim is None):
+            raise ValueError("Undo requires a receipt claim")
+        item = ArchiveItem(uid)
+        result = None
+        try:
+            with self._session() as server:
+                boxes = self._list_folders(server)
+                problem = _quarantine_problem(
+                    server, boxes, source if undo else destination
+                )
+                if problem:
+                    raise unavailable(problem, "quarantine")
+                origin = destination if undo else source
+                if not any(
+                    box.selectable
+                    and canonical_folder_name(box.name) == canonical_folder_name(origin)
+                    for box in boxes
+                ):
+                    raise unavailable(
+                        "Original mailbox missing or not selectable.", "quarantine"
+                    )
+                if undo:
+                    self._select_folder(server, destination, readonly=True)
+                    hidden = set()
+                else:
+                    hidden = self._quarantined_ids(server, destination)
+                target_validity = self._uid_validity(server)
+                self._select_folder(server, source, readonly=False)
+                validity = self._uid_validity(server)
+                if undo and (
+                    validity != undo.validity or target_validity != undo.origin_validity
+                ):
+                    raise unavailable(
+                        "Mailbox UIDVALIDITY changed. Recover manually.", "quarantine"
+                    )
+                if b"\\deleted" in self._verified_flags(server, uid, "quarantine"):
+                    raise unavailable("Message is marked for deletion.", "quarantine")
+                identity = self._move_identity(server, uid)
+                if identity in hidden or (undo and identity != undo.identity):
+                    raise unavailable("Message identity is not eligible.", "quarantine")
+                if claim:
+                    claim()
+                self._transfer_managed(server, destination, [item])
+                if item.error:
+                    raise item.error
+                if not item.destination_uid or item.validity != target_validity:
+                    raise IMAPOperationError("Unverified quarantine destination")
+                self._select_folder(server, destination, readonly=True)
+                if self._uid_validity(server) != target_validity or self._identities(
+                    server, [item.destination_uid]
+                ) != [identity]:
+                    raise IMAPOperationError("Unverified moved message")
+                # Confirm the mapped UID is visible to the same membership query
+                # used by subsequent requests, even on a provider with delayed views.
+                if not undo and item.destination_uid not in self._search_uids(
+                    server, "ALL", require_response=True
+                ):
+                    raise IMAPOperationError("Cannot confirm quarantine membership")
+                result = QuarantineMove(
+                    source,
+                    validity,
+                    destination,
+                    item.destination_uid,
+                    target_validity,
+                    identity,
+                )
+        except (OperationError, imaplib.IMAP4.error, OSError, ValueError) as exc:
+            if item.status in ("unattempted", "failed"):
+                if isinstance(exc, OperationError):
+                    exc.replay = (
+                        "safe" if item.status == "unattempted" or not undo else "unsafe"
+                    )
+                    raise
+                raise imap_operation_error(exc, replay="safe") from None
+            if result is None:
+                raise OperationError(
+                    "partial_failure",
+                    "Could not confirm the move. Have a human check both folders before retrying.",
+                    plugin="imap",
+                    domain_code="quarantine_move_uncertain",
+                    replay="unsafe",
+                    details={"status": "uncertain"},
+                ) from None
+            # An error during logout cannot undo the mapped move.
+        return result
+
     def move_to_trash(self, *, folder: str, uid: str, trash: str) -> ArchiveItem:
         self._validate_uid(uid)
         validate_imap_string(trash, argument="destination_folder")
@@ -1044,7 +1337,7 @@ class IMAPClient:
         copyuid_read = False
         try:
             with self._session() as server:
-                self._select_folder(server, folder, readonly=False)
+                self._select_messages(server, folder, [uid], readonly=False)
                 server.response("COPYUID")
                 item.status = "uncertain"
                 try:
@@ -1119,13 +1412,13 @@ class IMAPClient:
         validate_imap_string(destination_folder, argument="destination_folder")
         self._validate_uid(uid)
         with self._session() as server:
-            self._select_folder(server, source_folder, readonly=False)
+            self._select_messages(server, source_folder, [uid], readonly=False)
             if (
                 resolve_folder_metadata(self._config.folders, destination_folder).kind
                 == IMAPFolderKind.TRASH
             ):
                 try:
-                    flags = self._restore_flags(server, uid, UNDELETE)
+                    flags = self._verified_flags(server, uid, UNDELETE.source)
                 except OperationError as exc:
                     exc.replay = "safe"
                     raise
@@ -1174,7 +1467,7 @@ class IMAPClient:
         validate_imap_string(folder, argument="folder")
         self._validate_uid(uid)
         with self._session() as server:
-            self._select_folder(server, folder, readonly=False)
+            self._select_messages(server, folder, [uid], readonly=False)
             operation = "+FLAGS.SILENT" if read else "-FLAGS.SILENT"
             status, data = server.uid(
                 "STORE",
@@ -1188,7 +1481,7 @@ class IMAPClient:
         validate_imap_string(folder, argument="folder")
         self._validate_uid(uid)
         with self._session() as server:
-            self._select_folder(server, folder, readonly=True)
+            self._select_messages(server, folder, [uid], readonly=True)
             return self._fetch_flags(server, uid)
 
     def update_message_flags(
@@ -1204,7 +1497,7 @@ class IMAPClient:
         formatted_add = self._format_flag_list(add_flags)
         formatted_remove = self._format_flag_list(remove_flags)
         with self._session() as server:
-            self._select_folder(server, folder, readonly=False)
+            self._select_messages(server, folder, [uid], readonly=False)
             if add_flags:
                 status, data = server.uid(
                     "STORE",
@@ -1243,7 +1536,7 @@ class IMAPClient:
         validate_imap_string(folder, argument="folder")
         self._validate_uid(uid)
         with self._session() as server:
-            self._select_folder(server, folder, readonly=False)
+            self._select_messages(server, folder, [uid], readonly=False)
             self._mark_deleted(server, uid)
             try:
                 self._expunge_uid(server, uid, "expunge deleted message")
@@ -1262,7 +1555,7 @@ class IMAPClient:
     def read_draft_flags(self, *, folder: str, uid: str) -> tuple[list[str], str]:
         self._validate_uid(uid)
         with self._session() as server:
-            self._select_folder(server, folder, readonly=True)
+            self._select_messages(server, folder, [uid], readonly=True)
             return (
                 draft_flags(server, uid, allow_missing=True),
                 self._uid_validity(server),
@@ -1282,7 +1575,7 @@ class IMAPClient:
         with self._session() as server:
             # LIST alone does not prove that the configured Trash can be opened.
             self._select_folder(server, trash, readonly=True)
-            self._select_folder(server, folder, readonly=False)
+            self._select_messages(server, folder, [uid], readonly=False)
             if self._uid_validity(server) != uid_validity:
                 raise PluginValidationError(
                     "imap",
@@ -1571,9 +1864,12 @@ class IMAPClient:
         self,
         server: imaplib.IMAP4 | imaplib.IMAP4_SSL,
         *criteria: str | bytes,
+        require_response: bool = False,
     ) -> list[str]:
         data = search_command(server, (None, *criteria), self._expect_ok)
         if data == [None] or not data:
+            if require_response:
+                raise unavailable("Missing quarantine SEARCH response.", "quarantine")
             return []
         if len(data) != 1 or not isinstance(data[0], bytes):
             raise IMAPOperationError(

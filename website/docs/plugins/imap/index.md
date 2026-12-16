@@ -21,6 +21,8 @@ but they do not provide IMAP credentials or transport settings.
 | `imap:get_message` | Read one message and its attachment inventory. |
 | `imap:get_raw_message` | Export original message bytes as a one-time `.eml` artifact with SHA-256 and fetch metadata. |
 | `imap:get_attachment` | Materialize one attachment as an Arbiter artifact when HTTP artifact delivery is available. |
+| [`imap:quarantine_message`](./behavior#quarantine) | Isolate one suspicious message across the account's folders. |
+| [`imap:undo_quarantine`](./behavior#quarantine) | Return that message to its source with a short-lived, single-use receipt. |
 | [`imap:archive_message`](./behavior#archiving) | Archive one UID or a list from one folder, grouped by destination year when configured. |
 | [`imap:unarchive_message`](./behavior#unarchiving) | Restore one managed archive message to its recorded folder or INBOX. |
 | `imap:move_message` | Move a message to an allowed destination. |
