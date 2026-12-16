@@ -179,6 +179,23 @@ can advertise native MOVE and UID mapping while omitting persistent keyword
 information during read-only inspection. Arbiter checks again during restore.
 The only restore destination is [INBOX](./behavior#unarchiving).
 
+### Enable undelete
+
+Set the account's Trash folder to `kind: TRASH`. Allow folder access to Trash
+and INBOX, then grant `undelete` on Trash in the policy. For example,
+
+```yaml
+folders:
+  Trash:
+    undelete: allow
+```
+
+This permission defaults to `deny` and is independent of `delete`, `move`
+and `unarchive`. The [undelete operation](./behavior#undeleting) requires
+native MOVE with UID mapping and persistent keywords. The live check reports
+INBOX-only support or explains what it could not verify. Read-only inspection
+can omit keyword support, so Arbiter checks again at execution.
+
 ## Policy Shape
 
 The policy file contains the folder access and operation guardrails:
@@ -196,6 +213,7 @@ operation_defaults:
   unarchive: deny
   mark_read: deny
   delete: deny
+  undelete: deny
   folder_append: deny
 ```
 

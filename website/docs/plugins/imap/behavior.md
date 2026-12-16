@@ -694,6 +694,63 @@ Non-permanent `imap:delete_message` uses an accessible configured TRASH folder
 when delete is allowed. Moving a message into a folder marked `kind: TRASH` is
 also treated as a delete policy decision for the source folder.
 
+Before a generic move into configured TRASH, Arbiter fetches the exact source
+UID's flags. It refuses the move if the flags cannot be verified or already
+include `arbiter-deleted`. A move out of Trash preserves that marker, so a later
+generic move back into Trash is refused. Use `imap:delete_message` to start a
+new delete lifecycle.
+
+On servers with UIDPLUS or IMAP4rev2, a successful MOVE needs a COPYUID mapping
+for the requested UID before Arbiter reports it as moved. If COPYUID is absent,
+the operation returns `partial_failure` with `delete_mapping_unknown` and
+unsafe replay. The same uncertain result applies when COPYUID is malformed or
+does not map the requested UID. A MOVE-only server can confirm a move with a
+tagged OK response, but it cannot provide destination identifiers or undo.
+An explicit MOVE BAD without COPYUID and a rejected fallback COPY are definite
+rejections with safe replay. MOVE NO remains uncertain because it can follow
+partial progress.
+
 If delete is allowed but no accessible TRASH folder can be resolved, config
 checks and live checks warn that `imap:delete_message` will permanently delete
 messages for that account.
+
+## Undeleting
+
+Only `imap:delete_message` marks a moved message with `arbiter-deleted`.
+For example, delete UID `42` from Work.
+
+```bash
+arbiter op run imap:delete_message --args '{"account":"bot","folder":"Work","message_id":"42"}'
+```
+
+Check `permanent` first. Permanent deletion has no undo. For a move,
+`managed` means Arbiter verified the marker in Trash. If `undo_available`
+is true, use the returned `destination_folder`, `destination_message_id`
+and `destination_uid_validity`. The source UID can refer to unrelated mail
+in Trash. For example, if the destination values are `Trash`, `142` and `73`, run
+
+```bash
+arbiter op run imap:undelete_message --args '{
+  "account": "bot", "folder": "Trash", "message_id": "142", "uid_validity": "73"
+}'
+```
+
+Arbiter rechecks [permission and folder access](./configure#enable-undelete),
+UIDVALIDITY and the marker. Only `imap:delete_message` sets
+`arbiter-deleted`. A generic move into configured Trash refuses a message that
+already has this marker or whose flags cannot be verified. Discarded drafts and
+older unmarked mail do not qualify. A purged message cannot be restored. Other
+IMAP clients can copy or forge markers. Use this feature only with trusted
+mailbox clients.
+
+Restoration always goes to INBOX. It preserves read status and unrelated
+flags, removes the marker and verifies its absence. Original-folder tracking
+is not available. Success returns the new INBOX identifiers and
+`marker_cleanup: cleared`.
+
+- If a move succeeded without reliable mapping or marker verification, inspect
+  Trash and refresh its identifiers. Never guess a UID or repeat the deletion.
+  A copy followed by source cleanup can succeed without native restore support.
+- For an uncertain move or incomplete copy cleanup, inspect both folders before
+  retrying. If restoration reports `status: moved` with incomplete marker
+  cleanup, inspect the mapped INBOX message and do not repeat the move.

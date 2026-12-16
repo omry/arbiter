@@ -18,7 +18,8 @@ class MailTlsMode(str, Enum):
 
 MANAGED_DRAFT_FLAG = "arbiter-managed"
 ARCHIVED_FLAG = "arbiter-archived"
-RESERVED_FLAGS = {MANAGED_DRAFT_FLAG, ARCHIVED_FLAG, "arbiter-deleted"}
+DELETED_FLAG = "arbiter-deleted"
+RESERVED_FLAGS = {MANAGED_DRAFT_FLAG, ARCHIVED_FLAG, DELETED_FLAG}
 
 
 class IMAPFlagMode(str, Enum):
@@ -153,6 +154,7 @@ class IMAPFolderOperationPolicyConfig:
     move: Any = None
     archive: IMAPOperationDecision | None = None
     unarchive: IMAPOperationDecision | None = None
+    undelete: IMAPOperationDecision | None = None
     mark_read: IMAPOperationDecision | None = None
     delete: IMAPOperationDecision | None = None
     update_draft: IMAPOperationDecision | None = None
@@ -169,6 +171,7 @@ class IMAPFolderPolicyDefaultsConfig:
     move: Any = False
     archive: IMAPOperationDecision = IMAPOperationDecision.deny
     unarchive: IMAPOperationDecision = IMAPOperationDecision.deny
+    undelete: IMAPOperationDecision = IMAPOperationDecision.deny
     mark_read: IMAPOperationDecision = IMAPOperationDecision.deny
     delete: IMAPOperationDecision = IMAPOperationDecision.deny
     update_draft: IMAPOperationDecision = IMAPOperationDecision.deny

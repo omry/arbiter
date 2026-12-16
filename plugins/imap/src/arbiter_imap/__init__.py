@@ -26,12 +26,14 @@ from arbiter_server.errors import (
 from arbiter_server.version import distribution_version
 
 from .archive import (
-    ARCHIVE_KINDS,
+    Restore,
+    UNARCHIVE,
+    UNDELETE,
     ArchiveItem,
     ArchiveTarget,
     active_archive,
     archive_uids,
-    unarchive_denial,
+    restore_for_kind,
     unavailable,
 )
 from .config import (
@@ -170,8 +172,10 @@ class IMAPClientProtocol(Protocol):
         self, *, target: ArchiveTarget, uids: list[str]
     ) -> list[ArchiveItem]: ...
 
-    def unarchive_message(
-        self, *, folder: str, uid: str, uid_validity: str
+    def move_to_trash(self, *, folder: str, uid: str, trash: str) -> ArchiveItem: ...
+
+    def restore_message(
+        self, *, restore: Restore, folder: str, uid: str, uid_validity: str
     ) -> dict[str, object]: ...
 
     def move_message(
@@ -314,6 +318,7 @@ IMAP_OPERATION_ARGUMENTS: Mapping[str, tuple[_OperationArgumentSpec, ...]] = {
     "search_folders": ("account", "query", "root", ("recursive", True)),
     "archive_message": ("account", "message_id", "folder"),
     "unarchive_message": ("account", "folder", "message_id", "uid_validity"),
+    "undelete_message": ("account", "folder", "message_id", "uid_validity"),
     "move_message": ("account", "message_id", "destination_folder", "folder"),
     "mark_message_read": ("account", "message_id", "folder", ("read", True)),
     "get_message_flags": ("account", "message_id", "folder"),
@@ -520,21 +525,23 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 checked_drafts = False
                 for name, problem in support.items():
                     folder = resolver.resolve_folder(name)
-                    if folder.metadata.kind in ARCHIVE_KINDS:
-                        denial = unarchive_denial(resolver, name)
+                    if restore := restore_for_kind(folder.metadata.kind):
+                        denial = restore.denial(resolver, name)
                         if denial:
-                            guidance.append(f"{name}: unarchive unavailable. {denial}")
+                            guidance.append(
+                                f"{name}: {restore.permission} disabled. {denial}"
+                            )
                         elif not any(
                             n.isascii() and n.upper() == "INBOX" for n in server_folders
                         ):
                             warning_messages.append(
-                                f"{name}: unarchive unavailable. INBOX is not selectable."
+                                f"{name}: {restore.permission} unavailable. INBOX is not selectable."
                             )
                         else:
                             status = (
-                                f"unarchive unavailable or unverified: {problem}"
+                                f"{restore.permission} unavailable or unverified: {problem}"
                                 if problem
-                                else "INBOX-only unarchive for verified markers"
+                                else f"INBOX-only {restore.permission} for verified markers"
                             )
                             warning_messages.append(
                                 f"{name}: {status}. Original-folder restoration is unavailable."
@@ -1008,27 +1015,51 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     "imap", f"{name} must be a positive IMAP identifier"
                 )
 
-    def _prepare_unarchive(
-        self, account: str, folder: str, message_id: str, uid_validity: str
+    def _prepare_restore(
+        self,
+        restore: Restore,
+        account: str,
+        folder: str,
+        message_id: str,
+        uid_validity: str,
     ) -> IMAPConfig:
-        config = self._resolve_account_config("unarchive_message", account)
+        config = self._resolve_account_config(f"{restore.permission}_message", account)
         if not isinstance(folder, str) or not folder:
             raise PluginValidationError(
-                "imap", "Unarchive requires an explicit archive folder"
+                "imap", f"{restore.permission.capitalize()} requires an explicit folder"
             )
         validate_imap_string(folder, argument="folder")
         self._validate_managed_ids(message_id, uid_validity)
-        denial = unarchive_denial(self._resolver(config), folder)
+        denial = restore.denial(self._resolver(config), folder)
         if denial:
-            raise PluginPolicyError("imap", denial, domain_code="unarchive_denied")
+            raise PluginPolicyError(
+                "imap", denial, domain_code=f"{restore.permission}_denied"
+            )
         return config
 
     def unarchive_message(
         self, account: str, folder: str, message_id: str, uid_validity: str
     ) -> dict[str, object]:
-        config = self._prepare_unarchive(account, folder, message_id, uid_validity)
-        result = self._make_client(config).unarchive_message(
-            folder=folder, uid=message_id, uid_validity=uid_validity
+        return self._restore(UNARCHIVE, account, folder, message_id, uid_validity)
+
+    def undelete_message(
+        self, account: str, folder: str, message_id: str, uid_validity: str
+    ) -> dict[str, object]:
+        return self._restore(UNDELETE, account, folder, message_id, uid_validity)
+
+    def _restore(
+        self,
+        restore: Restore,
+        account: str,
+        folder: str,
+        message_id: str,
+        uid_validity: str,
+    ) -> dict[str, object]:
+        config = self._prepare_restore(
+            restore, account, folder, message_id, uid_validity
+        )
+        result = self._make_client(config).restore_message(
+            restore=restore, folder=folder, uid=message_id, uid_validity=uid_validity
         )
         return {
             "ok": True,
@@ -1079,7 +1110,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         }
         # The marker and current policy establish eligibility. Restore rechecks both.
         eligible = {
-            name: unarchive_denial(target.resolver, name) is None
+            name: UNARCHIVE.denial(target.resolver, name) is None
             for name in {
                 item.destination for item in items if item.managed and item.destination
             }
@@ -1315,9 +1346,10 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                         {"folder": folder, "check": check} for folder, check in checks
                     ],
                 }
-            if operation == "unarchive_message":
+            if operation in ("unarchive_message", "undelete_message"):
                 folder = cast(str, arguments.get("folder"))
-                self._prepare_unarchive(
+                self._prepare_restore(
+                    UNDELETE if operation == "undelete_message" else UNARCHIVE,
                     account,
                     folder,
                     cast(str, arguments.get("message_id")),
@@ -1451,37 +1483,38 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             permanent=permanent,
         )
         self._require_decision(prepared.decision)
-        permanent_delete = prepared.permanent
-        if permanent_delete:
-            self._make_client(prepared.imap_config).delete_message(
-                folder=prepared.folder.name,
-                uid=prepared.uid,
-            )
-            destination_folder = None
-        else:
-            destination = self._resolve_trash_destination(account, prepared.imap_config)
-            if destination is None:
-                self._make_client(prepared.imap_config).delete_message(
-                    folder=prepared.folder.name,
-                    uid=prepared.uid,
-                )
-                permanent_delete = True
-                destination_folder = None
-            else:
-                self._make_client(prepared.imap_config).move_message(
-                    source_folder=prepared.folder.name,
-                    uid=prepared.uid,
-                    destination_folder=destination.name,
-                )
-                destination_folder = destination.name
-        return {
+        config = prepared.imap_config
+        destination = (
+            None
+            if prepared.permanent
+            else self._resolve_trash_destination(account, config)
+        )
+        client = self._make_client(config)
+        source = prepared.folder.name
+        result: dict[str, object] = {
             "ok": True,
             "account": account,
-            "folder": prepared.folder.name,
+            "folder": source,
             "message_id": prepared.uid,
-            "permanent": permanent_delete,
-            "destination_folder": destination_folder,
+            "permanent": destination is None,
         }
+        if destination is None:
+            client.delete_message(folder=source, uid=prepared.uid)
+            return {
+                **result,
+                "destination_folder": None,
+                "managed": False,
+                "undo_available": False,
+            }
+        item = client.move_to_trash(
+            folder=source, uid=prepared.uid, trash=destination.name
+        )
+        eligible = (
+            item.managed
+            and item.restore_supported
+            and UNDELETE.denial(self._resolver(config), destination.name) is None
+        )
+        return {**result, **item.result(undo_available=eligible)}
 
     def check_sent_copy(self, *, account: str, folder: str) -> None:
         """Check the internal SMTP copy destination without issuing IMAP commands."""
@@ -1935,6 +1968,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 ),
                 "archive": imap_policy.operation_defaults.archive.value,
                 "unarchive": imap_policy.operation_defaults.unarchive.value,
+                "undelete": imap_policy.operation_defaults.undelete.value,
                 "mark_read": imap_policy.operation_defaults.mark_read.value,
                 "delete": imap_policy.operation_defaults.delete.value,
                 "update_draft": imap_policy.operation_defaults.update_draft.value,
@@ -2262,6 +2296,7 @@ operation_defaults:
   move: false
   archive: deny
   unarchive: deny
+  undelete: deny
   mark_read: deny
   delete: deny
   folder_append: deny

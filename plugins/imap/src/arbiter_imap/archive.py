@@ -15,7 +15,13 @@ from arbiter_server.errors import (
     PluginValidationError,
 )
 
-from .config import IMAPConfig, IMAPFolderKind, IMAPOperationDecision
+from .config import (
+    ARCHIVED_FLAG,
+    DELETED_FLAG,
+    IMAPConfig,
+    IMAPFolderKind,
+    IMAPOperationDecision,
+)
 from .fetch import Value
 from .mailbox import IMAPMailbox
 from .policy import IMAPPolicyResolver
@@ -49,19 +55,35 @@ def active_archive(config: IMAPConfig) -> str | None:
 ARCHIVE_KINDS = (IMAPFolderKind.ARCHIVE, IMAPFolderKind.ACTIVE_ARCHIVE)
 
 
-def unarchive_denial(resolver: IMAPPolicyResolver, folder: str) -> str | None:
-    source = resolver.resolve_folder(folder)
-    if not source.access.allowed:
-        return "The source folder is not accessible."
-    if source.metadata.kind not in ARCHIVE_KINDS or (
-        folder.isascii() and folder.upper() == "INBOX"
-    ):
-        return "Unarchive requires an ARCHIVE or ACTIVE_ARCHIVE folder distinct from INBOX."
-    if source.policy.unarchive is not IMAPOperationDecision.allow:
-        return "Unarchive is not allowed on this folder."
-    if not resolver.accessible("INBOX"):
-        return "The INBOX destination is not accessible."
-    return None
+@dataclass(frozen=True)
+class Restore:
+    permission: Literal["unarchive", "undelete"]
+    marker: str
+    kinds: tuple[IMAPFolderKind, ...]
+    source: str
+
+    def denial(self, resolver: IMAPPolicyResolver, folder: str) -> str | None:
+        resolved = resolver.resolve_folder(folder)
+        if not resolved.access.allowed:
+            return "The source folder is not accessible."
+        if resolved.metadata.kind not in self.kinds or (
+            folder.isascii() and folder.upper() == "INBOX"
+        ):
+            kinds = " or ".join(kind.name for kind in self.kinds)
+            return f"{self.permission.capitalize()} requires a folder of kind {kinds} distinct from INBOX."
+        if getattr(resolved.policy, self.permission) is not IMAPOperationDecision.allow:
+            return f"{self.permission.capitalize()} is not allowed on this folder."
+        if not resolver.accessible("INBOX"):
+            return "The INBOX destination is not accessible."
+        return None
+
+
+UNARCHIVE = Restore("unarchive", ARCHIVED_FLAG, ARCHIVE_KINDS, "archive")
+UNDELETE = Restore("undelete", DELETED_FLAG, (IMAPFolderKind.TRASH,), "trash")
+
+
+def restore_for_kind(kind: IMAPFolderKind | None) -> Restore | None:
+    return next((r for r in (UNARCHIVE, UNDELETE) if kind in r.kinds), None)
 
 
 def archive_year(attributes: Mapping[bytes, Value]) -> str:
@@ -89,12 +111,12 @@ def archive_year(attributes: Mapping[bytes, Value]) -> str:
     )
 
 
-def unavailable(reason: str) -> OperationError:
+def unavailable(reason: str, source: str = "archive") -> OperationError:
     return OperationError(
         "conflict",
         reason,
         plugin="imap",
-        domain_code="archive_unavailable",
+        domain_code=f"{source}_unavailable",
         replay="safe",
     )
 
@@ -190,6 +212,7 @@ class ArchiveItem:
     destination_uid: str | None = None
     validity: str | None = None
     managed: bool = False
+    restore_supported: bool = False
     error: OperationError | None = None
 
     def result(self, *, undo_available: bool = False) -> dict[str, object]:

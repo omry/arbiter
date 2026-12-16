@@ -25,6 +25,7 @@ but they do not provide IMAP credentials or transport settings.
 | [`imap:unarchive_message`](./behavior#unarchiving) | Restore one managed archive message to INBOX. |
 | `imap:move_message` | Move a message to an allowed destination. |
 | `imap:delete_message` | Delete a message, normally by moving it to TRASH. |
+| [`imap:undelete_message`](./behavior#undeleting) | Restore one managed Trash message to INBOX. |
 | `imap:mark_message_read` | Mark one message read or unread. |
 | `imap:get_message_flags` | Inspect message flags allowed by policy. |
 | `imap:update_message_flags` | Add or remove message flags allowed by policy. |
