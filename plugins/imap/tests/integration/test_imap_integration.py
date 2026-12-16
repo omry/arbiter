@@ -25,6 +25,8 @@ from arbiter_imap.config import (
     IMAPFolderAccessRuleConfig,
     IMAPFolderConfig,
     IMAPFolderKind,
+    IMAPFolderPolicyDefaultsConfig,
+    IMAPOperationDecision,
     MailTlsMode,
 )
 
@@ -2665,3 +2667,103 @@ def test_personal_inbox_unread_search_and_read_preserve_the_unread_set(
     assert any(c.endswith('EXAMINE "INBOX"') for c in commands)
     assert any("UID FETCH 3 (BODY.PEEK[" in c for c in commands)
     assert not any(re.search(r"BODY\[", c) and "PEEK" not in c for c in commands)
+
+
+def test_unarchive_round_trip_to_inbox_over_imap(
+    imap_server_factory, monkeypatch
+) -> None:
+    from arbiter_imap import IMAPRuntime
+
+    original = _LocalIMAPServerRunner._response
+    mail = {
+        "INBOX": {"1": {r"\Seen", "project"}},
+        "Work": {"2": {"other"}},
+        "Archive.2026": {},
+    }
+    selected = ""
+
+    def respond(self, tag, command, rest):
+        nonlocal selected
+        if command == "LIST":
+            return (f'* LIST () "/" "Archive.2026"\r\n{tag} OK listed\r\n').encode()
+        if command == "SELECT":
+            selected = self._mailbox_name(rest)
+            return b"* OK [PERMANENTFLAGS (\\Seen \\*)] permanent\r\n" + original(
+                self, tag, command, rest
+            )
+        if command != "UID":
+            return original(self, tag, command, rest)
+        action, uid, args = rest.split(" ", 2)
+        flags = mail[selected][uid]
+        response = ""
+        if action == "FETCH":
+            attr = (
+                f"FLAGS ({' '.join(flags)})"
+                if args == "(UID FLAGS)"
+                else 'INTERNALDATE "12-Mar-2026 00:00:00 +0000"'
+            )
+            response = f"* 1 FETCH ({attr} UID {uid})\r\n"
+        elif action == "MOVE":
+            dest = self._mailbox_name(args)
+            moved = str(int(uid) + 10)
+            mail[dest][moved] = mail[selected].pop(uid)
+            response = f"* OK [COPYUID 1 {uid} {moved}] moved\r\n"
+        elif action == "STORE":
+            if args == "+FLAGS.SILENT (arbiter-archived)":
+                flags.add("arbiter-archived")
+            else:
+                assert args == "-FLAGS.SILENT (arbiter-archived)"
+                flags.remove("arbiter-archived")
+        else:
+            pytest.fail(action)
+        return (response + f"{tag} OK done\r\n").encode()
+
+    monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
+    server = imap_server_factory(selectable_mailboxes=set(mail))
+    template = "Archive.{year}"
+    config = IMAPConfig(
+        host=server.host,
+        port=server.port,
+        username="user@example.com",
+        password="secret",
+        tls=MailTlsMode.none,
+        folders={template: IMAPFolderConfig(kind=IMAPFolderKind.ACTIVE_ARCHIVE)},
+    )
+    policy = IMAPAccessPolicyConfig(
+        folder_access=IMAPFolderAccessConfig(
+            rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+        ),
+        operation_defaults=IMAPFolderPolicyDefaultsConfig(
+            archive=IMAPOperationDecision.allow,
+            unarchive=IMAPOperationDecision.allow,
+        ),
+    )
+    runtime = IMAPRuntime(
+        accounts={"test": config},
+        policies={"bot": policy},
+        imap_client_factory=IMAPClient,
+    )
+    for folder, uid in [("INBOX", "1"), ("Work", "2")]:
+        archived = runtime.archive_message("test", uid, folder=folder)
+        assert archived["managed"] and archived["undo_available"]
+        archive_uid = str(archived["destination_message_id"])
+        assert "arbiter-archived" in mail["Archive.2026"][archive_uid]
+        assert archived["destination_uid_validity"] == "1"
+    for uid in ["11", "12"]:
+        result = runtime.unarchive_message("test", "Archive.2026", uid, "1")
+        assert result["marker_cleanup"] == "cleared"
+        inbox_uid = str(result["destination_message_id"])
+        assert "arbiter-archived" not in mail["INBOX"][inbox_uid]
+    archived_again = runtime.archive_message("test", "21", folder="INBOX")
+    assert archived_again["managed"] and archived_again["undo_available"]
+    assert archived_again["destination_message_id"] == "31"
+    assert "arbiter-archived" in mail["Archive.2026"]["31"]
+    restored_again = runtime.unarchive_message("test", "Archive.2026", "31", "1")
+    assert restored_again["marker_cleanup"] == "cleared"
+    assert restored_again["destination_message_id"] == "41"
+    assert "arbiter-archived" not in mail["INBOX"]["41"]
+    assert mail == {
+        "INBOX": {"22": {"other"}, "41": {r"\Seen", "project"}},
+        "Work": {},
+        "Archive.2026": {},
+    }

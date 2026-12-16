@@ -1749,3 +1749,234 @@ def test_initial_archive_metadata_disconnect_returns_ordered_rows(monkeypatch):
     assert all(row["error"]["retry"]["replay"] == "safe" for row in rows)
     assert result["replay"] == "safe"
     assert not server.writes
+
+
+RESTORE = {
+    "account": "me",
+    "folder": "Archives/2022",
+    "message_id": "142",
+    "uid_validity": "73",
+}
+
+
+@pytest.fixture
+def restore(monkeypatch):
+    runtime, server, config, policy = runtime_for(monkeypatch)
+    policy.folders["Archives/*"] = IMAPFolderOperationPolicyConfig(
+        unarchive=IMAPOperationDecision.allow
+    )
+    server.marked.add("142")
+    return runtime, server, config, policy
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"folder": None},
+        {"folder": ""},
+        {"folder": "Archives/old"},
+        {"folder": "INBOX"},
+        {"message_id": "1,2"},
+        {"message_id": ["142"]},
+        {"message_id": "0"},
+        {"uid_validity": "4294967296"},
+        {"uid_validity": "01"},
+        {"uid_validity": 73},
+    ],
+)
+def test_unarchive_requires_explicit_folder_and_one_id_pair(restore, change) -> None:
+    runtime, server, _, _ = restore
+    args = {**RESTORE, **change}
+    assert runtime.check_operation("unarchive_message", args)["allowed"] is False
+    with pytest.raises(OperationError):
+        runtime.unarchive_message(**args)
+    assert not server.calls
+
+
+@pytest.mark.parametrize("denied", ["source", "destination", "unarchive"])
+def test_unarchive_requires_both_access_rules_and_separate_permission(
+    restore, denied
+) -> None:
+    runtime, server, _, policy = restore
+    policy.operation_defaults.move = True
+    policy.operation_defaults.archive = IMAPOperationDecision.allow
+    if denied == "unarchive":
+        policy.folders.clear()
+    else:
+        policy.folder_access.rules.append(
+            IMAPFolderAccessRuleConfig(
+                deny_exact="inbox" if denied == "destination" else RESTORE["folder"]
+            )
+        )
+    assert runtime.check_operation("unarchive_message", RESTORE)["allowed"] is False
+    with pytest.raises(PluginPolicyError):
+        runtime.unarchive_message(**RESTORE)
+    assert not server.calls
+
+
+def test_undo_eligibility_uses_destination_policy_and_verified_marker(restore) -> None:
+    runtime, server, _, policy = restore
+    server.marked.clear()
+    assert runtime.archive_message("me", "42")["undo_available"] is True
+    server.metadata += [b'2 (UID 43 INTERNALDATE "12-Dec-2022 00:00:00 +0000")']
+    server.lost.add("143")
+    rows = runtime.archive_message("me", ["43", "42"])["results"]
+    assert [row["undo_available"] for row in rows] == [False, True]
+    projection: Any = public_policy_config(policy)
+    assert projection["operation_defaults"]["unarchive"] == "deny"
+    del policy.folders["Archives/*"]
+    result = runtime.archive_message("me", "42")
+    assert result["managed"] is True and result["undo_available"] is False
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [None],
+        [],
+        [b"1 (UID 142 FLAGS ())"],
+        [b"1 (UID 142 FLAGS (arbiter-managed arbiter-deleted))"],
+        [rb"1 (UID 142 FLAGS (arbiter-archived \Deleted))"],
+        [b"1 (UID 141 FLAGS (arbiter-archived))", b"2 (UID 142 FLAGS ())"],
+        [b"1 (UID 142 FLAGS (arbiter-archived))", b"2 (UID 142 FLAGS ())"],
+        [b"1 (UID 142 FLAGS (arbiter-archived)"],
+        [b"1 (FLAGS (arbiter-archived))"],
+    ],
+)
+def test_unarchive_requires_verified_marker_for_exact_uid(
+    restore, monkeypatch, rows
+) -> None:
+    runtime, server, _, _ = restore
+
+    def fetch(command, *args):
+        assert (command, *args) == ("FETCH", "142", "(UID FLAGS)")
+        return "OK", rows
+
+    monkeypatch.setattr(server, "uid", fetch)
+    with pytest.raises(OperationError) as exc:
+        runtime.unarchive_message(**RESTORE)
+    if rows in ([None], []):
+        assert exc.value.code == "not_found"
+        assert exc.value.domain_code == "message_not_found"
+    elif rows in (
+        [b"1 (UID 142 FLAGS ())"],
+        [b"1 (UID 142 FLAGS (arbiter-managed arbiter-deleted))"],
+        [rb"1 (UID 142 FLAGS (arbiter-archived \Deleted))"],
+        [b"1 (UID 141 FLAGS (arbiter-archived))", b"2 (UID 142 FLAGS ())"],
+    ):
+        assert exc.value.code == "conflict"
+        assert exc.value.domain_code == "archive_not_managed"
+    else:
+        assert exc.value.code == "upstream_protocol_error"
+        assert exc.value.domain_code == "archive_flags_unverified"
+    assert exc.value.replay == "safe"
+    assert not any(call[0] in {"MOVE", "STORE"} for call in server.writes)
+
+
+@pytest.mark.parametrize("reason", ["validity", "move", "mapping", "persistence"])
+def test_unarchive_preflight_refuses_before_any_write(restore, reason) -> None:
+    runtime, server, _, _ = restore
+    if reason == "validity":
+        server.validity = b"74"
+    elif reason == "persistence":
+        server.permanent = rb"(\Seen)"
+    else:
+        server.capabilities = ("UIDPLUS",) if reason == "move" else ("MOVE",)
+    with pytest.raises(OperationError) as exc:
+        runtime.unarchive_message(**RESTORE)
+    assert exc.value.replay == "safe"
+    assert not server.writes
+
+
+@pytest.mark.parametrize(
+    "problem, outcome, cleanup",
+    [
+        ("bad_mapping", "uncertain", "unattempted"),
+        ("move_lost", "uncertain", "unattempted"),
+        ("uidvalidity", "moved", "unattempted"),
+        ("rejected", "moved", "failed"),
+        ("lost", "moved", "uncertain"),
+        ("retained", "moved", "failed"),
+        ("verification", "moved", "uncertain"),
+    ],
+)
+def test_unarchive_partial_results(
+    restore, monkeypatch, problem, outcome, cleanup
+) -> None:
+    runtime, server, _, _ = restore
+    original = server.uid
+
+    def respond(command, *args):
+        if command == "MOVE":
+            if problem == "bad_mapping":
+                server.mapping["142"] = b"73 141 242"
+            if problem == "uidvalidity":
+                server.validity = b"74"
+            reply = original(command, *args)
+            if problem == "move_lost":
+                raise imaplib.IMAP4.abort("private")
+            return reply
+        if command == "STORE":
+            assert args == ("242", "-FLAGS.SILENT", "(arbiter-archived)")
+            if problem == "lost":
+                raise TimeoutError("private")
+            if problem == "rejected":
+                return "NO", [b"private"]
+        if command == "FETCH" and args[0] == "242" and problem == "verification":
+            return "OK", [None]
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", respond)
+    with pytest.raises(OperationError) as failure:
+        runtime.unarchive_message(**RESTORE)
+    error = failure.value
+    assert error.code == "partial_failure" and error.replay == "unsafe"
+    assert error.details["status"] == outcome
+    assert error.details["marker_cleanup"] == cleanup
+    assert "private" not in str(error.to_dict())
+    if problem != "bad_mapping":
+        assert error.details["destination_message_id"] == "242"
+    if cleanup == "unattempted":
+        assert server.writes == [("MOVE", "142", '"INBOX"')]
+
+
+@pytest.mark.parametrize(
+    "kind", [IMAPFolderKind.ARCHIVE, IMAPFolderKind.ACTIVE_ARCHIVE]
+)
+def test_unarchive_policy_preview_and_restore_without_move(
+    restore, monkeypatch, kind
+) -> None:
+    runtime, server, config, policy = restore
+    config.folders = {RESTORE["folder"]: IMAPFolderConfig(kind=kind)}
+    check = runtime.check_operation("unarchive_message", RESTORE)
+    assert check["allowed"] is True
+    assert check["evidence"]["destination_folder"] == "INBOX"
+    assert check["evidence"]["marker_verification_pending"]
+    with pytest.raises(PluginPolicyError):
+        runtime.move_message("me", "142", "INBOX", folder=RESTORE["folder"])
+    assert not server.calls
+    original = server.uid
+
+    def respond(command, *args):
+        if command == "STORE":
+            server.calls.append((command, *args))
+            return "OK", []
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", respond)
+    result = runtime.unarchive_message(**RESTORE)
+    assert (
+        result["ok"]
+        and result["status"] == "moved"
+        and result["marker_cleanup"] == "cleared"
+    )
+    assert result["destination_message_id"] == "242"
+    assert result["destination_uid_validity"] == "73"
+    assert server.calls == [
+        ("SELECT", '"Archives/2022"'),
+        ("FETCH", "142", "(UID FLAGS)"),
+        ("MOVE", "142", '"INBOX"'),
+        ("SELECT", '"INBOX"'),
+        ("STORE", "242", "-FLAGS.SILENT", "(arbiter-archived)"),
+        ("FETCH", "242", "(UID FLAGS)"),
+    ]
