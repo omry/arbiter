@@ -101,6 +101,16 @@ class ArchiveMessageInput:
 
 
 @dataclass(frozen=True)
+class UndoQuarantineInput:
+    account: str = field(metadata={"description": "Configured IMAP account name."})
+    receipt: str = field(
+        metadata={
+            "description": "Single-use receipt returned by quarantine_message on this account."
+        }
+    )
+
+
+@dataclass(frozen=True)
 class RestoreMessageInput:
     account: str = field(metadata={"description": "Configured IMAP account name."})
     folder: str = field(
@@ -565,6 +575,23 @@ IMAP_OPERATION_DESCRIPTORS = (
             "Reconcile uncertain moves before retrying."
         ),
         input_schema=ArchiveMessageInput,
+    ),
+    OperationDescriptor(
+        name="quarantine_message",
+        description=(
+            "Isolate one UID in the account's private QUARANTINE folder. "
+            "Requires quarantine permission on the source. If undo is available, "
+            "keep the returned receipt private and use it before the deadline."
+        ),
+        input_schema=GetMessageInput,
+    ),
+    OperationDescriptor(
+        name="undo_quarantine",
+        description=(
+            "Use an unexpired single-use receipt to return one quarantined message "
+            "to its original folder. No other destination or message can be selected."
+        ),
+        input_schema=UndoQuarantineInput,
     ),
     OperationDescriptor(
         name="unarchive_message",

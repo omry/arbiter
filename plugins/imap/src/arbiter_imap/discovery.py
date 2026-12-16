@@ -19,6 +19,7 @@ def public_account_config(config: object) -> dict[str, object]:
     account = cast(IMAPConfig, config)
     return {
         "default_folder": account.default_folder,
+        "quarantine_undo_seconds": account.quarantine_undo_seconds,
         "folders": {
             name: {"description": folder.description, "kind": folder.kind}
             for name, folder in account.folders.items()
@@ -69,6 +70,7 @@ def _operation_policy(
         "archive": config.archive,
         "unarchive": config.unarchive,
         "undelete": config.undelete,
+        "quarantine": config.quarantine,
         "mark_read": config.mark_read,
         "delete": config.delete,
         "update_draft": config.update_draft,

@@ -23,6 +23,7 @@ from arbiter_imap.config import (
 )
 from arbiter_imap.fetch import fetch_attributes_by_uid
 from arbiter_imap.discovery import public_policy_config
+from arbiter_imap.quarantine import message_identity
 from arbiter_server.errors import OperationError, PluginPolicyError
 from arbiter_server.services import ConfigCheckError
 
@@ -50,10 +51,10 @@ class Mailbox:
         self.mapping: dict[str, bytes] = {}
         self.roots = [b'() "/" ""']
         self._response_limit_exceeded = False
+        self.search_result: bytes | None = b""
 
     def select(self, name, readonly):
-        assert readonly is False
-        self.calls.append(("SELECT", name))
+        self.calls.append(("EXAMINE" if readonly else "SELECT", name))
         return "OK", [b"1"]
 
     def list(self, *args):
@@ -74,10 +75,17 @@ class Mailbox:
 
     def uid(self, command, *args):
         self.calls.append((command, *args))
+        if command == "SEARCH":
+            return "OK", [self.search_result]
         uids = args[0].split(",")
         if command == "STORE" and args[1] == "ANNOTATION":
             return ("NO" if self.reject_origin else "OK"), []
         if command == "FETCH":
+            if args[1] == "(UID EMAILID)":
+                return "OK", [
+                    f"{i} (UID {uid} EMAILID (M{int(uid)%100}))".encode()
+                    for i, uid in enumerate(uids, 1)
+                ]
             if args[1].startswith("(UID ANNOTATION"):
                 return "OK", [
                     b"1 (UID "
@@ -104,6 +112,8 @@ class Mailbox:
                 if uid in self.marked:
                     self.marked.remove(uid)
                     self.marked.add(dest)
+            if args[1] == '"Isolation"':
+                self.search_result = " ".join(destinations).encode()
             mapping = f"73 {args[0]} {','.join(destinations)}".encode()
             if "UIDPLUS" in self.capabilities or "IMAP4REV2" in self.capabilities:
                 self.codes = [self.mapping.get(args[0], mapping) or None]
@@ -123,7 +133,9 @@ class Mailbox:
     @property
     def writes(self):
         return [
-            call for call in self.calls if call[0] not in ("SELECT", "FETCH", "LIST")
+            call
+            for call in self.calls
+            if call[0] not in ("SELECT", "EXAMINE", "SEARCH", "FETCH", "LIST")
         ]
 
 
@@ -2377,3 +2389,413 @@ def test_trash_copy_records_origin_after_source_cleanup(trash):
     )
     assert server.writes[index + 2][:3] == ("STORE", "142", "ANNOTATION")
     assert "/vendor/arbiter/trash-origin" in server.writes[index + 2][3]
+
+
+@pytest.fixture
+def quarantine(monkeypatch):
+    runtime, server, config, policy = runtime_for(monkeypatch, template="Archive")
+    config.folders["Isolation"] = IMAPFolderConfig(kind=IMAPFolderKind.QUARANTINE)
+    policy.folders["INBOX"].quarantine = IMAPOperationDecision.allow
+    server.rows.append(b'() "/" "Isolation"')
+    server.capabilities += ("OBJECTID",)
+    return runtime, server, config, policy
+
+
+@pytest.mark.parametrize(
+    "name", ["INBOX", "inbox", "*", "Bad?", "Q[1]", "Q/{year}", " ", "Inbox.Also"]
+)
+def test_quarantine_requires_one_literal_nondefault_folder(quarantine, name):
+    _, _, config, policy = quarantine
+    if name != "Inbox.Also":
+        del config.folders["Isolation"]
+    config.folders[name] = IMAPFolderConfig(kind=IMAPFolderKind.QUARANTINE)
+    with pytest.raises(ConfigCheckError, match="QUARANTINE"):
+        IMAPServicePlugin().check_config(
+            accounts={"me": config}, policies={"bot": policy}
+        )
+
+
+@pytest.mark.parametrize("message_id", [None, ["1"], "0", "4294967296", "42,43", "1:*"])
+def test_quarantine_validates_one_uid_before_connecting(quarantine, message_id):
+    runtime, server, _, _ = quarantine
+    with pytest.raises(OperationError):
+        runtime.quarantine_message("me", message_id)
+    assert not server.calls
+
+
+def test_quarantine_permission_and_route_are_independent(quarantine):
+    runtime, server, config, policy = quarantine
+    policy.operation_defaults.move = True
+    policy.operation_defaults.delete = IMAPOperationDecision.allow
+    policy.operation_defaults.folder_append = IMAPOperationDecision.allow
+    for call in [
+        lambda: runtime.quarantine_message("me", "42", "Work"),
+        lambda: runtime.get_message("me", "42", "isolation"),
+        lambda: runtime.search_messages("me", folder="Isolation", query="x"),
+        lambda: runtime.list_messages("me", "Isolation"),
+        lambda: runtime.move_message("me", "42", "Isolation"),
+        lambda: runtime.move_message("me", "42", "Work", "Isolation"),
+        lambda: runtime.delete_message("me", "42", "Isolation", permanent=True),
+        lambda: runtime.append_message(
+            account="me", folder="Isolation", message="test"
+        ),
+    ]:
+        with pytest.raises(PluginPolicyError):
+            call()
+    args = {"account": "me", "message_id": "42"}
+    assert runtime.check_operation("quarantine_message", args)["allowed"]
+    del config.folders["Isolation"]
+    assert not runtime.check_operation("quarantine_message", args)["allowed"]
+    with pytest.raises(OperationError, match="QUARANTINE"):
+        runtime.quarantine_message("me", "42")
+    assert not server.calls
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "missing",
+        "ambiguous",
+        "noselect",
+        "special",
+        "move",
+        "mapping",
+        "identity",
+        "deleted",
+        "no_search",
+    ],
+)
+def test_quarantine_preflight_refuses_before_writing(quarantine, problem):
+    runtime, server, _, _ = quarantine
+    if problem == "missing":
+        server.rows.pop()
+    elif problem == "ambiguous":
+        server.rows.append(b'() "/" "ISOLATION"')
+    elif problem in ("noselect", "special"):
+        flag = "Noselect" if problem == "noselect" else "All"
+        server.rows[-1] = f'(\\{flag}) "/" "Isolation"'.encode()
+    elif problem == "deleted":
+        server.flag_rows = [rb"1 (UID 42 FLAGS (\Deleted))"]
+    elif problem == "no_search":
+        server.search_result = None
+    else:
+        missing = {"move": "MOVE", "mapping": "UIDPLUS", "identity": "OBJECTID"}[
+            problem
+        ]
+        server.capabilities = tuple(c for c in server.capabilities if c != missing)
+    with pytest.raises(OperationError) as exc:
+        runtime.quarantine_message("me", "42")
+    assert exc.value.replay == "safe" and not server.writes
+
+
+@pytest.mark.parametrize(
+    "value", [None, [], b"", b"x\r\n", b"\x00", b"\xff", b"a" * 256]
+)
+def test_quarantine_rejects_invalid_guid(value):
+    with pytest.raises(OperationError, match="Invalid cross-folder"):
+        message_identity("X-GUID", value)
+
+
+def test_quarantine_quotes_maildir_guid():
+    assert message_identity("X-GUID", rb'a.b"c\d,S=1') == r'"a.b\"c\\d,S=1"'
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "missing",
+        "wrong_uid",
+        "ignored_not",
+        "no_response",
+        "rejected",
+        "changed",
+        "undo",
+    ],
+)
+def test_quarantine_requires_verified_guid(quarantine, monkeypatch, problem):
+    runtime, server, _, _ = quarantine
+    server.capabilities = ("MOVE", "UIDPLUS")
+    original = server.uid
+
+    def respond(command, *args):
+        if command == "FETCH" and args[1] == "(UID X-GUID)":
+            uid = args[0]
+            guid = "changed" if problem == "changed" and uid == "142" else "a.b,S=1"
+            return "OK", [f"1 (UID {uid} X-GUID {guid})".encode()]
+        if command == "SEARCH" and args[1] == "UID":
+            uid = args[2].encode()
+            assert args[-2:] == ("X-GUID", '"a.b,S=1"')
+            if "NOT" in args:
+                if problem == "no_response":
+                    return "OK", [None]
+                return "OK", [uid if problem == "ignored_not" else b""]
+            if problem == "rejected":
+                return "NO", []
+            if problem == "missing" or (problem == "undo" and uid == b"142"):
+                return "OK", [b""]
+            return "OK", [b"43" if problem == "wrong_uid" else uid]
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", respond)
+    if problem == "undo":
+        receipt = runtime.quarantine_message("me", "42")["receipt"]
+        with pytest.raises(OperationError, match="Cannot verify X-GUID"):
+            runtime.undo_quarantine("me", receipt)
+        assert runtime.check_operation(
+            "undo_quarantine", {"account": "me", "receipt": receipt}
+        )["allowed"]
+        assert server.writes == [("MOVE", "42", '"Isolation"')]
+        return
+    with pytest.raises(OperationError) as exc:
+        runtime.quarantine_message("me", "42")
+    if problem == "changed":
+        assert exc.value.domain_code == "quarantine_move_uncertain"
+        assert exc.value.replay == "unsafe"
+        assert server.writes == [("MOVE", "42", '"Isolation"')]
+    else:
+        assert exc.value.replay == "safe" and not server.writes
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "bad",
+        "no",
+        "abort",
+        "no_mapping",
+        "wrong_uid",
+        "wrong_validity",
+        "identity",
+        "unlisted",
+    ],
+)
+def test_quarantine_move_error_truth(quarantine, monkeypatch, problem):
+    runtime, server, _, _ = quarantine
+    server.mapping["42"] = {
+        "no_mapping": b"",
+        "wrong_uid": b"73 41 142",
+        "wrong_validity": b"74 42 142",
+        "identity": b"73 42 143",
+    }.get(problem, b"73 42 142")
+    original = server.uid
+
+    def uid(command, *args):
+        if command == "MOVE" and problem in ("bad", "no", "abort"):
+            server.calls.append((command, *args))
+            if problem == "abort":
+                raise imaplib.IMAP4.abort("disconnected")
+            return problem.upper(), []
+        if command == "SEARCH" and problem == "unlisted":
+            return "OK", [b""]
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", uid)
+    with pytest.raises(OperationError) as exc:
+        runtime.quarantine_message("me", "42")
+    if problem == "bad":
+        assert (exc.value.domain_code, exc.value.replay) == ("command_rejected", "safe")
+    else:
+        assert (exc.value.domain_code, exc.value.replay) == (
+            "quarantine_move_uncertain",
+            "unsafe",
+        )
+    assert server.writes == [("MOVE", "42", '"Isolation"')]
+    if problem == "unlisted":
+        assert ("FETCH", "142", "(UID EMAILID)") in server.calls
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_quarantine_archive_distinguishes_absent_uid_from_invalid_identity(
+    quarantine, monkeypatch, invalid
+):
+    runtime, server, _, _ = quarantine
+    server.search_result = b"199"
+    server.rows.append(b'() "/" "Archive"')
+    server.metadata = [b"1 (UID 42)"]
+    original = server.uid
+
+    def respond(command, *args):
+        if command == "FETCH" and args == ("42,43", "(UID EMAILID)"):
+            server.calls.append((command, *args))
+            rows = [b"1 (UID 42 EMAILID (M42))"]
+            if invalid:
+                rows.append(b"2 (UID 43)")
+            return "OK", rows
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", respond)
+    batch = runtime.archive_message("me", ["42", "43"])["results"]
+    if invalid:
+        assert [item["status"] for item in batch] == ["unattempted", "unattempted"]
+        assert not server.writes
+    else:
+        assert [item["status"] for item in batch] == ["moved", "missing"]
+        assert ("MOVE", "42", '"Archive"') in server.writes
+    assert [
+        call
+        for call in server.calls
+        if call[0] in ("FETCH", "MOVE") and "43" in call[1].split(",")
+    ] == [("FETCH", "42,43", "(UID EMAILID)")]
+
+
+def test_quarantine_other_view_denied_for_every_uid_path(quarantine):
+    runtime, server, config, _ = quarantine
+    server.search_result = b"142"
+    client = runtime._make_client(config)
+    args = {"folder": "INBOX", "uid": "42"}
+    for call in [
+        lambda: client.get_message(**args),
+        lambda: client.get_raw_message(**args),
+        lambda: client.get_attachment(**args, attachment_id="1"),
+        lambda: client.read_reply_source(**args),
+        lambda: client.mark_answered(**args, uid_validity="73"),
+        lambda: client.get_message_flags(**args),
+        lambda: client.mark_message_read(**args, read=True),
+        lambda: client.update_message_flags(
+            **args, add_flags=["SEEN"], remove_flags=[]
+        ),
+        lambda: client.move_message(
+            source_folder="INBOX", uid="42", destination_folder="Work"
+        ),
+        lambda: client.delete_message(**args),
+        lambda: client.move_to_trash(**args, trash="Trash"),
+        lambda: client.read_draft_flags(**args),
+        lambda: client.change_managed_draft(
+            **args, uid_validity="73", trash="Trash", replacement=None, flags=[]
+        ),
+        lambda: runtime.archive_message("me", "42"),
+    ]:
+        with pytest.raises(PluginPolicyError) as exc:
+            call()
+        assert exc.value.domain_code == "message_access_denied"
+    with pytest.raises(OperationError):
+        runtime.quarantine_message("me", "42")
+    assert not server.writes
+    assert all(
+        call[-1] in ("(UID EMAILID)", "(UID FLAGS)")
+        for call in server.calls
+        if call[0] == "FETCH"
+    )
+
+
+def test_quarantine_undo_rechecks_policy_account_and_validity(quarantine):
+    runtime, server, config, policy = quarantine
+    runtime._accounts["other"] = config
+    receipt = runtime.quarantine_message("me", "42")["receipt"]
+    with pytest.raises(OperationError, match="invalid"):
+        runtime.undo_quarantine("other", receipt)
+    policy.folders["INBOX"].quarantine = IMAPOperationDecision.deny
+    with pytest.raises(PluginPolicyError):
+        runtime.undo_quarantine("me", receipt)
+    policy.folders["INBOX"].quarantine = IMAPOperationDecision.allow
+    server.validity = b"81"
+    with pytest.raises(OperationError, match="UIDVALIDITY"):
+        runtime.undo_quarantine("me", receipt)
+    assert len(server.writes) == 1
+    server.validity = b"73"
+    assert runtime.check_operation(
+        "undo_quarantine", {"account": "me", "receipt": receipt}
+    )["allowed"]
+    assert runtime.undo_quarantine("me", receipt)["destination_message_id"] == "242"
+    assert server.writes[-1] == ("MOVE", "142", '"INBOX"')
+
+
+@pytest.mark.parametrize(
+    "seconds,elapsed,new_seconds",
+    [(120, 120, 240), (120, 10, 10), (2, 2, 2), (120, 0, 0), (10**309, 1, 1)],
+)
+def test_quarantine_receipt_expires_without_extension(
+    quarantine, monkeypatch, seconds, elapsed, new_seconds
+):
+    runtime, server, config, _ = quarantine
+    config.quarantine_undo_seconds = seconds
+    monkeypatch.setattr("arbiter_imap.quarantine.monotonic", lambda: 5.0)
+    receipt = runtime.quarantine_message("me", "42")["receipt"]
+    config.quarantine_undo_seconds = new_seconds
+    monkeypatch.setattr("arbiter_imap.quarantine.monotonic", lambda: 5 + elapsed)
+    server.calls.clear()
+    with pytest.raises(OperationError, match="expired"):
+        runtime.undo_quarantine("me", receipt)
+    assert not server.calls
+
+
+def test_quarantine_reports_time_left_after_logout(quarantine, monkeypatch):
+    runtime, _, config, _ = quarantine
+    config.quarantine_undo_seconds = 30
+    clock = iter([0, 25.4, 30])
+    monkeypatch.setattr("arbiter_imap.quarantine.monotonic", lambda: next(clock))
+    result = runtime.quarantine_message("me", "42")
+    assert result["undo_window_seconds"] == 5
+    with pytest.raises(OperationError, match="expired"):
+        runtime.undo_quarantine("me", result["receipt"])
+
+
+def test_quarantine_receipt_expires_during_preflight(quarantine, monkeypatch):
+    runtime, server, _, _ = quarantine
+    monkeypatch.setattr("arbiter_imap.quarantine.monotonic", lambda: 0)
+    receipt = runtime.quarantine_message("me", "42")["receipt"]
+    clock = iter([119, 120])
+    monkeypatch.setattr("arbiter_imap.quarantine.monotonic", lambda: next(clock))
+    with pytest.raises(OperationError, match="expired"):
+        runtime.undo_quarantine("me", receipt)
+    assert len(server.writes) == 1
+
+
+def test_quarantine_no_undo_and_invalid_window(quarantine):
+    runtime, _, config, policy = quarantine
+    config.quarantine_undo_seconds = 0
+    result = runtime.quarantine_message("me", "42")
+    assert not result["undo_available"] and "receipt" not in result
+    config.quarantine_undo_seconds = -1
+    with pytest.raises(ConfigCheckError, match="quarantine_undo_seconds"):
+        IMAPServicePlugin().check_config(
+            accounts={"me": config}, policies={"bot": policy}
+        )
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        None,
+        b"1 (UID 142 EMAILID NIL)",
+        b"1 (UID 141 EMAILID (M42))",
+        b"1 (UID 142 EMAILID (a b))",
+    ],
+)
+def test_quarantine_unverified_membership_blocks_access(quarantine, monkeypatch, row):
+    runtime, server, _, _ = quarantine
+    server.search_result = b"142"
+    original = server.uid
+
+    def broken(command, *args):
+        if command == "FETCH":
+            return "OK", [row]
+        return original(command, *args)
+
+    monkeypatch.setattr(server, "uid", broken)
+    with pytest.raises(OperationError) as exc:
+        runtime.get_message("me", "42")
+    assert exc.value.domain_code == "quarantine_unavailable"
+    assert ("EXAMINE", '"INBOX"') not in server.calls
+
+
+def test_quarantine_undo_consumes_receipt_even_on_lost_response(
+    quarantine, monkeypatch
+):
+    runtime, server, _, _ = quarantine
+    receipt = runtime.quarantine_message("me", "42")["receipt"]
+    original = server.uid
+
+    def drop(command, *args):
+        result = original(command, *args)
+        if command == "MOVE":
+            raise imaplib.IMAP4.abort("lost response")
+        return result
+
+    monkeypatch.setattr(server, "uid", drop)
+    with pytest.raises(OperationError) as exc:
+        runtime.undo_quarantine("me", receipt)
+    assert exc.value.replay == "unsafe"
+    with pytest.raises(OperationError, match="already used"):
+        runtime.undo_quarantine("me", receipt)
+    assert len(server.writes) == 2
