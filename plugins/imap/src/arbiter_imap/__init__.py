@@ -25,6 +25,7 @@ from arbiter_server.errors import (
 )
 from arbiter_server.version import distribution_version
 
+from .annotations import AnnotationSupport
 from .archive import (
     Restore,
     UNARCHIVE,
@@ -101,7 +102,7 @@ _IMAP_READ_OPERATIONS = frozenset(
 class IMAPClientProtocol(Protocol):
     def test_connection(
         self, *, folders: Sequence[str]
-    ) -> dict[str, str | None] | None: ...
+    ) -> dict[str, tuple[str | None, AnnotationSupport]] | None: ...
 
     def read_draft_flags(self, *, folder: str, uid: str) -> tuple[list[str], str]: ...
 
@@ -523,9 +524,10 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 trashes = _accessible_trash_folders(resolver, server_folders)
                 trash = trashes[0].name if trashes else None
                 checked_drafts = False
-                for name, problem in support.items():
+                for name, (problem, annotations) in support.items():
                     folder = resolver.resolve_folder(name)
                     if restore := restore_for_kind(folder.metadata.kind):
+                        guidance.append(f"{name}: {annotations.describe()}")
                         denial = restore.denial(resolver, name)
                         if denial:
                             guidance.append(
