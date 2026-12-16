@@ -207,7 +207,7 @@ succeed with `managed: false`. Do not repeat the move to retry marking.
 Other IMAP clients can copy or forge this keyword. It indicates shared
 management and cannot prove which client moved the message.
 `undo_available: true` means the marker was verified and current policy
-permits restoration to INBOX. The message or permissions can change later.
+permits the expected restore destination. The message or permissions can change later.
 
 ## Unarchiving
 
@@ -225,27 +225,55 @@ arbiter op run imap:unarchive_message --args '{
 }'
 ```
 
-Restoration always goes to INBOX, even for mail archived from another
-folder. Arbiter does not yet record or read original-folder annotations.
 There is no destination argument. An offline policy check verifies
-[folder access and unarchive permission](./configure#enable-unarchive).
+[source access and unarchive permission](./configure#enable-unarchive).
+The [destination check](#restore-destinations) requires the message.
 At execution, Arbiter checks the archive's UIDVALIDITY and looks for
 `arbiter-archived` on that UID. Unmarked messages, messages flagged for
 deletion and unverifiable markers cannot be restored this way.
 
 The server must support native MOVE and UID mapping (`MOVE` with `UIDPLUS`
 or `IMAP4rev2`) and persistent archive keywords. After the move, Arbiter
-checks the mapped INBOX UIDVALIDITY, removes only the archive keyword and
-verifies its absence. Read status and unrelated flags stay intact.
+checks the mapped destination UIDVALIDITY before cleanup.
 
-- Success returns `status: moved`, the new INBOX identifiers and
-  `marker_cleanup: cleared`.
-- If the move is uncertain, inspect both folders before trying again.
-  Error details include the destination identifiers when available.
-- If error details say `status: moved`, do not repeat the move. Inspect
-  the mapped message in INBOX. Cleanup may be `unattempted` if Arbiter
-  could not verify the mailbox, `failed` after a rejection or retained
-  marker, or `uncertain` if confirmation was lost.
+## Restore destinations
+
+Archive and move-to-Trash share the following rules. With private IMAP
+[message annotations](https://www.rfc-editor.org/rfc/rfc5257), Arbiter records
+the actual source folder on each mapped message after the move or completed
+copy and source cleanup. The reserved entries are
+`/vendor/arbiter/archive-origin` and `/vendor/arbiter/trash-origin`.
+Before updating an origin, Arbiter removes the matching marker from the
+mapped destination UID and verifies its absence. This prevents an inherited
+marker from authorizing a previous origin if the new write fails. If the
+server refuses marker removal, inspect the destination before using restore.
+Only the matching operation writes its entry. Callers cannot set either
+value. Other clients with access to the same account can forge or copy
+origins and markers. Neither proves who moved a message.
+
+- A verified readback gives `origin_status: verified`. If the mailbox is
+  read-only for annotations, confirmed absence gives `origin_status: absent`.
+  If the value exceeds the server limit, fails to persist or cannot be
+  verified, Arbiter reports `origin_status: unverified` and skips marking.
+  A completed move still stands. Inspect the destination before taking action.
+- Restore requires a verified marker and checks access to the recorded folder.
+  A malformed origin, a read failure, or a missing, unselectable or denied
+  destination stops the operation before MOVE. Arbiter never creates a
+  missing restore folder. On servers advertising ANNOTATE,
+  ENABLE and UTF8=ACCEPT, all sessions use UTF-8 so that listed and restored
+  folder names match.
+- Only confirmed absence or unsupported private annotations allow fallback
+  to INBOX. INBOX must also be accessible in that case. A message archived
+  from Work can return to Work even if access to INBOX is denied.
+- Success returns `status: moved`, `destination_folder`, the new identifiers
+  and `marker_cleanup: cleared`. When there was a recorded origin, Arbiter
+  also verifies `origin_cleanup: cleared`. Read status, unrelated flags and
+  other annotations stay intact.
+- For an uncertain move, inspect both folders. Use the destination identifiers
+  when available. If `status: moved`, do not repeat the move. Check the mapped
+  message for incomplete cleanup. Each cleanup can be `unattempted` when
+  prerequisites fail, `failed` when data remains, or `uncertain` when Arbiter
+  cannot confirm the result.
 
 ## Search and List Performance
 
@@ -743,14 +771,13 @@ older unmarked mail do not qualify. A purged message cannot be restored. Other
 IMAP clients can copy or forge markers. Use this feature only with trusted
 mailbox clients.
 
-Restoration always goes to INBOX. It preserves read status and unrelated
-flags, removes the marker and verifies its absence. Original-folder tracking
-is not available. Success returns the new INBOX identifiers and
-`marker_cleanup: cleared`.
+The same [restore destination and cleanup rules](#restore-destinations)
+apply to Trash. For the example above, a verified Work origin sends the
+message back to Work.
 
 - If a move succeeded without reliable mapping or marker verification, inspect
   Trash and refresh its identifiers. Never guess a UID or repeat the deletion.
   A copy followed by source cleanup can succeed without native restore support.
 - For an uncertain move or incomplete copy cleanup, inspect both folders before
-  retrying. If restoration reports `status: moved` with incomplete marker
-  cleanup, inspect the mapped INBOX message and do not repeat the move.
+  retrying. If restoration reports `status: moved` with incomplete
+  cleanup, inspect the mapped destination message and do not repeat the move.

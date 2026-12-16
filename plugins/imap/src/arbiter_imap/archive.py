@@ -60,7 +60,7 @@ class Restore:
     permission: Literal["unarchive", "undelete"]
     marker: str
     kinds: tuple[IMAPFolderKind, ...]
-    source: str
+    source: Literal["archive", "trash"]
 
     def denial(self, resolver: IMAPPolicyResolver, folder: str) -> str | None:
         resolved = resolver.resolve_folder(folder)
@@ -73,8 +73,6 @@ class Restore:
             return f"{self.permission.capitalize()} requires a folder of kind {kinds} distinct from INBOX."
         if getattr(resolved.policy, self.permission) is not IMAPOperationDecision.allow:
             return f"{self.permission.capitalize()} is not allowed on this folder."
-        if not resolver.accessible("INBOX"):
-            return "The INBOX destination is not accessible."
         return None
 
 
@@ -213,6 +211,7 @@ class ArchiveItem:
     validity: str | None = None
     managed: bool = False
     restore_supported: bool = False
+    origin_status: Literal["verified", "absent", "unverified"] | None = None
     error: OperationError | None = None
 
     def result(self, *, undo_available: bool = False) -> dict[str, object]:
@@ -223,6 +222,8 @@ class ArchiveItem:
             "managed": self.managed,
             "undo_available": undo_available,
         }
+        if self.origin_status:
+            row["origin_status"] = self.origin_status
         if self.destination_uid:
             row.update(
                 destination_message_id=self.destination_uid,

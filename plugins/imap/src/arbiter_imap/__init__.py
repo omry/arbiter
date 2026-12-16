@@ -176,7 +176,13 @@ class IMAPClientProtocol(Protocol):
     def move_to_trash(self, *, folder: str, uid: str, trash: str) -> ArchiveItem: ...
 
     def restore_message(
-        self, *, restore: Restore, folder: str, uid: str, uid_validity: str
+        self,
+        *,
+        restore: Restore,
+        resolver: IMAPPolicyResolver,
+        folder: str,
+        uid: str,
+        uid_validity: str,
     ) -> dict[str, object]: ...
 
     def move_message(
@@ -533,21 +539,30 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                             guidance.append(
                                 f"{name}: {restore.permission} disabled. {denial}"
                             )
-                        elif not any(
-                            n.isascii() and n.upper() == "INBOX" for n in server_folders
-                        ):
+                        elif problem:
                             warning_messages.append(
-                                f"{name}: {restore.permission} unavailable. INBOX is not selectable."
+                                f"{name}: {restore.permission} unavailable or unverified: {problem}."
+                            )
+                        elif annotations.access == "unverified":
+                            warning_messages.append(
+                                f"{name}: Cannot verify the original folder. Restore requires a successful origin check."
                             )
                         else:
-                            status = (
-                                f"{restore.permission} unavailable or unverified: {problem}"
-                                if problem
-                                else f"INBOX-only {restore.permission} for verified markers"
-                            )
-                            warning_messages.append(
-                                f"{name}: {status}. Original-folder restoration is unavailable."
-                            )
+                            if annotations.access == "unsupported":
+                                guidance.append(
+                                    f"{name}: INBOX-only {restore.permission} for verified markers."
+                                )
+                            else:
+                                guidance.append(
+                                    f"{name}: {restore.permission} checks the recorded folder. Only an absent origin falls back to INBOX."
+                                )
+                            if not resolver.accessible("INBOX") or not any(
+                                n.isascii() and n.upper() == "INBOX"
+                                for n in server_folders
+                            ):
+                                warning_messages.append(
+                                    f"{name}: INBOX fallback unavailable."
+                                )
                         continue
                     checked_drafts = True
                     warn, hint = draft_guidance(folder, trash, problem)
@@ -1061,7 +1076,11 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             restore, account, folder, message_id, uid_validity
         )
         result = self._make_client(config).restore_message(
-            restore=restore, folder=folder, uid=message_id, uid_validity=uid_validity
+            restore=restore,
+            resolver=self._resolver(config),
+            folder=folder,
+            uid=message_id,
+            uid_validity=uid_validity,
         )
         return {
             "ok": True,
@@ -1122,6 +1141,10 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             return item.result(
                 undo_available=item.managed
                 and eligible.get(item.destination or "", False)
+                and (
+                    item.origin_status == "verified"
+                    or target.resolver.accessible("INBOX")
+                )
             )
 
         if isinstance(message_id, list):
@@ -1362,7 +1385,8 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     "allowed": True,
                     "evidence": {
                         "source_folder": folder,
-                        "destination_folder": "INBOX",
+                        "origin_check_pending": True,
+                        "destination_policy_pending": True,
                         "uid_validity_check_pending": True,
                         "marker_verification_pending": True,
                         "server_support_pending": True,
@@ -1511,10 +1535,12 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         item = client.move_to_trash(
             folder=source, uid=prepared.uid, trash=destination.name
         )
+        resolver = self._resolver(config)
         eligible = (
             item.managed
             and item.restore_supported
-            and UNDELETE.denial(self._resolver(config), destination.name) is None
+            and UNDELETE.denial(resolver, destination.name) is None
+            and (item.origin_status == "verified" or resolver.accessible("INBOX"))
         )
         return {**result, **item.result(undo_available=eligible)}
 

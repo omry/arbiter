@@ -40,6 +40,9 @@ class Mailbox:
         self.codes: list[bytes | None] = [None]
         self.validity = b"73"
         self.permanent = rb"(\*)"
+        self.annotations: bytes | None = b"2048"
+        self.origin = rb'"\"Work\""'
+        self.reject_origin = False
         self.flag_rows: list[bytes | None] | None = None
         self.marker = "Arbiter-Archived"
         self.marked: set[str] = set()
@@ -61,6 +64,8 @@ class Mailbox:
         return "OK", self.rows
 
     def response(self, name):
+        if name == "ANNOTATIONS":
+            return name, [self.annotations]
         if name == "COPYUID":
             codes = self.codes
             self.codes = [None]
@@ -70,7 +75,19 @@ class Mailbox:
     def uid(self, command, *args):
         self.calls.append((command, *args))
         uids = args[0].split(",")
+        if command == "STORE" and args[1] == "ANNOTATION":
+            return ("NO" if self.reject_origin else "OK"), []
         if command == "FETCH":
+            if args[1].startswith("(UID ANNOTATION"):
+                return "OK", [
+                    b"1 (UID "
+                    + args[0].encode()
+                    + b" ANNOTATION ("
+                    + args[1].split()[2][1:].encode()
+                    + b" (value.priv "
+                    + self.origin
+                    + b")))"
+                ]
             if args[1] == "(UID FLAGS)":
                 if self.flag_rows is not None:
                     return "OK", self.flag_rows
@@ -1806,8 +1823,8 @@ def test_unarchive_requires_explicit_folder_and_one_id_pair(restore, change) -> 
     assert not server.calls
 
 
-@pytest.mark.parametrize("denied", ["source", "destination", "unarchive"])
-def test_unarchive_requires_both_access_rules_and_separate_permission(
+@pytest.mark.parametrize("denied", ["source", "unarchive"])
+def test_unarchive_requires_source_access_and_separate_permission(
     restore, denied
 ) -> None:
     runtime, server, _, policy = restore
@@ -1817,9 +1834,7 @@ def test_unarchive_requires_both_access_rules_and_separate_permission(
         policy.folders.clear()
     else:
         policy.folder_access.rules.append(
-            IMAPFolderAccessRuleConfig(
-                deny_exact="inbox" if denied == "destination" else RESTORE["folder"]
-            )
+            IMAPFolderAccessRuleConfig(deny_exact=RESTORE["folder"])
         )
     assert runtime.check_operation("unarchive_message", RESTORE)["allowed"] is False
     with pytest.raises(PluginPolicyError):
@@ -1962,7 +1977,8 @@ def test_unarchive_policy_preview_and_restore_without_move(restore, kind) -> Non
     config.folders = {RESTORE["folder"]: IMAPFolderConfig(kind=kind)}
     check = runtime.check_operation("unarchive_message", RESTORE)
     assert check["allowed"] is True
-    assert check["evidence"]["destination_folder"] == "INBOX"
+    assert check["evidence"]["origin_check_pending"]
+    assert check["evidence"]["destination_policy_pending"]
     assert check["evidence"]["marker_verification_pending"]
     with pytest.raises(PluginPolicyError):
         runtime.move_message("me", "142", "INBOX", folder=RESTORE["folder"])
@@ -2001,9 +2017,7 @@ def trash(monkeypatch):
     return runtime, server, policy
 
 
-@pytest.mark.parametrize(
-    "reason", ["permission", "kind", "source", "destination", "uid", "validity"]
-)
+@pytest.mark.parametrize("reason", ["permission", "kind", "source", "uid", "validity"])
 def test_undelete_denied_before_connecting(trash, reason) -> None:
     runtime, server, policy = trash
     args = dict(TRASH)
@@ -2014,11 +2028,9 @@ def test_undelete_denied_before_connecting(trash, reason) -> None:
     elif reason == "kind":
         args["folder"] = "Archives/2022"
         policy.operation_defaults.undelete = IMAPOperationDecision.allow
-    elif reason in {"source", "destination"}:
+    elif reason == "source":
         policy.folder_access.rules.append(
-            IMAPFolderAccessRuleConfig(
-                deny_exact="Trash" if reason == "source" else "inbox"
-            )
+            IMAPFolderAccessRuleConfig(deny_exact="Trash")
         )
     else:
         args["message_id" if reason == "uid" else "uid_validity"] = "0"
@@ -2218,3 +2230,150 @@ def test_trash_disconnect_preserves_confirmed_progress(
         result = runtime.delete_message("me", "42")
         assert result["status"] == "moved" and not result["managed"]
         assert not result["undo_available"]
+
+
+@pytest.mark.parametrize("operation", ["unarchive", "undelete"])
+def test_denied_inbox_blocks_only_fallback(request, operation):
+    runtime, server, *_, policy = request.getfixturevalue(
+        "restore" if operation == "unarchive" else "trash"
+    )
+    args = RESTORE if operation == "unarchive" else TRASH
+    server.marked.add("142")
+    policy.folder_access.rules.append(IMAPFolderAccessRuleConfig(deny_exact="inbox"))
+    name = operation + "_message"
+    assert runtime.check_operation(name, args)["evidence"]["destination_policy_pending"]
+    with pytest.raises(PluginPolicyError):
+        getattr(runtime, name)(**args)
+    assert not server.writes
+
+
+@pytest.fixture
+def annotated(restore):
+    runtime, server, _, policy = restore
+    server.capabilities += ("ANNOTATE-EXPERIMENT-1",)
+    server.rows.append(b'() "/" "Work"')
+    return runtime, server, policy
+
+
+@pytest.mark.parametrize(
+    "problem", ["denied", "missing", "noselect", "same", "invalid", "unknown_support"]
+)
+def test_bad_origin_never_redirects_to_inbox(annotated, problem):
+    runtime, server, policy = annotated
+    if problem == "denied":
+        policy.folder_access.rules.append(IMAPFolderAccessRuleConfig(deny_exact="Work"))
+    elif problem == "missing":
+        server.rows.pop()
+    elif problem == "noselect":
+        server.rows[-1] = rb'(\Noselect) "/" "Work"'
+    elif problem == "same":
+        server.rows.append(b'() "/" "Archives/2022"')
+        server.origin = rb'"\"Archives/2022\""'
+    elif problem == "invalid":
+        server.origin = rb'"\"Work\\n\""'
+    else:
+        server.annotations = None
+    with pytest.raises(OperationError) as failure:
+        runtime.unarchive_message(**RESTORE)
+    assert failure.value.replay == "safe" and not server.writes
+    assert "Work" not in str(failure.value.to_dict())
+
+
+@pytest.mark.parametrize(
+    "problem", ["rejected", "lost", "read-only", "stale", "ambiguous"]
+)
+def test_origin_failure_keeps_move_without_granting_management(annotated, problem):
+    runtime, server, _ = annotated
+    server.marked.clear()
+    if problem == "rejected":
+        server.reject_origin = True
+    elif problem == "lost":
+        server.origin = b"NIL"
+    elif problem == "read-only":
+        server.annotations = b"READ-ONLY"
+    elif problem == "ambiguous":
+        server.mapping["42"] = b"73 43 142"
+    else:
+        server.validity = b"74"
+    result = runtime.archive_message("me", ["42"])["results"][0]
+    assert result["status"] == ("uncertain" if problem == "ambiguous" else "moved")
+    assert not result["managed"] and not result["undo_available"]
+    if problem in ("stale", "ambiguous"):
+        assert not any(call[0] == "STORE" for call in server.writes)
+    else:
+        assert result["origin_status"] == "unverified"
+    assert all("+FLAGS.SILENT" not in call for call in server.writes)
+
+
+@pytest.mark.parametrize("operation", ["archive", "delete"])
+@pytest.mark.parametrize("access", [b"READ-ONLY", b"2048"])
+def test_inherited_marker_cannot_restore_to_stale_origin(request, operation, access):
+    runtime, server, *_ = request.getfixturevalue(
+        "annotated" if operation == "archive" else "trash"
+    )
+    server.capabilities = ("UIDPLUS", "MOVE", "ANNOTATE-EXPERIMENT-1")
+    server.marked = {"42"}
+    server.annotations = access
+    server.reject_origin = True
+    result = getattr(runtime, operation + "_message")("me", "42")
+    assert result["status"] == "moved" and result["origin_status"] == "unverified"
+    assert not result["managed"] and not result["undo_available"]
+    assert result["destination_message_id"] not in server.marked
+    with pytest.raises(OperationError) as failure:
+        if operation == "archive":
+            runtime.unarchive_message(**RESTORE)
+        else:
+            runtime.undelete_message(**TRASH)
+    assert failure.value.domain_code in {"archive_not_managed", "trash_not_managed"}
+    assert sum(call[0] == "MOVE" for call in server.writes) == 1
+
+
+def test_read_only_confirmed_absence_allows_marker_and_fallback(annotated):
+    runtime, server, _ = annotated
+    server.marked.clear()
+    server.annotations = b"READ-ONLY"
+    server.origin = b"NIL"
+    result = runtime.archive_message("me", "42")
+    assert result["origin_status"] == "absent" and result["undo_available"]
+    assert runtime.unarchive_message(**RESTORE)["destination_folder"] == "INBOX"
+    assert not any("ANNOTATION" in call for call in server.writes)
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_failed_origin_cleanup_reports_marker_cleared_and_move_complete(
+    annotated, rejected
+):
+    runtime, server, policy = annotated
+    policy.folder_access.rules.append(IMAPFolderAccessRuleConfig(deny_exact="INBOX"))
+    server.reject_origin = rejected
+    with pytest.raises(OperationError) as failure:
+        runtime.unarchive_message(**RESTORE)
+    error = failure.value
+    assert (
+        error.domain_code == "unarchive_cleanup_incomplete" and error.replay == "unsafe"
+    )
+    assert (
+        error.details["status"] == "moved"
+        and error.details["destination_folder"] == "Work"
+    )
+    assert error.details["marker_cleanup"] == "cleared"
+    assert error.details["origin_cleanup"] == ("uncertain" if rejected else "failed")
+    assert server.writes[0] == ("MOVE", "142", '"Work"')
+
+
+def test_trash_copy_records_origin_after_source_cleanup(trash):
+    runtime, server, _ = trash
+    server.capabilities = ("UIDPLUS", "ANNOTATE-EXPERIMENT-1")
+    server.origin = rb'"\"INBOX\""'
+    result = runtime.delete_message("me", "42")
+    assert result["origin_status"] == "verified" and result["managed"]
+    assert not result["undo_available"]
+    index = server.writes.index(("EXPUNGE", "42"))
+    assert server.writes[index + 1] == (
+        "STORE",
+        "142",
+        "-FLAGS.SILENT",
+        "(arbiter-deleted)",
+    )
+    assert server.writes[index + 2][:3] == ("STORE", "142", "ANNOTATION")
+    assert "/vendor/arbiter/trash-origin" in server.writes[index + 2][3]
