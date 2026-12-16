@@ -107,7 +107,7 @@ folders:
 Folder `kind` values describe mailbox roles. They are useful for
 client display and service behavior such as SMTP Sent copies or IMAP
 delete-to-trash. Valid kinds are `INBOX`, `ALL`, `ARCHIVE`, `ACTIVE_ARCHIVE`, `DRAFTS`,
-`FLAGGED`, `JUNK`, `SENT`, and `TRASH`.
+`FLAGGED`, `JUNK`, `QUARANTINE`, `SENT`, and `TRASH`.
 
 ### Patterns
 
@@ -116,6 +116,46 @@ Folder keys can be literal names or metadata patterns. Named captures, such as
 
 See [Folder Pattern Syntax](./reference#folder-pattern-syntax) for the full
 pattern reference.
+
+### Enable quarantine
+
+Create a dedicated mailbox in a separate mail client. Use its exact name in
+the account file. Avoid special-use folders, patterns, INBOX and the account
+default. Arbiter never creates or repairs the quarantine mailbox.
+
+```yaml title="arbiter/account/imap/bot.yaml"
+quarantine_undo_seconds: 120
+folders:
+  Isolation:
+    kind: QUARANTINE
+```
+
+Grant access to the source and set `quarantine: allow` there in the policy.
+It defaults to `deny` and works with general moves and deletion disabled.
+The destination stays inaccessible even with broad folder permissions.
+
+```yaml title="arbiter/policy/imap/bot_policy.yaml"
+folders:
+  INBOX:
+    quarantine: allow
+```
+
+Run `arbiter-server config check --live` before using this account. The
+server must support native MOVE with UID mapping (MOVE and UIDPLUS, or
+IMAP4rev2) and cross-folder message IDs (`OBJECTID`, `X-GM-EXT-1` or
+Dovecot `X-GUID`). Arbiter verifies the mapped message after each move. Set
+`quarantine_undo_seconds: 0` to allow only manual recovery.
+
+Dovecot can support `X-GUID` without advertising it. The live check uses
+read-only commands to test a message in quarantine or an accessible folder
+it examines. If those folders are empty, the check cannot confirm support.
+Arbiter repeats the test on the actual message before quarantine and undo.
+
+**Configuring this folder activates filtering for the entire account**, even
+when no source allows new quarantine moves. If Arbiter cannot read quarantine
+membership or verify identities, affected message operations fail closed.
+Resolve the mailbox or provider error before retrying. Removing the mapping
+disables protection. See [quarantine and recovery](./behavior#quarantine).
 
 ### Archive destination
 
@@ -221,6 +261,7 @@ operation_defaults:
   unarchive: deny
   mark_read: deny
   delete: deny
+  quarantine: deny
   undelete: deny
   folder_append: deny
 ```

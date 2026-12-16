@@ -1896,7 +1896,17 @@ def managed_server(imap_server_factory, monkeypatch, request):
         "Archive.2026": {},
         "Trash": {},
     }
-    annotated = getattr(request, "param", False)
+    mode = getattr(request, "param", False)
+    annotated = mode is True
+    if isinstance(mode, str):
+        mail.update({"Isolation": {}, "All Mail": {}})
+
+    def identity(flags):
+        # Shared views point to the same message object under unrelated UIDs.
+        if mode == "dovecot":
+            return f"{id(flags)}.M1234P123.test,S=65,W=68"
+        return str(id(flags))
+
     origins: dict[tuple[str, str, str], str] = {}
     if annotated:
         mail["Résumé"] = {}
@@ -1907,6 +1917,9 @@ def managed_server(imap_server_factory, monkeypatch, request):
         nonlocal selected, utf8
         if command == "LOGIN":
             utf8 = False
+        if isinstance(mode, str) and command == "CAPABILITY":
+            extension = "" if mode == "dovecot" else f" {mode}"
+            return f"* CAPABILITY IMAP4rev1 UIDPLUS MOVE{extension} ESEARCH SEARCHRES CONTEXT=SEARCH\r\n{tag} OK done\r\n".encode()
         if annotated and command == "CAPABILITY":
             return f"* CAPABILITY IMAP4rev1 UIDPLUS MOVE ENABLE UTF8=ACCEPT ANNOTATE-EXPERIMENT-1\r\n{tag} OK done\r\n".encode()
         if annotated and command == "ENABLE":
@@ -1931,12 +1944,46 @@ def managed_server(imap_server_factory, monkeypatch, request):
         if command != "UID":
             return original(self, tag, command, rest)
 
+        if rest.startswith("SEARCH "):
+            if not rest.endswith("UID $"):
+                hidden = re.findall(r"NOT (?:EMAILID|X-GM-MSGID) ([0-9]+)", rest)
+                hidden += re.findall(r'NOT X-GUID "([^"]+)"', rest)
+                positive = re.fullmatch(r'SEARCH (?:UID \d+ )?X-GUID "([^"]+)"', rest)
+                scoped = re.match(r"SEARCH UID (\d+) ", rest)
+                self.search_uids = tuple(
+                    uid
+                    for uid, flags in mail[selected].items()
+                    if identity(flags) not in hidden
+                    and (not scoped or uid == scoped[1])
+                    and (not positive or identity(flags) == positive[1])
+                )
+                if rest == "SEARCH UID *":
+                    self.search_uids = self.search_uids[-1:]
+            return original(self, tag, command, rest)
         action, uid_set, args = rest.split(" ", 2)
         ids = uid_set.split(",")
         source = mail[selected]
         done = f"{tag} OK done\r\n"
         if action == "FETCH":
-            if annotated and args.startswith("(UID ANNOTATION "):
+            if args == "(UID X-GUID)" and mode == "dovecot":
+                rows = [
+                    f"UID {uid} X-GUID {identity(source[uid])}"
+                    for uid in ids
+                    if uid in source
+                ]
+            elif args in ("(UID EMAILID)", "(UID X-GM-MSGID)"):
+                rows = [
+                    (
+                        f"UID {uid} EMAILID ({identity(source[uid])})"
+                        if mode == "OBJECTID"
+                        else f"UID {uid} X-GM-MSGID {identity(source[uid])}"
+                    )
+                    for uid in ids
+                    if uid in source
+                ]
+            elif isinstance(mode, str) and args != "(UID FLAGS)":
+                return original(self, tag, command, rest)
+            elif annotated and args.startswith("(UID ANNOTATION "):
                 entry = args.split()[2][1:]
                 rows = [
                     f"UID {uid} ANNOTATION ({entry} (value.priv {origins.get((selected, uid, entry), 'NIL')}))"
@@ -1997,10 +2044,15 @@ def managed_server(imap_server_factory, monkeypatch, request):
     monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
     server = imap_server_factory(selectable_mailboxes=set(mail))
     config = IMAPConfig(
+        host=server.host,
+        port=server.port,
+        username="user@example.com",
+        password="secret",
+        tls=MailTlsMode.none,
         folders={
             "Archive.{year}": IMAPFolderConfig(kind=IMAPFolderKind.ACTIVE_ARCHIVE),
             "Trash": IMAPFolderConfig(kind=IMAPFolderKind.TRASH),
-        }
+        },
     )
     policy = IMAPAccessPolicyConfig(
         folder_access=IMAPFolderAccessConfig(
@@ -2013,8 +2065,58 @@ def managed_server(imap_server_factory, monkeypatch, request):
             undelete=IMAPOperationDecision.allow,
         ),
     )
-    runtime = IMAPRuntime({"test": config}, {"bot": policy}, lambda _: _client(server))
+    if isinstance(mode, str):
+        config.folders["Isolation"] = IMAPFolderConfig(kind=IMAPFolderKind.QUARANTINE)
+        policy.operation_defaults.quarantine = IMAPOperationDecision.allow
+        policy.operation_defaults.delete = IMAPOperationDecision.deny
+    runtime = IMAPRuntime({"test": config}, {"bot": policy}, IMAPClient)
     return runtime, mail, server
+
+
+@pytest.mark.parametrize("managed_server", ["dovecot"], indirect=True)
+def test_quarantine_doctor_needs_a_real_guid_match(managed_server):
+    runtime, mail, server = managed_server
+    assert "Cannot verify X-GUID" in str(runtime.test_accounts()["test"])
+    mail["Archive.2026"]["42"] = set()
+    assert "Quarantine supported" in str(runtime.test_accounts()["test"])
+    assert any("UID FETCH 42 (UID X-GUID)" in line for line in server.commands)
+    assert not any(" SELECT " in line for line in server.commands)
+
+
+@pytest.mark.parametrize(
+    "managed_server", ["OBJECTID", "X-GM-EXT-1", "dovecot"], indirect=True
+)
+def test_quarantine_filters_all_views_before_count_and_pagination(managed_server):
+    runtime, mail, server = managed_server
+    flags = {r"\Seen", "project"}
+    mail["Work"]["1"] = flags
+    mail["All Mail"] = {"1": set(), "7": set(), "80": flags}
+    result = runtime.quarantine_message("test", "1", "Work")
+    assert result["status"] == "quarantined" and result["undo_window_seconds"] == 120
+    assert mail["Work"] == {} and mail["Isolation"] == {"51": flags}
+    assert flags == {r"\Seen", "project"}
+    page = runtime.list_messages("test", "All Mail", limit=1, offset=1)
+    assert page["matched_count"] == 2 and page["truncated"] is False
+    assert [m["uid"] for m in page["messages"]] == ["1"]
+    results = runtime.search_account("test", query="update")["results"]
+    assert "Isolation" not in results
+    assert results["Work"]["matched_count"] == 0
+    assert [m["uid"] for m in results["All Mail"]["messages"]] == ["7", "1"]
+    with pytest.raises(OperationError) as denied:
+        runtime.get_message("test", "80", "All Mail")
+    assert denied.value.domain_code == "message_access_denied"
+    assert not any("UID FETCH 80 (ENVELOPE" in line for line in server.commands)
+    restored = runtime.undo_quarantine("test", result["receipt"])
+    assert restored["destination_folder"] == "Work"
+    assert mail["Isolation"] == {} and mail["Work"] == {"101": flags}
+    assert runtime.list_messages("test", "All Mail")["matched_count"] == 3
+    with pytest.raises(OperationError, match="already used"):
+        runtime.undo_quarantine("test", result["receipt"])
+    assert [
+        line.split(" UID ")[1]
+        for line in server.commands
+        if re.search(r" UID (MOVE|STORE|COPY|EXPUNGE) ", line)
+    ] == ['MOVE 1 "Isolation"', 'MOVE 51 "Work"']
 
 
 @pytest.mark.parametrize("managed_server", [True], indirect=True)

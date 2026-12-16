@@ -26,6 +26,7 @@ from arbiter_server.errors import (
 from arbiter_server.version import distribution_version
 
 from .annotations import AnnotationSupport
+from .quarantine import QuarantineMove, UndoReceipts, quarantine_folder
 from .archive import (
     Restore,
     UNARCHIVE,
@@ -172,6 +173,16 @@ class IMAPClientProtocol(Protocol):
     def archive_message(
         self, *, target: ArchiveTarget, uids: list[str]
     ) -> list[ArchiveItem]: ...
+
+    def quarantine_move(
+        self,
+        *,
+        source: str,
+        destination: str,
+        uid: str,
+        undo: QuarantineMove | None = None,
+        claim: Callable[[], None] | None = None,
+    ) -> QuarantineMove: ...
 
     def move_to_trash(self, *, folder: str, uid: str, trash: str) -> ArchiveItem: ...
 
@@ -324,6 +335,8 @@ IMAP_OPERATION_ARGUMENTS: Mapping[str, tuple[_OperationArgumentSpec, ...]] = {
     "search_account": ("account", ("limit_per_folder", 20), *SEARCH_FIELDS, "seen"),
     "search_folders": ("account", "query", "root", ("recursive", True)),
     "archive_message": ("account", "message_id", "folder"),
+    "quarantine_message": ("account", "message_id", "folder"),
+    "undo_quarantine": ("account", "receipt"),
     "unarchive_message": ("account", "folder", "message_id", "uid_validity"),
     "undelete_message": ("account", "folder", "message_id", "uid_validity"),
     "move_message": ("account", "message_id", "destination_folder", "folder"),
@@ -408,9 +421,11 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         )
         self._imap_client_factory = imap_client_factory
         self._artifact_store = artifact_store
+        self._undo_receipts = UndoReceipts()
         for account in self._accounts.values():
             validate_imap_limits(account.limits)
             active_archive(account)
+            quarantine_folder(account)
         self._validate_policy_references()
 
     def account_summaries(self) -> dict[str, object]:
@@ -509,7 +524,8 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     ),
                 }
                 continue
-            if not folders and not issues:
+            target = quarantine_folder(imap_config)
+            if not folders and not issues and not target:
                 results[account_name] = {
                     "status": "skipped",
                     "stage": "connect_auth_noop",
@@ -529,9 +545,37 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 resolver = self._resolver(imap_config)
                 trashes = _accessible_trash_folders(resolver, server_folders)
                 trash = trashes[0].name if trashes else None
+                if not target:
+                    guidance.append(
+                        "Quarantine disabled. Configure one dedicated QUARANTINE folder."
+                    )
                 checked_drafts = False
                 for name, (problem, annotations) in support.items():
                     folder = resolver.resolve_folder(name)
+                    if name == target:
+                        if problem:
+                            warning_messages.append(
+                                f"Quarantine unavailable. {problem}"
+                            )
+                        elif not any(
+                            (source := resolver.resolve_folder(box)).access.allowed
+                            and source.policy.quarantine is IMAPOperationDecision.allow
+                            for box in server_folders
+                        ):
+                            guidance.append(
+                                "Quarantine disabled. No accessible source allows quarantine."
+                            )
+                        else:
+                            seconds = imap_config.quarantine_undo_seconds
+                            undo = (
+                                f"undo window {seconds}s"
+                                if seconds
+                                else "undo disabled"
+                            )
+                            guidance.append(
+                                f"Quarantine supported, {undo}. MOVE and identity are verified on use."
+                            )
+                        continue
                     if restore := restore_for_kind(folder.metadata.kind):
                         guidance.append(f"{name}: {annotations.describe()}")
                         denial = restore.denial(resolver, name)
@@ -1019,8 +1063,8 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             )
 
     @staticmethod
-    def _validate_managed_ids(message_id: str, uid_validity: str) -> None:
-        for name, value in (("message_id", message_id), ("uid_validity", uid_validity)):
+    def _validate_managed_ids(**identifiers: str) -> None:
+        for name, value in identifiers.items():
             if not isinstance(value, str) or not (
                 value.isascii()
                 and value.isdigit()
@@ -1046,7 +1090,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 "imap", f"{restore.permission.capitalize()} requires an explicit folder"
             )
         validate_imap_string(folder, argument="folder")
-        self._validate_managed_ids(message_id, uid_validity)
+        self._validate_managed_ids(message_id=message_id, uid_validity=uid_validity)
         denial = restore.denial(self._resolver(config), folder)
         if denial:
             raise PluginPolicyError(
@@ -1089,6 +1133,79 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             "message_id": message_id,
             "uid_validity": uid_validity,
             **result,
+        }
+
+    def _quarantine_route(
+        self, account: str, folder: str | None
+    ) -> tuple[IMAPConfig, str, str]:
+        config, source = self._resolve_context("quarantine_message", account, folder)
+        self._require_accessible(account, "quarantine_message", source)
+        self._require_operation(
+            account, "quarantine_message", source, source.policy.quarantine
+        )
+        target = quarantine_folder(config)
+        if not target:
+            raise unavailable(
+                "Configure one dedicated QUARANTINE folder.", "quarantine"
+            )
+        return config, source.name, target
+
+    def quarantine_message(
+        self, account: str, message_id: str, folder: str | None = None
+    ) -> dict[str, object]:
+        config, source, destination = self._quarantine_route(account, folder)
+        self._validate_managed_ids(message_id=message_id)
+        moved = self._make_client(config).quarantine_move(
+            source=source, destination=destination, uid=message_id
+        )
+        seconds = config.quarantine_undo_seconds
+        receipt = self._undo_receipts.issue(account, moved, seconds)
+        result: dict[str, object] = {
+            "ok": True,
+            "account": account,
+            "source_folder": source,
+            "message_id": message_id,
+            "status": "quarantined",
+            "undo_available": receipt is not None,
+        }
+        if receipt:
+            result.update(receipt=receipt, undo_window_seconds=seconds)
+        return result
+
+    def _prepare_undo_quarantine(
+        self, account: str, receipt: str
+    ) -> tuple[IMAPConfig, QuarantineMove]:
+        config = self._resolve_account_config("undo_quarantine", account)
+        moved = self._undo_receipts.lookup(
+            account, receipt, config.quarantine_undo_seconds
+        )
+        _, _, target = self._quarantine_route(account, moved.origin)
+        if target != moved.destination:
+            raise unavailable("The configured quarantine folder changed.", "quarantine")
+        return config, moved
+
+    def undo_quarantine(self, account: str, receipt: str) -> dict[str, object]:
+        config, moved = self._prepare_undo_quarantine(account, receipt)
+
+        def claim() -> None:
+            self._undo_receipts.lookup(
+                account, receipt, config.quarantine_undo_seconds, consume=True
+            )
+
+        restored = self._make_client(config).quarantine_move(
+            source=moved.destination,
+            destination=moved.origin,
+            uid=moved.uid,
+            undo=moved,
+            claim=claim,
+        )
+        return {
+            "ok": True,
+            "account": account,
+            "status": "restored",
+            "destination_folder": restored.destination,
+            "destination_message_id": restored.uid,
+            "destination_uid_validity": restored.validity,
         }
 
     def _prepare_archive(
@@ -1392,6 +1509,28 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                         "server_support_pending": True,
                     },
                 }
+            if operation == "quarantine_message":
+                config, _, _ = self._quarantine_route(
+                    account, cast(str | None, arguments.get("folder"))
+                )
+                self._validate_managed_ids(
+                    message_id=cast(str, arguments.get("message_id"))
+                )
+                return {
+                    "operation": operation_id,
+                    "allowed": True,
+                    "server_support_pending": True,
+                    "undo_window_seconds": config.quarantine_undo_seconds,
+                }
+            if operation == "undo_quarantine":
+                self._prepare_undo_quarantine(
+                    account, cast(str, arguments.get("receipt"))
+                )
+                return {
+                    "operation": operation_id,
+                    "allowed": True,
+                    "server_support_pending": True,
+                }
             if operation == "archive_message":
                 _, target, uids = self._prepare_archive(
                     account,
@@ -1667,7 +1806,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         folder: str | None,
         message: str | None,
     ) -> _PreparedAppend:
-        self._validate_managed_ids(message_id, uid_validity)
+        self._validate_managed_ids(message_id=message_id, uid_validity=uid_validity)
         update = operation == "update_draft"
         prepared = self._prepare_save_draft(
             account=account,
@@ -1997,6 +2136,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 "archive": imap_policy.operation_defaults.archive.value,
                 "unarchive": imap_policy.operation_defaults.unarchive.value,
                 "undelete": imap_policy.operation_defaults.undelete.value,
+                "quarantine": imap_policy.operation_defaults.quarantine.value,
                 "mark_read": imap_policy.operation_defaults.mark_read.value,
                 "delete": imap_policy.operation_defaults.delete.value,
                 "update_draft": imap_policy.operation_defaults.update_draft.value,
@@ -2325,6 +2465,7 @@ operation_defaults:
   archive: deny
   unarchive: deny
   undelete: deny
+  quarantine: deny
   mark_read: deny
   delete: deny
   folder_append: deny
@@ -2440,6 +2581,7 @@ class IMAPServicePlugin:
             try:
                 validate_imap_limits(imap_config.limits)
                 active_archive(imap_config)
+                target = quarantine_folder(imap_config)
             except ValueError as exc:
                 errors.append(ConfigCheckIssue(message=str(exc), account=account_name))
                 continue
@@ -2488,7 +2630,24 @@ class IMAPServicePlugin:
                 source_folder_names.append(folder_name)
                 if folder.access.allowed:
                     accessible_configured_folders += 1
-            if imap_config.folders and accessible_configured_folders == 0:
+            if not target and (
+                imap_policy.operation_defaults.quarantine is IMAPOperationDecision.allow
+                or any(
+                    rule.quarantine is IMAPOperationDecision.allow
+                    for rule in imap_policy.folders.values()
+                )
+            ):
+                warnings.append(
+                    ConfigCheckWarning(
+                        message="Quarantine unavailable. Configure one dedicated QUARANTINE folder.",
+                        account=account_name,
+                        policy=imap_config.policy,
+                    )
+                )
+            if (
+                any(name != target for name in configured_folder_names)
+                and accessible_configured_folders == 0
+            ):
                 warnings.append(
                     ConfigCheckWarning(
                         message="IMAP account has no accessible configured folders",

@@ -362,3 +362,31 @@ def test_doctor_reports_mailbox_annotations_without_writes(
         assert "checks the recorded folder" in report
     assert "Trash: Private message annotations" in report
     assert expected in report
+
+
+def test_quarantine_doctor_checks_capabilities_and_policy_without_repair(monkeypatch):
+    server = MailboxServer()
+    runtime = runtime_for(server, monkeypatch, {"Isolation": IMAPFolderKind.QUARANTINE})
+    monkeypatch.setattr(server, "capabilities", ("MOVE", "UIDPLUS", "OBJECTID"))
+    report = str(runtime.test_accounts()["bot"])
+    assert "(QUARANTINE) missing" in report
+    assert not runtime.repair_folders(
+        "bot", confirm=lambda _: pytest.fail("unexpected repair")
+    )
+    server.folders["Isolation"] = ""
+
+    def search(command, *args):
+        if "X-GUID" in args:
+            return "BAD", []
+        assert (command, args) == ("SEARCH", (None, "ALL"))
+        return "OK", [b""]
+
+    monkeypatch.setattr(server, "uid", search, raising=False)
+    assert "No accessible source" in str(runtime.test_accounts()["bot"])
+    runtime._policies["bot"].operation_defaults.quarantine = IMAPOperationDecision.allow
+    assert "undo window 120s" in str(runtime.test_accounts()["bot"])
+    monkeypatch.setattr(server, "capabilities", ("MOVE", "UIDPLUS"))
+    assert "requires OBJECTID, Gmail message IDs or Dovecot X-GUID" in str(
+        runtime.test_accounts()["bot"]
+    )
+    assert not server.creates

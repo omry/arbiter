@@ -44,6 +44,7 @@ OPERATION_POLICY_FIELDS = (
     "archive",
     "unarchive",
     "undelete",
+    "quarantine",
     "mark_read",
     "delete",
     "update_draft",
@@ -89,6 +90,7 @@ class IMAPResolvedFolderPolicy:
     archive: IMAPOperationDecision
     unarchive: IMAPOperationDecision
     undelete: IMAPOperationDecision
+    quarantine: IMAPOperationDecision
     mark_read: IMAPOperationDecision
     delete: IMAPOperationDecision
     update_draft: IMAPOperationDecision
@@ -153,6 +155,13 @@ class IMAPPolicyResolver:
     def resolve_folder(self, folder_name: str) -> IMAPFolderResolution:
         metadata = resolve_folder_metadata(self._folder_metadata, folder_name)
         access = resolve_folder_access(self._policy, folder_name, metadata)
+        # Also reserve case variants on servers with case-insensitive names.
+        if access.allowed and any(
+            config.kind is IMAPFolderKind.QUARANTINE
+            and name.casefold() == folder_name.casefold()
+            for name, config in self._folder_metadata.items()
+        ):
+            access = replace(access, allowed=False)
         policy = resolve_folder_policy(self._policy, folder_name)
         return IMAPFolderResolution(
             name=folder_name,
@@ -300,6 +309,9 @@ def resolve_folder_access(
                 decision="allow" if allowed else "deny",
             )
         )
+    # The quarantine operation alone may cross this boundary.
+    if metadata.kind is IMAPFolderKind.QUARANTINE:
+        allowed = False
     return IMAPFolderAccessDecision(allowed=allowed, matching_rules=matches)
 
 

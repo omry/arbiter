@@ -78,6 +78,67 @@ Each call obtains a fresh upstream listing, so folder or policy changes appear
 on the next call. Existing upstream response byte limits still apply: an oversized
 LIST response fails explicitly instead of returning a partial folder inventory.
 
+## Quarantine
+
+Use [quarantine](./configure#enable-quarantine) to keep a suspicious message
+for human review while hiding it from ordinary Arbiter operations.
+
+```bash
+arbiter op run imap:quarantine_message --args '{
+  "account": "bot", "folder": "INBOX", "message_id": "42"
+}'
+```
+
+The operation accepts one source UID and uses the account's dedicated
+`QUARANTINE` folder. Omit `folder` to use the account default. Arbiter checks
+source access, quarantine permission, mailbox availability and message identity.
+It refuses a message already in quarantine or flagged for deletion. There is
+no fallback to COPY, archive, Trash or permanent deletion.
+
+On success, `status` is `quarantined`. If `undo_available` is true, keep the
+returned `receipt` private. To reverse a mistake, supply it once on the same
+account within `undo_window_seconds` (120 by default).
+
+```bash
+arbiter op run imap:undo_quarantine --args '{
+  "account": "bot", "receipt": "<receipt from quarantine_message>"
+}'
+```
+
+Undo rechecks permission, both mailbox UIDVALIDITY values and the exact
+quarantined UID and identity. It consumes the receipt just before attempting
+MOVE. A policy preview does not consume it. Only the original folder is
+eligible. A successful undo returns the new UID and UIDVALIDITY there.
+Receipts live in the issuing server process. A restart invalidates them.
+After expiry, or if undo is disabled, use a separate mail client to inspect
+the quarantine folder and move the message out manually.
+
+Arbiter reads the quarantine folder's current message IDs before ordinary
+message operations. It compares `EMAILID`, Gmail's `X-GM-MSGID` or Dovecot's
+`X-GUID` across folders, even when All Mail assigns a different UID.
+Arbiter excludes matches before counting and paginating results. It blocks
+direct reads, attachments, replies, flag changes, moves and deletion.
+Copies with the same server ID stay hidden. Independent messages with
+different IDs remain separate.
+The check adds work proportional to quarantine size. Review the folder
+regularly. Server response and command limits still apply.
+
+For Dovecot, Arbiter fetches the message's GUID and checks that a search
+restricted to its UID finds it by GUID and excludes it with `NOT X-GUID`.
+If either check fails, Arbiter refuses the move. After the move, the mapped
+UID must have the same GUID. Changing a flag cannot make a quarantined
+message visible again. If independently imported messages share a GUID,
+quarantining one hides all of them until that GUID leaves quarantine.
+
+Protection applies to subsequent operations on this configured account.
+It cannot recall previously delivered content or stop a request already in
+progress. Other mail clients can still access the message.
+
+A preflight refusal leaves the message in place. If the server disconnects
+during MOVE or the destination mapping or identity cannot be verified,
+Arbiter reports `partial_failure` with `quarantine_move_uncertain`. Do not
+repeat the move. Check both folders in a separate client before taking action.
+
 ## Archiving
 
 Use `imap:archive_message` with one UID or a nonempty list of distinct UID

@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import pytest
 
@@ -245,6 +245,9 @@ class FakeIMAPClient:
     def archive_message(self, *, target: object, uids: list[str]) -> list[ArchiveItem]:
         raise AssertionError("archive_message should not be called")
 
+    def quarantine_move(self, **kwargs: object) -> NoReturn:
+        raise AssertionError("unexpected quarantine move")
+
     def restore_message(
         self,
         *,
@@ -484,6 +487,7 @@ def _expected_imap_operations(
         "archive": "deny",
         "unarchive": "deny",
         "undelete": "deny",
+        "quarantine": "deny",
         "update_draft": "deny",
         "delete_draft": "deny",
         "folder_append": folder_append,
@@ -691,6 +695,25 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
             },
         ),
         (
+            "quarantine_message",
+            {"account": "personal", "message_id": "42"},
+            {
+                "operation": "quarantine_message",
+                "account": "personal",
+                "message_id": "42",
+                "folder": None,
+            },
+        ),
+        (
+            "undo_quarantine",
+            {"account": "personal", "receipt": "one-use"},
+            {
+                "operation": "undo_quarantine",
+                "account": "personal",
+                "receipt": "one-use",
+            },
+        ),
+        (
             "unarchive_message",
             {
                 "account": "personal",
@@ -869,6 +892,7 @@ def test_list_accounts_returns_service_grouped_summaries() -> None:
                         "archive": "deny",
                         "unarchive": "deny",
                         "undelete": "deny",
+                        "quarantine": "deny",
                         "update_draft": "deny",
                         "delete_draft": "deny",
                         "folder_append": "deny",

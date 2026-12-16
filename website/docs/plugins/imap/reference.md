@@ -24,6 +24,7 @@ class IMAPFolderKind(str, Enum):
     DRAFTS = "DRAFTS"
     FLAGGED = "FLAGGED"
     JUNK = "JUNK"
+    QUARANTINE = "QUARANTINE"
     SENT = "SENT"
     TRASH = "TRASH"
 
@@ -61,6 +62,7 @@ class IMAPConfig(Policy):
     verify_peer: bool = True
     timeout_seconds: float = 30.0
     limits: IMAPLimitsConfig = field(default_factory=IMAPLimitsConfig)
+    quarantine_undo_seconds: int = 120
     default_folder: str | None = None
     folders: dict[str, IMAPFolderConfig] = field(default_factory=dict)
 ```
@@ -118,6 +120,7 @@ The IMAP policy gates:
 - read
 - search
 - move
+- [quarantine](./behavior#quarantine) for one message, denied by default. Undo requires the receipt and current source permission.
 - [undelete](./behavior#undeleting) for one marked Trash message to its recorded folder or INBOX, denied by default
 - [unarchive](./behavior#unarchiving) for one marked archive message to its recorded folder or INBOX, denied by default
 - [archive](./behavior#archiving) for one UID or a list of up to 500 in the same source folder, requires native UID MOVE, denied by default
@@ -158,6 +161,8 @@ Static IMAP checks:
 | policy has valid folder access rules and folder policy patterns | config check issue |
 | `default_folder` resolves through account metadata and policy | config check issue |
 | configured folder keys resolve through metadata and policy | config check issue |
+| at most one literal, dedicated `QUARANTINE` folder and a nonnegative integer `quarantine_undo_seconds` | config check issue |
+| quarantine permission granted without a destination | warning |
 | at most one `ACTIVE_ARCHIVE` entry, with a literal name or one `{year}` placeholder | config check issue |
 | all configured folders are denied | warning |
 | delete is allowed but no accessible configured TRASH folder exists | warning; `delete_message` falls back to permanent deletion |
@@ -172,6 +177,7 @@ Live IMAP checks:
 | `connect` | Opens the configured IMAP connection. |
 | `noop` | Verifies the authenticated session can issue a read-only command. |
 | `examine` | Verifies accessible test folders can be selected read-only. |
+| Quarantine | Checks the mailbox, native MOVE, UID mapping, cross-folder identity support, source permission and undo setting without moving mail. |
 | `trash_destination` | Runs when delete is allowed for an accessible live folder; warns when no accessible live TRASH folder exists and deletes will be permanent. |
 | `save_draft_destination` | Runs when an account has a configured `DRAFTS` folder; verifies the selected configured Drafts folder exists. |
 | `draft_management` | Reports enabled operations, the plaintext marker and Trash destination, or explains missing policy, folders or server capabilities. Read-only checks cannot prove that a keyword survives a write. |

@@ -44,6 +44,7 @@ class IMAPFolderKind(str, Enum):
     DRAFTS = "DRAFTS"
     FLAGGED = "FLAGGED"
     JUNK = "JUNK"
+    QUARANTINE = "QUARANTINE"
     SENT = "SENT"
     TRASH = "TRASH"
 
@@ -98,6 +99,7 @@ class IMAPConfig(Policy):
     verify_peer: bool = True
     timeout_seconds: float = 30.0
     limits: IMAPLimitsConfig = field(default_factory=IMAPLimitsConfig)
+    quarantine_undo_seconds: int = 120
     default_folder: str | None = None
     folders: dict[str, IMAPFolderConfig] = field(default_factory=dict)
 
@@ -155,6 +157,7 @@ class IMAPFolderOperationPolicyConfig:
     archive: IMAPOperationDecision | None = None
     unarchive: IMAPOperationDecision | None = None
     undelete: IMAPOperationDecision | None = None
+    quarantine: IMAPOperationDecision | None = None
     mark_read: IMAPOperationDecision | None = None
     delete: IMAPOperationDecision | None = None
     update_draft: IMAPOperationDecision | None = None
@@ -172,6 +175,7 @@ class IMAPFolderPolicyDefaultsConfig:
     archive: IMAPOperationDecision = IMAPOperationDecision.deny
     unarchive: IMAPOperationDecision = IMAPOperationDecision.deny
     undelete: IMAPOperationDecision = IMAPOperationDecision.deny
+    quarantine: IMAPOperationDecision = IMAPOperationDecision.deny
     mark_read: IMAPOperationDecision = IMAPOperationDecision.deny
     delete: IMAPOperationDecision = IMAPOperationDecision.deny
     update_draft: IMAPOperationDecision = IMAPOperationDecision.deny
