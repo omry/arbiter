@@ -154,10 +154,30 @@ folder_access:
 operation_defaults:
   move: false
   archive: deny
+  unarchive: deny
 folders:
   INBOX:
     archive: allow
 ```
+
+### Enable unarchive
+
+Grant `unarchive` on the archive folder. Allow access to that folder and
+INBOX. The account must map the source as `ARCHIVE` or `ACTIVE_ARCHIVE`.
+For the yearly example above, add this entry to the policy's `folders` map
+to enable restoration from 2026 only.
+
+```yaml
+"Archives.2026":
+  unarchive: allow
+```
+
+The permission defaults to `deny` and works independently of `archive` and
+`move`. Leave general moves disabled if only managed messages may be restored.
+Run `arbiter-server config check --live` for read-only checks. An archive
+can advertise native MOVE and UID mapping while omitting persistent keyword
+information during read-only inspection. Arbiter checks again during restore.
+The only restore destination is [INBOX](./behavior#unarchiving).
 
 ## Policy Shape
 
@@ -173,6 +193,7 @@ operation_defaults:
   search: allow
   move: false
   archive: deny
+  unarchive: deny
   mark_read: deny
   delete: deny
   folder_append: deny

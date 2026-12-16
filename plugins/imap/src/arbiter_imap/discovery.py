@@ -67,6 +67,7 @@ def _operation_policy(
         "search": config.search,
         "move": move,
         "archive": config.archive,
+        "unarchive": config.unarchive,
         "mark_read": config.mark_read,
         "delete": config.delete,
         "update_draft": config.update_draft,

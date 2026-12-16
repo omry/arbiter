@@ -284,3 +284,26 @@ def test_missing_drafts_blocks_delete_without_append(
         )
         == {}
     )
+
+
+@pytest.mark.parametrize(
+    "caps,flags,expected",
+    [
+        (("MOVE", "UIDPLUS"), rb"(\*)", "INBOX-only unarchive"),
+        (("MOVE",), rb"(\*)", "native MOVE and UIDPLUS"),
+        (("IMAP4REV2",), b"()", "persistent archive keywords could not be verified"),
+    ],
+)
+def test_unarchive_doctor_is_read_only(monkeypatch, caps, flags, expected) -> None:
+    server = MailboxServer()
+    server.folders["Archives/2022"] = ""
+    monkeypatch.setattr(server, "capabilities", caps)
+    monkeypatch.setattr(server, "response", lambda name: (name, [flags]), raising=False)
+    runtime = runtime_for(
+        server, monkeypatch, {"Archives/{year}": IMAPFolderKind.ACTIVE_ARCHIVE}
+    )
+    runtime._policies["bot"].operation_defaults.unarchive = IMAPOperationDecision.allow
+    report = str(runtime.test_accounts()["bot"])
+    assert expected in report
+    assert "Original-folder restoration is unavailable" in report
+    assert not server.creates

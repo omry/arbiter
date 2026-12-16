@@ -101,6 +101,24 @@ class ArchiveMessageInput:
 
 
 @dataclass(frozen=True)
+class UnarchiveMessageInput:
+    account: str = field(metadata={"description": "Configured IMAP account name."})
+    folder: str = field(
+        metadata={"description": "Exact archive folder containing the message."}
+    )
+    message_id: str = field(
+        metadata={
+            "description": "UID in the archive, returned as destination_message_id."
+        }
+    )
+    uid_validity: str = field(
+        metadata={
+            "description": "Archive UIDVALIDITY returned as destination_uid_validity."
+        }
+    )
+
+
+@dataclass(frozen=True)
 class GetAttachmentInput:
     account: str = field(
         metadata={"description": "Configured IMAP account name."},
@@ -545,6 +563,15 @@ IMAP_OPERATION_DESCRIPTORS = (
             "Reconcile uncertain moves before retrying."
         ),
         input_schema=ArchiveMessageInput,
+    ),
+    OperationDescriptor(
+        name="unarchive_message",
+        description=(
+            "Restore one managed message from an ARCHIVE or ACTIVE_ARCHIVE folder to INBOX. "
+            "Requires unarchive permission, access to both folders, native MOVE and UID mapping. "
+            "Use the archive destination identifiers. Check both folders before retrying an uncertain move."
+        ),
+        input_schema=UnarchiveMessageInput,
     ),
     OperationDescriptor(
         name="move_message",
