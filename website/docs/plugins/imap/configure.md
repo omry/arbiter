@@ -196,6 +196,11 @@ native MOVE with UID mapping and persistent keywords. The live check reports
 INBOX-only support or explains what it could not verify. Read-only inspection
 can omit keyword support, so Arbiter checks again at execution.
 
+The live check also reports private message annotation support for each examined
+archive and Trash folder. A size limit indicates advertised write support.
+The check never writes a probe, so it cannot verify persistence. Mailbox
+`METADATA` support alone does not imply message annotation support.
+
 ## Policy Shape
 
 The policy file contains the folder access and operation guardrails:

@@ -14,6 +14,7 @@ import quopri
 import ssl
 from typing import Any, cast
 
+from .annotations import AnnotationSupport, annotation_support
 from .archive import (
     Restore,
     UNDELETE,
@@ -201,8 +202,10 @@ class IMAPClient:
         validate_imap_limits(config.limits)
         self._config = config
 
-    def test_connection(self, *, folders: Sequence[str]) -> dict[str, str | None]:
-        support: dict[str, str | None] = {}
+    def test_connection(
+        self, *, folders: Sequence[str]
+    ) -> dict[str, tuple[str | None, AnnotationSupport]]:
+        support: dict[str, tuple[str | None, AnnotationSupport]] = {}
         for folder in folders:
             validate_imap_string(folder, argument="folder")
         with self._session() as server:
@@ -212,9 +215,11 @@ class IMAPClient:
                 self._select_folder(server, folder, readonly=True)
                 kind = resolve_folder_metadata(self._config.folders, folder).kind
                 if kind == IMAPFolderKind.DRAFTS:
-                    support[folder] = draft_support(server)
+                    support[folder] = draft_support(server), annotation_support(server)
                 elif restore := restore_for_kind(kind):
-                    support[folder] = _restore_support(server, restore)
+                    support[folder] = _restore_support(
+                        server, restore
+                    ), annotation_support(server)
         return support
 
     def list_folders(self) -> list[IMAPMailbox]:
