@@ -152,6 +152,7 @@ class IMAPFolderOperationPolicyConfig:
     search: IMAPOperationDecision | None = None
     move: Any = None
     archive: IMAPOperationDecision | None = None
+    unarchive: IMAPOperationDecision | None = None
     mark_read: IMAPOperationDecision | None = None
     delete: IMAPOperationDecision | None = None
     update_draft: IMAPOperationDecision | None = None
@@ -167,6 +168,7 @@ class IMAPFolderPolicyDefaultsConfig:
     search: IMAPOperationDecision = IMAPOperationDecision.allow
     move: Any = False
     archive: IMAPOperationDecision = IMAPOperationDecision.deny
+    unarchive: IMAPOperationDecision = IMAPOperationDecision.deny
     mark_read: IMAPOperationDecision = IMAPOperationDecision.deny
     delete: IMAPOperationDecision = IMAPOperationDecision.deny
     update_draft: IMAPOperationDecision = IMAPOperationDecision.deny

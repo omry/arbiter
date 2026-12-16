@@ -15,6 +15,7 @@ import ssl
 from typing import Any, cast
 
 from .archive import (
+    ARCHIVE_KINDS,
     ArchiveItem,
     ArchiveTarget,
     archive_uids,
@@ -156,6 +157,39 @@ def _command_with_bad_status(
         return "BAD", [str(exc)]
 
 
+def _persistent_archive_keyword(server: imaplib.IMAP4) -> bool:
+    _, permanent = server.response("PERMANENTFLAGS")
+    if len(permanent) != 1 or not isinstance(permanent[0], bytes):
+        return False
+    payload = permanent[0]
+    if payload[:1] != b"(" or payload[-1:] != b")":
+        return False
+    inner = payload[1:-1]
+    if any(byte < 32 or byte > 126 for byte in inner):
+        return False
+    allowed: set[bytes] = set()
+    for flag in inner.split(b" "):
+        if flag == b"\\*":
+            allowed.add(flag)
+            continue
+        atom = flag[1:] if flag.startswith(b"\\") else flag
+        if not atom or any(byte in b'(){%*"\\]' for byte in atom):
+            return False
+        allowed.add(flag.lower())
+    if b"\\*" not in allowed and ARCHIVED_FLAG.encode() not in allowed:
+        return False
+    return True
+
+
+def _unarchive_support(server: imaplib.IMAP4) -> str | None:
+    caps = set(server.capabilities)
+    if "IMAP4REV2" not in caps and not {"MOVE", "UIDPLUS"} <= caps:
+        return "native MOVE and UIDPLUS are required"
+    if not _persistent_archive_keyword(server):
+        return "persistent archive keywords could not be verified"
+    return None
+
+
 class IMAPClient:
     def __init__(self, config: IMAPConfig) -> None:
         validate_imap_limits(config.limits)
@@ -170,11 +204,11 @@ class IMAPClient:
             self._expect_ok(status, data, "NOOP")
             for folder in folders:
                 self._select_folder(server, folder, readonly=True)
-                if (
-                    resolve_folder_metadata(self._config.folders, folder).kind
-                    == IMAPFolderKind.DRAFTS
-                ):
+                kind = resolve_folder_metadata(self._config.folders, folder).kind
+                if kind == IMAPFolderKind.DRAFTS:
                     support[folder] = draft_support(server)
+                elif kind in ARCHIVE_KINDS:
+                    support[folder] = _unarchive_support(server)
         return support
 
     def list_folders(self) -> list[IMAPMailbox]:
@@ -645,7 +679,7 @@ class IMAPClient:
                 "Missing or ambiguous archive COPYUID",
                 code="partial_failure",
                 domain_code="archive_mapping_unknown",
-                message="Check both folders before retrying. The server did not identify the archived copies.",
+                message="Check both folders before retrying. The server did not identify the moved copies.",
                 replay="unsafe",
             )
             for item in items:
@@ -685,25 +719,7 @@ class IMAPClient:
         try:
             self._select_folder(server, destination, readonly=False)
             validity = self._uid_validity(server)
-            _, permanent = server.response("PERMANENTFLAGS")
-            if len(permanent) != 1 or not isinstance(permanent[0], bytes):
-                return
-            payload = permanent[0]
-            if payload[:1] != b"(" or payload[-1:] != b")":
-                return
-            inner = payload[1:-1]
-            if any(byte < 32 or byte > 126 for byte in inner):
-                return
-            allowed: set[bytes] = set()
-            for flag in inner.split(b" "):
-                if flag == b"\\*":
-                    allowed.add(flag)
-                    continue
-                atom = flag[1:] if flag.startswith(b"\\") else flag
-                if not atom or any(byte in b'(){%*"\\]' for byte in atom):
-                    return
-                allowed.add(flag.lower())
-            if b"\\*" not in allowed and ARCHIVED_FLAG.encode() not in allowed:
+            if not _persistent_archive_keyword(server):
                 return
             by_uid = {
                 item.destination_uid: item
@@ -760,6 +776,130 @@ class IMAPClient:
         except OperationError:
             # A marker is best effort. A failed check never undoes the move.
             return
+
+    def _archive_flags(self, server: imaplib.IMAP4, uid: str) -> set[bytes]:
+        status, data = server.uid("FETCH", uid, "(UID FLAGS)")
+        self._expect_ok(status, data, "fetch archive flags")
+        if not data or data == [None]:
+            raise IMAPOperationError(
+                "Requested UID is no longer in the selected archive folder",
+                code="not_found",
+                domain_code="message_not_found",
+                transient="no",
+                replay="safe",
+                message=(
+                    "This message is no longer in the selected archive folder. "
+                    "Check INBOX or refresh the message identifiers."
+                ),
+            )
+        try:
+            flags = fetch_attributes(data, uid, required_attribute=b"FLAGS")[b"FLAGS"]
+        except ValueError:
+            flags = None
+        if not isinstance(flags, list) or not all(isinstance(f, bytes) for f in flags):
+            raise IMAPOperationError(
+                "Unverified archive flags",
+                domain_code="archive_flags_unverified",
+                message="Could not verify flags for this UID.",
+                replay="safe",
+            )
+        return {f.lower() for f in flags if isinstance(f, bytes)}
+
+    def unarchive_message(
+        self, *, folder: str, uid: str, uid_validity: str
+    ) -> dict[str, object]:
+        self._validate_uid(uid)
+        item = ArchiveItem(uid, destination="INBOX")
+        result: dict[str, object] = {"destination_folder": "INBOX"}
+        cleanup = "unattempted"
+        try:
+            with self._session() as server:
+                self._select_folder(server, folder, readonly=False)
+                if self._uid_validity(server) != uid_validity:
+                    raise unavailable(
+                        "Archive UIDVALIDITY changed. Refresh the message identifiers."
+                    )
+                problem = _unarchive_support(server)
+                if problem:
+                    raise unavailable(f"Cannot unarchive: {problem}.")
+                flags = self._archive_flags(server, uid)
+                if ARCHIVED_FLAG.encode() not in flags or b"\\deleted" in flags:
+                    raise PluginValidationError(
+                        "imap",
+                        "Cannot verify a managed, non-deleted archive message.",
+                        code="conflict",
+                        domain_code="archive_not_managed",
+                    )
+
+                # Use the same native MOVE and exact COPYUID pairing as archive.
+                self._transfer_archive(server, "INBOX", [item])
+                if item.error:
+                    raise item.error
+                if not item.destination_uid or not item.validity:
+                    raise IMAPOperationError("Missing unarchive mapping")
+                result.update(
+                    status="moved",
+                    destination_message_id=item.destination_uid,
+                    destination_uid_validity=item.validity,
+                )
+                self._select_folder(server, "INBOX", readonly=False)
+                if self._uid_validity(server) != item.validity:
+                    raise unavailable("INBOX UIDVALIDITY changed.")
+                if not _persistent_archive_keyword(server):
+                    raise unavailable("Cannot verify persistent keywords on INBOX.")
+                cleanup = "uncertain"
+                status, data = _command_with_bad_status(
+                    "UID",
+                    server.uid,
+                    "STORE",
+                    item.destination_uid,
+                    "-FLAGS.SILENT",
+                    f"({ARCHIVED_FLAG})",
+                )
+                if status.upper() in {"BAD", "NO"}:
+                    cleanup = "failed"
+                self._expect_ok(status, data, "remove archive marker")
+                if ARCHIVED_FLAG.encode() in self._archive_flags(
+                    server, item.destination_uid
+                ):
+                    cleanup = "failed"
+                    raise IMAPOperationError("Archive marker still present")
+                cleanup = "cleared"
+        except (OperationError, imaplib.IMAP4.error, OSError, ValueError) as exc:
+            if item.status in ("unattempted", "failed"):
+                if isinstance(exc, OperationError):
+                    exc.replay = "safe"
+                    raise
+                raise imap_operation_error(exc, replay="safe") from None
+            if item.status != "moved":
+                if item.destination_uid:
+                    result.update(
+                        destination_message_id=item.destination_uid,
+                        destination_uid_validity=item.validity,
+                    )
+                raise OperationError(
+                    "partial_failure",
+                    "Could not confirm the move. Check the archive and INBOX before retrying.",
+                    plugin="imap",
+                    domain_code="unarchive_move_uncertain",
+                    replay="unsafe",
+                    details={
+                        **result,
+                        "status": "uncertain",
+                        "marker_cleanup": "unattempted",
+                    },
+                ) from None
+            if cleanup != "cleared":
+                raise OperationError(
+                    "partial_failure",
+                    "Moved to INBOX. Check the destination marker. Do not repeat the move.",
+                    plugin="imap",
+                    domain_code="unarchive_cleanup_incomplete",
+                    replay="unsafe",
+                    details={**result, "marker_cleanup": cleanup},
+                ) from None
+            # LOGOUT cannot undo a confirmed move and verified cleanup.
+        return {**result, "marker_cleanup": cleanup}
 
     def move_message(
         self, *, source_folder: str, uid: str, destination_folder: str

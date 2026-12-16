@@ -25,6 +25,8 @@ from arbiter_imap.config import (
     IMAPFolderAccessRuleConfig,
     IMAPFolderConfig,
     IMAPFolderKind,
+    IMAPFolderPolicyDefaultsConfig,
+    IMAPOperationDecision,
     MailTlsMode,
 )
 
@@ -1883,73 +1885,91 @@ def test_managed_replacement_over_imap(imap_server_factory, monkeypatch):
     ]
 
 
-def test_archive_batch_over_imap(imap_server_factory, monkeypatch):
+@pytest.fixture
+def archive_server(imap_server_factory, monkeypatch):
+    from arbiter_imap import IMAPRuntime
+
     original = _LocalIMAPServerRunner._response
-    inbox = {"40": set(), "41": {r"\Seen"}, "42": set(), "43": {r"\Deleted"}}
-    archive: dict[str, set[str]] = {}
+    mail: dict[str, dict[str, set[str]]] = {"INBOX": {}, "Work": {}, "Archive.2026": {}}
+    selected = ""
 
     def respond(self, tag, command, rest):
+        nonlocal selected
         if command == "LIST":
             return (f'* LIST () "/" "Archive.2026"\r\n{tag} OK listed\r\n').encode()
         if command == "SELECT":
+            selected = self._mailbox_name(rest)
             return b"* OK [PERMANENTFLAGS (\\Seen \\*)] permanent\r\n" + original(
                 self, tag, command, rest
             )
         if command != "UID":
             return original(self, tag, command, rest)
-        action, uid_set, *args = rest.split()
+
+        action, uid_set, args = rest.split(" ", 2)
         ids = uid_set.split(",")
+        source = mail[selected]
         done = f"{tag} OK done\r\n"
         if action == "FETCH":
             if rest.endswith("(UID FLAGS)"):
-                rows = [f"UID {uid} FLAGS ({' '.join(archive[uid])})" for uid in ids]
+                rows = [f"UID {uid} FLAGS ({' '.join(source[uid])})" for uid in ids]
             else:
                 rows = [
                     f'UID {uid} INTERNALDATE "12-Mar-2026 00:00:00 +0000"'
                     for uid in ids
-                    if uid in inbox
+                    if uid in source
                 ]
             return (
                 "".join(f"* {i} FETCH ({row})\r\n" for i, row in enumerate(rows, 1))
                 + done
             ).encode()
         if action == "MOVE":
-            for uid in ids:
-                archive[str(int(uid) + 50)] = inbox[uid].copy()
-                del inbox[uid]
-            code = "[COPYUID 1 40,42 90,92]"
+            destination = mail[self._mailbox_name(args)]
+            moved = [str(int(uid) + 50) for uid in ids]
+            for uid, new_uid in zip(ids, moved):
+                destination[new_uid] = source.pop(uid)
+            code = f"[COPYUID 1 {uid_set} {','.join(moved)}]"
             return f"* OK {code} moved\r\n".encode() + done.encode()
         if action == "STORE":
-            flag = args[-1].strip("()")
             for uid in ids:
-                (inbox if uid in inbox else archive)[uid].add(flag)
-        if action == "EXPUNGE":
-            for uid in ids:
-                if r"\Deleted" in inbox[uid]:
-                    del inbox[uid]
-        return done.encode()
+                if args == "+FLAGS.SILENT (arbiter-archived)":
+                    source[uid].add("arbiter-archived")
+                else:
+                    assert args == "-FLAGS.SILENT (arbiter-archived)"
+                    source[uid].remove("arbiter-archived")
+            return done.encode()
+        pytest.fail(action)
 
     monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
-    server = imap_server_factory(
-        support_move=True, selectable_mailboxes={"INBOX", "Archive.2026"}
+    server = imap_server_factory(selectable_mailboxes=set(mail))
+    config = IMAPConfig(
+        folders={"Archive.{year}": IMAPFolderConfig(kind=IMAPFolderKind.ACTIVE_ARCHIVE)}
     )
-    template = "Archive.{year}"
-    resolver = IMAPPolicyResolver(
-        folder_metadata={
-            template: IMAPFolderConfig(kind=IMAPFolderKind.ACTIVE_ARCHIVE)
-        },
-        policy=IMAPAccessPolicyConfig(
-            folder_access=IMAPFolderAccessConfig(
-                rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
-            )
+    policy = IMAPAccessPolicyConfig(
+        folder_access=IMAPFolderAccessConfig(
+            rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+        ),
+        operation_defaults=IMAPFolderPolicyDefaultsConfig(
+            archive=IMAPOperationDecision.allow,
+            unarchive=IMAPOperationDecision.allow,
         ),
     )
-    items = _client(server).archive_message(
-        target=ArchiveTarget("INBOX", template, resolver), uids=["40", "42"]
-    )
-    assert all(item.managed and item.status == "moved" for item in items)
-    assert inbox == {"41": {r"\Seen"}, "43": {r"\Deleted"}}
-    assert archive == {"90": {"arbiter-archived"}, "92": {"arbiter-archived"}}
+    runtime = IMAPRuntime({"test": config}, {"bot": policy}, lambda _: _client(server))
+    return runtime, mail, server
+
+
+def test_archive_batch_over_imap(archive_server):
+    runtime, mail, server = archive_server
+    mail["INBOX"] = {"40": set(), "41": {r"\Seen"}, "42": set(), "43": {r"\Deleted"}}
+    batch = runtime.archive_message("test", ["40", "42"], folder="INBOX")
+    assert batch["ok"] and [item["managed"] for item in batch["results"]] == [
+        True,
+        True,
+    ]
+    assert mail["INBOX"] == {"41": {r"\Seen"}, "43": {r"\Deleted"}}
+    assert mail["Archive.2026"] == {
+        "90": {"arbiter-archived"},
+        "92": {"arbiter-archived"},
+    }
     commands = [line.split(" ", 1)[1] for line in server.commands]
     assert sum(c.startswith("LOGIN ") for c in commands) == 1
     assert sum(c.startswith("LIST ") for c in commands) == 1
@@ -1961,6 +1981,37 @@ def test_archive_batch_over_imap(imap_server_factory, monkeypatch):
         "UID STORE 90,92 +FLAGS.SILENT (arbiter-archived)",
         "UID FETCH 90,92 (UID FLAGS)",
     ]
+
+
+def test_unarchive_round_trip_to_inbox_over_imap(archive_server) -> None:
+    runtime, mail, _ = archive_server
+    mail["INBOX"]["1"] = {r"\Seen", "project"}
+    mail["Work"]["2"] = {"other"}
+    archive = mail["Archive.2026"]
+
+    def archive_message(folder, uid):
+        result = runtime.archive_message("test", uid, folder=folder)
+        assert result["managed"] and result["undo_available"]
+        assert result["destination_uid_validity"] == "1"
+        archived_uid = result["destination_message_id"]
+        assert "arbiter-archived" in archive[archived_uid]
+        return archived_uid
+
+    def restore(uid):
+        result = runtime.unarchive_message("test", "Archive.2026", uid, "1")
+        assert result["marker_cleanup"] == "cleared"
+        restored_uid = result["destination_message_id"]
+        assert "arbiter-archived" not in mail["INBOX"][restored_uid]
+        return restored_uid
+
+    first = archive_message("INBOX", "1")
+    second = archive_message("Work", "2")
+    restored = restore(first)
+    restore(second)
+    repeated = archive_message("INBOX", restored)
+    assert restore(repeated) == "201"
+    assert not archive and not mail["Work"]
+    assert mail["INBOX"] == {"201": {r"\Seen", "project"}, "102": {"other"}}
 
 
 @pytest.mark.parametrize("rejection", ["NO", "BAD"])
