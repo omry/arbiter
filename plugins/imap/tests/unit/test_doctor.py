@@ -316,5 +316,40 @@ def test_unarchive_doctor_is_read_only(monkeypatch, caps, flags, expected) -> No
         expected.replace("unarchive", "undelete").replace("archive", "trash") in report
     )
     assert "Trash:" in report
-    assert "Original-folder restoration is unavailable" in report
     assert not server.creates
+
+
+@pytest.mark.parametrize(
+    "code,expected",
+    [
+        (b"2048", "advertised writable (2048 bytes)"),
+        (b"READ-ONLY", "read-only"),
+        (b"NONE", "unsupported"),
+        (b"2048 NOPRIVATE", "unsupported"),
+        (None, "unverified"),
+        (b"bogus", "unverified"),
+    ],
+)
+def test_doctor_reports_mailbox_annotations_without_writes(
+    monkeypatch, code, expected
+) -> None:
+    server = MailboxServer()
+    server.folders["Trash"] = ""
+    monkeypatch.setattr(
+        server,
+        "capabilities",
+        ("IMAP4REV1", "MOVE", "UIDPLUS", "ANNOTATE-EXPERIMENT-1"),
+    )
+    monkeypatch.setattr(
+        server,
+        "response",
+        lambda name: (name, [code if name == "ANNOTATIONS" else rb"(\*)"]),
+        raising=False,
+    )
+    runtime = runtime_for(server, monkeypatch, {"Trash": IMAPFolderKind.TRASH})
+    runtime._policies["bot"].operation_defaults.undelete = IMAPOperationDecision.allow
+    report = str(runtime.test_accounts()["bot"])
+    if code in (b"2048", b"READ-ONLY"):
+        assert "checks the recorded folder" in report
+    assert "Trash: Private message annotations" in report
+    assert expected in report

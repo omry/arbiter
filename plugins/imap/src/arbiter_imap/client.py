@@ -14,8 +14,10 @@ import quopri
 import ssl
 from typing import Any, cast
 
+from .annotations import AnnotationSupport, OriginError, Origins, annotation_support
 from .archive import (
     Restore,
+    UNARCHIVE,
     UNDELETE,
     restore_for_kind,
     ArchiveItem,
@@ -25,12 +27,11 @@ from .archive import (
     unavailable,
 )
 from .drafts import appended_uid, draft_flags, draft_support, is_managed
-from .policy import IMAPPolicyResolver, resolve_folder_metadata
+from .policy import IMAPPolicyResolver, canonical_folder_name, resolve_folder_metadata
 from .doctor import folder_findings, parent_problem
 from .config import (
     IMAPConfig,
     IMAPFolderKind,
-    ARCHIVED_FLAG,
     MANAGED_DRAFT_FLAG,
     IMAPSystemFlag,
     MailTlsMode,
@@ -66,6 +67,7 @@ from .transport import (
 )
 from arbiter_server.errors import (
     OperationError,
+    PluginPolicyError,
     PluginValidationError,
     Replay,
     Transient,
@@ -159,6 +161,12 @@ def _command_with_bad_status(
         return "BAD", [str(exc)]
 
 
+def _enable_origin_utf8(server: imaplib.IMAP4) -> None:
+    # ENABLE must precede SELECT. Keep this session mode local to managed moves.
+    if {"ENABLE", "UTF8=ACCEPT", "ANNOTATE-EXPERIMENT-1"}.issubset(server.capabilities):
+        server.enable("UTF8=ACCEPT")
+
+
 def _persistent_keyword(server: imaplib.IMAP4, marker: str) -> bool:
     _, permanent = server.response("PERMANENTFLAGS")
     if len(permanent) != 1 or not isinstance(permanent[0], bytes):
@@ -201,8 +209,10 @@ class IMAPClient:
         validate_imap_limits(config.limits)
         self._config = config
 
-    def test_connection(self, *, folders: Sequence[str]) -> dict[str, str | None]:
-        support: dict[str, str | None] = {}
+    def test_connection(
+        self, *, folders: Sequence[str]
+    ) -> dict[str, tuple[str | None, AnnotationSupport]]:
+        support: dict[str, tuple[str | None, AnnotationSupport]] = {}
         for folder in folders:
             validate_imap_string(folder, argument="folder")
         with self._session() as server:
@@ -212,9 +222,11 @@ class IMAPClient:
                 self._select_folder(server, folder, readonly=True)
                 kind = resolve_folder_metadata(self._config.folders, folder).kind
                 if kind == IMAPFolderKind.DRAFTS:
-                    support[folder] = draft_support(server)
+                    support[folder] = draft_support(server), annotation_support(server)
                 elif restore := restore_for_kind(kind):
-                    support[folder] = _restore_support(server, restore)
+                    support[folder] = _restore_support(
+                        server, restore
+                    ), annotation_support(server)
         return support
 
     def list_folders(self) -> list[IMAPMailbox]:
@@ -455,6 +467,7 @@ class IMAPClient:
         groups: dict[str, list[ArchiveItem]] = {}
         try:
             with self._session() as server:
+                _enable_origin_utf8(server)
                 self._select_folder(server, target.source, readonly=False)
                 try:
                     self._route_archive(server, target, items, groups)
@@ -516,7 +529,9 @@ class IMAPClient:
                 for destination, group in groups.items():
                     moved = [item for item in group if item.status == "moved"]
                     if moved:
-                        self._mark_moved(server, destination, moved, ARCHIVED_FLAG)
+                        self._mark_moved(
+                            server, destination, moved, UNARCHIVE, target.source
+                        )
         except (OperationError, imaplib.IMAP4.error, OSError, ValueError) as exc:
             # A broken session stops further writes. Keep earlier confirmations
             # even if marking or LOGOUT lost the connection.
@@ -722,8 +737,10 @@ class IMAPClient:
         server: imaplib.IMAP4,
         destination: str,
         moved: list[ArchiveItem],
-        marker: str,
+        restore: Restore,
+        source: str,
     ) -> None:
+        marker = restore.marker
         if not any(item.destination_uid for item in moved):
             return
         try:
@@ -738,6 +755,24 @@ class IMAPClient:
             }
             if not by_uid:
                 return
+            # Verify the origin before granting the matching management marker.
+            support = annotation_support(server)
+            if support.access != "unsupported":
+                origins = Origins(restore.source)
+                for item in by_uid.values():
+                    item.origin_status = "unverified"
+                if support.access == "read-only":
+                    existing = origins.read(server, list(by_uid))
+                    verified = {uid for uid, name in existing.items() if name is None}
+                else:
+                    verified = origins.write(server, support, list(by_uid), source)
+                by_uid = {uid: item for uid, item in by_uid.items() if uid in verified}
+                if not by_uid:
+                    return
+                for item in by_uid.values():
+                    item.origin_status = (
+                        "absent" if support.access == "read-only" else "verified"
+                    )
             uid_set = ",".join(by_uid)
             status, _ = _command_with_bad_status(
                 "UID",
@@ -778,12 +813,12 @@ class IMAPClient:
             return
         except imaplib.IMAP4.error as exc:
             if isinstance(exc, imaplib.IMAP4.abort) or not str(exc).startswith(
-                "SELECT command error: BAD "
+                ("SELECT command error: BAD ", "UID command error: BAD ")
             ):
                 raise
-            # imaplib raises tagged BAD SELECT instead of returning its status.
+            # imaplib raises tagged BAD instead of returning its status.
             return
-        except OperationError:
+        except (OperationError, OriginError):
             # A marker is best effort. A failed check never undoes the move.
             return
 
@@ -801,7 +836,7 @@ class IMAPClient:
                 replay="safe",
                 message=(
                     "This message is no longer in the selected folder. "
-                    "Check INBOX or refresh the message identifiers."
+                    "Check the destination or refresh the message identifiers."
                 ),
             )
         try:
@@ -817,15 +852,60 @@ class IMAPClient:
             )
         return {f.lower() for f in flags if isinstance(f, bytes)}
 
+    def _restore_destination(
+        self,
+        server: imaplib.IMAP4,
+        restore: Restore,
+        resolver: IMAPPolicyResolver,
+        folder: str,
+        uid: str,
+    ) -> tuple[str, bool]:
+        support = annotation_support(server)
+        origin = None
+        if support.access != "unsupported":
+            try:
+                if support.access == "unverified":
+                    raise OriginError
+                origin = Origins(restore.source).read(server, [uid])[uid]
+            except OriginError:
+                raise unavailable(
+                    "Cannot verify the original folder.", restore.source
+                ) from None
+        destination = canonical_folder_name(origin or "INBOX")
+        if not resolver.accessible(destination):
+            raise PluginPolicyError(
+                "imap",
+                "The restore destination is not accessible.",
+                domain_code=f"{restore.permission}_denied",
+            )
+        if origin and (
+            destination == folder
+            or not any(
+                box.selectable and canonical_folder_name(box.name) == destination
+                for box in self._list_folders(server)
+            )
+        ):
+            raise unavailable(
+                "The recorded folder is not a selectable destination.", restore.source
+            )
+        return destination, origin is not None
+
     def restore_message(
-        self, *, restore: Restore, folder: str, uid: str, uid_validity: str
+        self,
+        *,
+        restore: Restore,
+        resolver: IMAPPolicyResolver,
+        folder: str,
+        uid: str,
+        uid_validity: str,
     ) -> dict[str, object]:
         self._validate_uid(uid)
-        item = ArchiveItem(uid, destination="INBOX")
-        result: dict[str, object] = {"destination_folder": "INBOX"}
+        item = ArchiveItem(uid)
+        result: dict[str, object] = {}
         cleanup = "unattempted"
         try:
             with self._session() as server:
+                _enable_origin_utf8(server)
                 self._select_folder(server, folder, readonly=False)
                 if self._uid_validity(server) != uid_validity:
                     raise unavailable(
@@ -847,7 +927,14 @@ class IMAPClient:
                     )
 
                 # Use the same native MOVE and exact COPYUID pairing as archive.
-                self._transfer_managed(server, "INBOX", [item])
+                destination, has_origin = self._restore_destination(
+                    server, restore, resolver, folder, uid
+                )
+                item.destination = destination
+                result["destination_folder"] = destination
+                if has_origin:
+                    result["origin_cleanup"] = "unattempted"
+                self._transfer_managed(server, destination, [item])
                 if item.error:
                     raise item.error
                 if not item.destination_uid or not item.validity:
@@ -857,12 +944,15 @@ class IMAPClient:
                     destination_message_id=item.destination_uid,
                     destination_uid_validity=item.validity,
                 )
-                self._select_folder(server, "INBOX", readonly=False)
+                self._select_folder(server, destination, readonly=False)
                 if self._uid_validity(server) != item.validity:
-                    raise unavailable("INBOX UIDVALIDITY changed.", restore.source)
+                    raise unavailable(
+                        "Destination UIDVALIDITY changed.", restore.source
+                    )
                 if not _persistent_keyword(server, restore.marker):
                     raise unavailable(
-                        "Cannot verify persistent keywords on INBOX.", restore.source
+                        "Cannot verify persistent keywords at the destination.",
+                        restore.source,
                     )
                 cleanup = "uncertain"
                 status, data = _command_with_bad_status(
@@ -882,6 +972,25 @@ class IMAPClient:
                     cleanup = "failed"
                     raise IMAPOperationError("Management marker still present")
                 cleanup = "cleared"
+                if has_origin:
+                    support = annotation_support(server)
+                    if support.access in ("unsupported", "unverified"):
+                        raise OriginError
+                    result["origin_cleanup"] = "uncertain"
+                    origins = Origins(restore.source)
+                    mapped = [item.destination_uid]
+                    if support.access == "read-only":
+                        cleared = (
+                            origins.read(server, mapped)[item.destination_uid] is None
+                        )
+                    else:
+                        cleared = item.destination_uid in origins.write(
+                            server, support, mapped, None
+                        )
+                    if not cleared:
+                        result["origin_cleanup"] = "failed"
+                        raise OriginError
+                    result["origin_cleanup"] = "cleared"
         except (OperationError, imaplib.IMAP4.error, OSError, ValueError) as exc:
             if item.status in ("unattempted", "failed"):
                 if isinstance(exc, OperationError):
@@ -896,7 +1005,7 @@ class IMAPClient:
                     )
                 raise OperationError(
                     "partial_failure",
-                    f"Could not confirm the move. Check the {restore.source} folder and INBOX before retrying.",
+                    f"Could not confirm the move. Check the {restore.source} folder and destination before retrying.",
                     plugin="imap",
                     domain_code=f"{restore.permission}_move_uncertain",
                     replay="unsafe",
@@ -906,10 +1015,13 @@ class IMAPClient:
                         "marker_cleanup": "unattempted",
                     },
                 ) from None
-            if cleanup != "cleared":
+            if cleanup != "cleared" or result.get("origin_cleanup") not in (
+                None,
+                "cleared",
+            ):
                 raise OperationError(
                     "partial_failure",
-                    "Moved to INBOX. Check the destination marker. Do not repeat the move.",
+                    "Message moved. Check the destination marker and origin. Do not repeat the move.",
                     plugin="imap",
                     domain_code=f"{restore.permission}_cleanup_incomplete",
                     replay="unsafe",
@@ -926,6 +1038,7 @@ class IMAPClient:
         copyuid_read = False
         try:
             with self._session() as server:
+                _enable_origin_utf8(server)
                 self._select_folder(server, folder, readonly=False)
                 server.response("COPYUID")
                 item.status = "uncertain"
@@ -956,7 +1069,7 @@ class IMAPClient:
                     resolve_folder_metadata(self._config.folders, folder).kind
                     != IMAPFolderKind.TRASH
                 ):
-                    self._mark_moved(server, trash, [item], UNDELETE.marker)
+                    self._mark_moved(server, trash, [item], UNDELETE, folder)
         except (OperationError, imaplib.IMAP4.error, OSError, ValueError) as exc:
             if item.status == "unattempted":
                 raise

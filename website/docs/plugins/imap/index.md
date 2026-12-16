@@ -22,10 +22,10 @@ but they do not provide IMAP credentials or transport settings.
 | `imap:get_raw_message` | Export original message bytes as a one-time `.eml` artifact with SHA-256 and fetch metadata. |
 | `imap:get_attachment` | Materialize one attachment as an Arbiter artifact when HTTP artifact delivery is available. |
 | [`imap:archive_message`](./behavior#archiving) | Archive one UID or a list from one folder, grouped by destination year when configured. |
-| [`imap:unarchive_message`](./behavior#unarchiving) | Restore one managed archive message to INBOX. |
+| [`imap:unarchive_message`](./behavior#unarchiving) | Restore one managed archive message to its recorded folder or INBOX. |
 | `imap:move_message` | Move a message to an allowed destination. |
 | `imap:delete_message` | Delete a message, normally by moving it to TRASH. |
-| [`imap:undelete_message`](./behavior#undeleting) | Restore one managed Trash message to INBOX. |
+| [`imap:undelete_message`](./behavior#undeleting) | Restore one managed Trash message to its recorded folder or INBOX. |
 | `imap:mark_message_read` | Mark one message read or unread. |
 | `imap:get_message_flags` | Inspect message flags allowed by policy. |
 | `imap:update_message_flags` | Add or remove message flags allowed by policy. |

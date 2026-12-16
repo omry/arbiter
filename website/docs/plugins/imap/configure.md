@@ -163,7 +163,7 @@ folders:
 ### Enable unarchive
 
 Grant `unarchive` on the archive folder. Allow access to that folder and
-INBOX. The account must map the source as `ARCHIVE` or `ACTIVE_ARCHIVE`.
+the intended restore destinations. The account must map the source as `ARCHIVE` or `ACTIVE_ARCHIVE`.
 For the yearly example above, add this entry to the policy's `folders` map
 to enable restoration from 2026 only.
 
@@ -177,12 +177,12 @@ The permission defaults to `deny` and works independently of `archive` and
 Run `arbiter-server config check --live` for read-only checks. An archive
 can advertise native MOVE and UID mapping while omitting persistent keyword
 information during read-only inspection. Arbiter checks again during restore.
-The only restore destination is [INBOX](./behavior#unarchiving).
+Allow INBOX for [fallback](./behavior#restore-destinations) if needed.
 
 ### Enable undelete
 
 Set the account's Trash folder to `kind: TRASH`. Allow folder access to Trash
-and INBOX, then grant `undelete` on Trash in the policy. For example,
+and the intended restore destinations, then grant `undelete` on Trash in the policy. For example,
 
 ```yaml
 folders:
@@ -192,9 +192,17 @@ folders:
 
 This permission defaults to `deny` and is independent of `delete`, `move`
 and `unarchive`. The [undelete operation](./behavior#undeleting) requires
-native MOVE with UID mapping and persistent keywords. The live check reports
-INBOX-only support or explains what it could not verify. Read-only inspection
+native MOVE with UID mapping and persistent keywords. Grant access to INBOX
+for fallback if needed. Read-only inspection
 can omit keyword support, so Arbiter checks again at execution.
+
+The live check also reports private message annotation support for each examined
+archive and Trash folder. A size limit indicates advertised write support.
+The check never writes a probe. Arbiter verifies persistence by reading back
+the origin after a real move. Unsupported folders use INBOX only. Read-only
+folders can supply existing origins. If support is unverified, restore waits
+for a conclusive check at execution. Mailbox
+`METADATA` support alone does not imply message annotation support.
 
 ## Policy Shape
 
