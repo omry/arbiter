@@ -67,7 +67,7 @@ from .doctor import folder_findings
 from .wire import validate_imap_string
 from .criteria import SEARCH_FIELDS, normalize_search, search_flags
 from .discovery import (
-    creation_rules,
+    folder_name_rules,
     public_account_config,
     public_policy_config,
     rename_rules,
@@ -131,6 +131,8 @@ class IMAPClientProtocol(Protocol):
     def list_folders(self) -> list[IMAPMailbox]: ...
 
     def create_folder(self, name: str, resolver: IMAPPolicyResolver) -> None: ...
+
+    def delete_folder(self, name: str) -> None: ...
 
     def rename_folder(
         self, source: str, destination: str, resolver: IMAPPolicyResolver
@@ -333,6 +335,7 @@ _OperationArgumentSpec = str | tuple[str, object]
 IMAP_OPERATION_ARGUMENTS: Mapping[str, tuple[_OperationArgumentSpec, ...]] = {
     "list_messages": ("account", "folder", ("limit", 20), ("offset", 0)),
     "create_folder": ("account", "folder"),
+    "delete_folder": ("account", "folder"),
     "rename_folder": ("account", "folder", "destination_folder"),
     "list_folders": ("account", "root", ("recursive", False)),
     "get_message": ("account", "message_id", "folder"),
@@ -453,7 +456,12 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 "policy": account.policy,
                 "enabled": True,
                 "message": self._message_summary(imap_policy),
-                "create_folders": creation_rules(imap_policy, resolver),
+                "create_folders": folder_name_rules(
+                    imap_policy.create_folders, resolver.creation_allowed
+                ),
+                "delete_folders": folder_name_rules(
+                    imap_policy.delete_folders, resolver.deletion_allowed
+                ),
                 "rename_folders": rename_rules(imap_policy, resolver),
             }
         return summaries
@@ -735,6 +743,25 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             "destination_folder": destination_folder,
             "renamed": True,
         }
+
+    def _prepare_delete_folder(self, account: str, folder: str) -> IMAPConfig:
+        config = self._resolve_account_config("delete_folder", account)
+        try:
+            validate_folder_name(folder, "delete_folders")
+        except ValueError as exc:
+            raise PluginValidationError("imap", str(exc)) from None
+        if not self._resolver(config).deletion_allowed(folder):
+            raise PluginPolicyError(
+                "imap",
+                "Folder deletion requires an accessible, unprotected name matching delete_folders.",
+                domain_code="operation_denied",
+            )
+        return config
+
+    def delete_folder(self, account: str, folder: str) -> dict[str, object]:
+        config = self._prepare_delete_folder(account, folder)
+        self._make_client(config).delete_folder(folder)
+        return {"account": account, "folder": folder, "deleted": True}
 
     def _prepare_create_folder(
         self, account: str, folder: str
@@ -1591,6 +1618,17 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                     "folder": folder,
                     "destination_folder": destination,
                     "descendant_checks_pending": True,
+                    "server_support_pending": True,
+                }
+            if operation == "delete_folder":
+                folder = cast(str, arguments.get("folder"))
+                self._prepare_delete_folder(account, folder)
+                return {
+                    "operation": operation_id,
+                    "allowed": True,
+                    "folder": folder,
+                    "descendant_checks_pending": True,
+                    "message_count_pending": True,
                     "server_support_pending": True,
                 }
             if operation == "create_folder":
@@ -2559,6 +2597,7 @@ folder_access:
 {access_rule}
 create_folders: []
 rename_folders: []
+delete_folders: []
 operation_defaults:
   read: allow
   search: allow

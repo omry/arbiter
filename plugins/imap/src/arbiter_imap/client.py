@@ -57,7 +57,7 @@ from .fetch import (
     fetch_attributes_by_uid,
     text,
 )
-from .mailbox import IMAPMailbox, parse_list_mailboxes
+from .mailbox import IMAPMailbox, parse_list_mailboxes, status_message_count
 from .wire import quote_imap_string, validate_imap_string
 from .criteria import normalize_search, search_criteria
 from .search import (
@@ -412,6 +412,108 @@ class IMAPClient:
                 "Could not verify folder rename. Check both folder trees before retrying.",
                 plugin="imap",
                 domain_code="folder_rename_unverified",
+                replay="unsafe",
+            )
+
+    def _require_empty_leaf(self, server: imaplib.IMAP4, name: str) -> None:
+        boxes = self._list_folders(server)
+        target = next((box for box in boxes if box.name == name), None)
+        if target is None:
+            raise OperationError(
+                "not_found",
+                "Folder not found.",
+                plugin="imap",
+                domain_code="folder_not_found",
+                replay="safe",
+            )
+        if target.special_use:
+            raise PluginPolicyError(
+                "imap",
+                "Cannot delete a special-use folder.",
+                domain_code="operation_denied",
+            )
+        delimiter = target.delimiter
+        if (
+            not target.selectable
+            or (delimiter and "" in name.split(delimiter))
+            or any(
+                box.name != name and box.name.casefold() == name.casefold()
+                for box in boxes
+            )
+        ):
+            raise OperationError(
+                "conflict",
+                "Cannot verify a unique, selectable folder.",
+                plugin="imap",
+                domain_code="folder_hierarchy_unavailable",
+                replay="safe",
+            )
+        if any(flag.lower() == r"\haschildren" for flag in target.flags) or (
+            delimiter
+            and any(
+                box.name.casefold().startswith((name + delimiter).casefold())
+                for box in boxes
+            )
+        ):
+            raise OperationError(
+                "conflict",
+                "Cannot delete a folder with children.",
+                plugin="imap",
+                domain_code="folder_has_children",
+                replay="safe",
+            )
+        # MESSAGES includes messages flagged \Deleted until expunged.
+        server.response("STATUS")
+        status, data = _command_with_bad_status(
+            "STATUS", server.status, self._quote_mailbox(name), "(MESSAGES)"
+        )
+        self._expect_ok(status, data, "count messages")
+        try:
+            count = status_message_count(data, name)
+        except ValueError:
+            raise IMAPOperationError("Invalid IMAP STATUS message count") from None
+        if count:
+            raise OperationError(
+                "conflict",
+                "Cannot delete a folder containing messages.",
+                plugin="imap",
+                domain_code="folder_not_empty",
+                replay="safe",
+            )
+
+    def delete_folder(self, name: str) -> None:
+        with self._folder_change() as server:
+            quoted = self._quote_mailbox(name)
+            self._require_empty_leaf(server, name)
+            # IMAP cannot make DELETE conditional on the preceding STATUS.
+            try:
+                status, _ = _command_with_bad_status("DELETE", server.delete, quoted)
+                if status == "OK":
+                    server.response("LIST")
+                    if not any(
+                        box.name.casefold() == name.casefold() and box.selectable
+                        for box in self._list_folders(server)
+                    ):
+                        return
+            except (OperationError, imaplib.IMAP4.error, OSError, ValueError):
+                status = None
+            if status in ("NO", "BAD"):
+                raise OperationError(
+                    "upstream_rejected",
+                    (
+                        "Provider refused DELETE."
+                        if status == "NO"
+                        else "Provider does not accept DELETE."
+                    ),
+                    plugin="imap",
+                    domain_code="folder_delete_rejected",
+                    replay="safe",
+                )
+            raise OperationError(
+                "partial_failure",
+                "Could not verify folder deletion. Check the provider before retrying.",
+                plugin="imap",
+                domain_code="folder_delete_unverified",
                 replay="unsafe",
             )
 

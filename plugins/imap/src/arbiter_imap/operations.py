@@ -33,7 +33,7 @@ class ListFoldersInput:
 
 
 @dataclass(frozen=True)
-class CreateFolderInput:
+class FolderNameInput:
     account: str = field(metadata={"description": "Configured IMAP account name."})
     folder: str = field(
         metadata={
@@ -527,12 +527,20 @@ IMAP_OPERATION_DESCRIPTORS = (
     OperationDescriptor(
         name="create_folder",
         description="Create one explicitly permitted folder. All parents must already exist.",
-        input_schema=CreateFolderInput,
+        input_schema=FolderNameInput,
     ),
     OperationDescriptor(
         name="rename_folder",
         description="Rename a permitted folder and its descendants without changing their message permissions.",
         input_schema=RenameFolderInput,
+    ),
+    OperationDescriptor(
+        name="delete_folder",
+        description=(
+            "Permanently delete one permitted folder after checking for messages and "
+            "children. IMAP can also delete mail delivered between the check and DELETE."
+        ),
+        input_schema=FolderNameInput,
     ),
     OperationDescriptor(
         name="list_messages",

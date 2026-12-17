@@ -212,6 +212,7 @@ class IMAPAccessPolicyConfig(Policy):
     folders: dict[str, IMAPFolderOperationPolicyConfig] = field(default_factory=dict)
     create_folders: list[IMAPFolderNameRuleConfig] = field(default_factory=list)
     rename_folders: list[IMAPFolderRenameRuleConfig] = field(default_factory=list)
+    delete_folders: list[IMAPFolderNameRuleConfig] = field(default_factory=list)
 
 
 USER_FLAG_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
