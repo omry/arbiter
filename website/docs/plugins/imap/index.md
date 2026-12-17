@@ -15,6 +15,7 @@ but they do not provide IMAP credentials or transport settings.
 | Operation | Use |
 | --- | --- |
 | `imap:list_folders` | List policy-accessible folders. |
+| [`imap:create_folder`](./behavior#creating-a-folder) | Create one permitted folder under existing parents. |
 | `imap:search_folders` | Search policy-accessible folder names and metadata. |
 | `imap:list_messages` | List messages in a folder. |
 | `imap:search_messages` | Search messages in a folder. |

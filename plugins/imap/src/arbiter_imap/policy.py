@@ -170,11 +170,37 @@ class IMAPPolicyResolver:
             policy=policy,
         )
 
+    def creation_allowed(self, name: str) -> bool:
+        if name not in self._policy.create_folders:
+            return False
+        target = self.resolve_folder(name)
+        return (
+            target.access.allowed and target.metadata.kind is not IMAPFolderKind.INBOX
+        )
+
     def accessible(self, folder_name: str) -> bool:
         return self.resolve_folder(folder_name).access.allowed
 
 
+def validate_creation_name(name: str) -> None:
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or name != name.strip()
+        or not name.isascii()
+        or not name.isprintable()
+        or any(char in name for char in "*%{}")
+        or canonical_folder_name(name) == "INBOX"
+    ):
+        raise ValueError(
+            "create_folders requires exact printable ASCII names without "
+            "outer spaces, wildcards, braces or INBOX"
+        )
+
+
 def validate_imap_policy(policy: IMAPAccessPolicyConfig) -> None:
+    for name in policy.create_folders:
+        validate_creation_name(name)
     rules = policy.folder_access.rules
     if not rules:
         raise ValueError("IMAP policy folder_access.rules must not be empty")
