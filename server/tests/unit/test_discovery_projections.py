@@ -39,6 +39,7 @@ from arbiter_imap.policy import validate_imap_policy
                 "folders",
                 "create_folders",
                 "rename_folders",
+                "delete_folders",
             },
         ),
     ],
@@ -66,7 +67,8 @@ def test_mail_projections_ignore_unknown_fields_and_keep_public_policy(
     assert "access" not in str(policy_projection).replace("folder_access", "")
 
 
-def test_imap_creation_rules_validate_and_project_only_public_selectors():
+@pytest.mark.parametrize("setting", ["create_folders", "delete_folders"])
+def test_imap_folder_name_rules_validate_and_project_only_public_selectors(setting):
     plugin = IMAPServicePlugin()
 
     def load_policy(selectors):
@@ -74,7 +76,7 @@ def test_imap_creation_rules_validate_and_project_only_public_selectors():
             OmegaConf.structured(IMAPAccessPolicyConfig),
             {
                 "folder_access": {"rules": [{"allow_glob": "*"}]},
-                "create_folders": selectors,
+                setting: selectors,
             },
         )
         plugin.check_config(accounts={}, policies={"bot": policy})
@@ -82,11 +84,15 @@ def test_imap_creation_rules_validate_and_project_only_public_selectors():
 
     rules = [{"allow_exact": "Trash"}, {"allow_regex": "Archives/[0-9]{4}"}]
     policy = load_policy(rules)
-    OmegaConf.set_struct(policy.create_folders[1], False)
-    policy.create_folders[1].access = "${oc.env:DBB_PRIVATE_VARIABLE_DOES_NOT_EXIST}"
-    assert plugin.public_policy_config(policy)["create_folders"] == rules
-    for invalid in ({}, {"allow_exact": "Trash", "allow_regex": ".*"}):
-        with pytest.raises(ValueError, match="create_folders"):
+    OmegaConf.set_struct(policy[setting][1], False)
+    policy[setting][1].access = "${oc.env:DBB_PRIVATE_VARIABLE_DOES_NOT_EXIST}"
+    assert plugin.public_policy_config(policy)[setting] == rules
+    for invalid in (
+        {},
+        {"allow_exact": "Trash", "allow_regex": ".*"},
+        {"allow_regex": "["},
+    ):
+        with pytest.raises(ValueError, match=setting):
             load_policy([invalid])
 
 

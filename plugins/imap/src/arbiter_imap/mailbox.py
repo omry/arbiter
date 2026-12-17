@@ -1,4 +1,4 @@
-"""Preserve LIST mailbox names and server hierarchy metadata."""
+"""Parse mailbox names, hierarchy metadata and message counts."""
 
 from __future__ import annotations
 
@@ -105,6 +105,25 @@ def parse_list_mailboxes(
     if len(set(names)) != len(names):
         raise ValueError("Duplicate LIST mailbox")
     return sorted(mailboxes, key=lambda mailbox: mailbox.name)
+
+
+def status_message_count(data: Sequence[Any], name: str) -> int:
+    """Require exactly one STATUS response for the requested mailbox."""
+    if len(data) == 1 and isinstance(data[0], bytes):
+        mailbox, end = _string(data[0], 0, allow_nil=False)
+        suffix = data[0][end:]
+    elif len(data) == 2 and isinstance(data[0], tuple) and isinstance(data[1], bytes):
+        # imaplib splits a literal mailbox name from the rest of the response.
+        raw = name.encode("ascii")
+        if data[0] != (b"{%d}" % len(raw), raw):
+            raise ValueError("Unexpected STATUS literal")
+        mailbox, suffix = name, data[1]
+    else:
+        raise ValueError("Invalid STATUS response")
+    match = re.fullmatch(rb" \(MESSAGES ([0-9]{1,10})\)", suffix, re.IGNORECASE)
+    if mailbox != name or match is None:
+        raise ValueError("Unexpected STATUS response")
+    return int(match[1])
 
 
 def _string(raw: bytes, position: int, *, allow_nil: bool) -> tuple[str | None, int]:

@@ -192,6 +192,30 @@ message permissions, including move destinations and flag settings.
 Accounts using the same policy share the rules. Neither message operations
 nor folder creation enable renaming.
 
+### Allow folder deletion
+
+`delete_folders` defaults to `[]`. Enable it only for names where you accept
+the [risk of permanent mail loss](./behavior#deleting-a-folder). IMAP can
+delete a message that arrives after Arbiter checks that the folder is empty.
+
+For example, add these rules to a policy that already grants folder access
+to the intended names. This example uses a slash delimiter.
+
+```yaml
+delete_folders:
+  - allow_exact: Scratch/Old
+  - allow_regex: 'Scratch/Run-[0-9]+'
+```
+
+Use one `allow_exact` or whole-name `allow_regex` per rule. Each request
+names one literal folder with the same [name restrictions](#allow-folder-creation)
+as creation. A match never overrides folder access or permits deletion of
+INBOX, the default folder, a folder with a configured kind (including
+quarantine), or a folder the provider lists as special-use.
+
+Accounts sharing a policy share these rules. Message deletion, folder creation
+and renaming each have separate permissions. None enables folder deletion.
+
 ### Enable quarantine
 
 Create a dedicated mailbox in a separate mail client. Use its exact name in

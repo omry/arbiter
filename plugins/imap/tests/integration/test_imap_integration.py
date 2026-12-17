@@ -3087,3 +3087,54 @@ def test_rename_folder_over_imap(imap_server_factory, monkeypatch, status):
         assert "private" not in str(error.value.to_dict())
     assert sum(" RENAME " in line for line in server.commands) == 1
     assert not any(" CREATE " in line or " DELETE " in line for line in server.commands)
+
+
+@pytest.mark.parametrize("result", ["OK", "BAD", "nonempty", "literal", "status-no"])
+def test_delete_folder_over_imap(imap_server_factory, monkeypatch, result):
+    original = _LocalIMAPServerRunner._response
+
+    def respond(self, tag, command, rest):
+        if command == "LIST":
+            rows = "".join(
+                f'* LIST () "." "{name}"\r\n' for name in self.selectable_mailboxes
+            )
+            return (rows + f"{tag} OK listed\r\n").encode()
+        if command == "STATUS":
+            assert rest == '"Work.My Tasks" (MESSAGES)'
+            if result == "status-no":
+                return f"{tag} NO private detail\r\n".encode()
+            name = "{13}\r\nWork.My Tasks" if result == "literal" else '"Work.My Tasks"'
+            count = 1 if result == "nonempty" else 0
+            return (
+                f"* STATUS {name} (MESSAGES {count})\r\n{tag} OK counted\r\n".encode()
+            )
+        if command == "DELETE":
+            assert rest == '"Work.My Tasks"'
+            if result == "BAD":
+                return f"{tag} BAD private detail\r\n".encode()
+            self.selectable_mailboxes.remove("Work.My Tasks")
+            return (
+                b'* LIST () "." "Work.My Tasks"\r\n' + f"{tag} OK deleted\r\n".encode()
+            )
+        return original(self, tag, command, rest)
+
+    monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
+    server = imap_server_factory(
+        selectable_mailboxes={"Work", "Work.My Tasks", "Work.My Tasks2"}
+    )
+    client = _client(server)
+    if result in ("OK", "literal"):
+        client.delete_folder("Work.My Tasks")
+    else:
+        with pytest.raises(OperationError) as exc:
+            client.delete_folder("Work.My Tasks")
+        assert "private" not in str(exc.value.to_dict())
+        if result == "nonempty":
+            assert exc.value.domain_code == "folder_not_empty"
+        if result == "BAD":
+            assert exc.value.domain_code == "folder_delete_rejected"
+    commands = [line.split()[1] for line in server.commands]
+    assert commands.count("DELETE") == int(result not in ("nonempty", "status-no"))
+    if "DELETE" in commands:
+        assert commands[commands.index("DELETE") - 1] == "STATUS"
+    assert not {"CREATE", "RENAME", "EXPUNGE", "STORE"}.intersection(commands)

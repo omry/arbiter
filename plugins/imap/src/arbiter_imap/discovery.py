@@ -1,6 +1,6 @@
 """Explicit public projections; never serialize entire account or policy objects."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import cast
 from omegaconf import MISSING, OmegaConf
 
@@ -84,13 +84,14 @@ def _operation_policy(
     }
 
 
-def creation_rules(
-    policy: IMAPAccessPolicyConfig, resolver: IMAPPolicyResolver | None = None
+def folder_name_rules(
+    selectors: Sequence[IMAPFolderNameRuleConfig],
+    allowed: Callable[[str], bool] | None = None,
 ) -> list[dict[str, str]]:
     rules: list[dict[str, str]] = []
-    for rule in policy.create_folders:
+    for rule in selectors:
         if rule.allow_exact is not None:
-            if resolver is None or resolver.creation_allowed(rule.allow_exact):
+            if allowed is None or allowed(rule.allow_exact):
                 rules.append({"allow_exact": rule.allow_exact})
         elif rule.allow_regex is not None:
             rules.append({"allow_regex": rule.allow_regex})
@@ -111,7 +112,7 @@ def rename_rules(
         if resolver is None
         or all(
             rule.allow_exact is None
-            or resolver.rename_endpoint_allowed(rule.allow_exact)
+            or resolver.ordinary_folder_allowed(rule.allow_exact)
             for rule in (pair.source, pair.destination)
         )
     ]
@@ -120,7 +121,8 @@ def rename_rules(
 def public_policy_config(config: object) -> dict[str, object]:
     policy = cast(IMAPAccessPolicyConfig, config)
     return {
-        "create_folders": creation_rules(policy),
+        "create_folders": folder_name_rules(policy.create_folders),
+        "delete_folders": folder_name_rules(policy.delete_folders),
         "rename_folders": rename_rules(policy),
         "folder_access": {
             "rules": [
