@@ -12,7 +12,7 @@ from .config import (
     IMAPSystemFlag,
     IMAPSystemFlagsPolicyConfig,
 )
-from .policy import _normalize_move_policy
+from .policy import IMAPPolicyResolver, _normalize_move_policy
 
 
 def public_account_config(config: object) -> dict[str, object]:
@@ -83,10 +83,23 @@ def _operation_policy(
     }
 
 
+def creation_rules(
+    policy: IMAPAccessPolicyConfig, resolver: IMAPPolicyResolver | None = None
+) -> list[dict[str, str]]:
+    rules: list[dict[str, str]] = []
+    for rule in policy.create_folders:
+        if rule.allow_exact is not None:
+            if resolver is None or resolver.creation_allowed(rule.allow_exact):
+                rules.append({"allow_exact": rule.allow_exact})
+        elif rule.allow_regex is not None:
+            rules.append({"allow_regex": rule.allow_regex})
+    return rules
+
+
 def public_policy_config(config: object) -> dict[str, object]:
     policy = cast(IMAPAccessPolicyConfig, config)
     return {
-        "create_folders": list(policy.create_folders),
+        "create_folders": creation_rules(policy),
         "folder_access": {
             "rules": [
                 {
