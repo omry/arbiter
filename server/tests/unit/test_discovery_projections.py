@@ -33,7 +33,7 @@ from arbiter_imap.policy import validate_imap_policy
             IMAPConfig(),
             IMAPAccessPolicyConfig(),
             {"default_folder", "folders", "quarantine_undo_seconds"},
-            {"folder_access", "operation_defaults", "folders"},
+            {"folder_access", "operation_defaults", "folders", "create_folders"},
         ),
     ],
 )

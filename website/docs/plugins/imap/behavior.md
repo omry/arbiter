@@ -20,6 +20,36 @@ Invalid command arguments return `validation_error` with the IMAP domain code
 `invalid_arguments`. Message bodies retain their newlines and are sent as
 IMAP literals when appending messages or saving drafts.
 
+## Creating a folder
+
+Check the name against the account policy, then create the folder.
+
+```bash
+arbiter op check imap:create_folder --args '{"account":"bot","folder":"Drafts"}'
+arbiter op run imap:create_folder --args '{"account":"bot","folder":"Drafts"}'
+```
+
+The [creation list](./configure#allow-folder-creation) and folder access rules
+apply together. The offline preview returns `server_support_pending: true`
+when policy allows creation. Only execution checks the live hierarchy.
+Arbiter refuses INBOX, folders mapped as INBOX, and quarantine mailboxes.
+It can create a missing mapped Drafts or Trash folder. It never changes the
+mapping, permissions or existing mail. Routine configuration checks stay
+read-only. The operator's [repair command](./reference#repair-missing-folders)
+has its own confirmation and eligibility rules.
+
+An existing name, including a nonselectable container, returns `folder_exists`.
+Arbiter checks the server delimiter and rejects empty components or missing,
+inaccessible, nonselectable parents or parents that forbid children before issuing
+one CREATE. A flat namespace has no parent components. Arbiter returns
+`created: true` only after it lists the exact name as selectable.
+
+If the server rejects CREATE, check provider permissions and naming rules.
+If the connection drops during CREATE or verification fails, the folder may
+exist. For `folder_create_unverified`, use `imap:list_folders` with
+`recursive: true` and check the provider before retrying. Arbiter does not
+roll back creation, rename folders or delete folders.
+
 ## Folder Metadata
 
 Account folder entries are overlays on top of folders that already exist on the

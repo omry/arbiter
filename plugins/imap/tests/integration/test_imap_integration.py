@@ -2981,3 +2981,44 @@ def test_personal_inbox_unread_search_and_read_preserve_the_unread_set(
     assert any(c.endswith('EXAMINE "INBOX"') for c in commands)
     assert any("UID FETCH 3 (BODY.PEEK[" in c for c in commands)
     assert not any(re.search(r"BODY\[", c) and "PEEK" not in c for c in commands)
+
+
+@pytest.mark.parametrize("status", ["OK", "BAD"])
+def test_create_folder_over_imap(imap_server_factory, monkeypatch, status):
+    original = _LocalIMAPServerRunner._response
+
+    def respond(self, tag, command, rest):
+        if command == "LIST":
+            if rest == '"Work.My Tasks" ""':
+                return b'* LIST () "." ""\r\n' + f"{tag} OK listed\r\n".encode()
+            rows = "".join(
+                f'* LIST () "." "{name}"\r\n' for name in self.selectable_mailboxes
+            )
+            return (rows + f"{tag} OK listed\r\n").encode()
+        if command == "CREATE":
+            assert rest == '"Work.My Tasks"'
+            if status == "OK":
+                self.selectable_mailboxes.add("Work.My Tasks")
+            return f"{tag} {status} private diagnostic\r\n".encode()
+        return original(self, tag, command, rest)
+
+    monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
+    server = imap_server_factory(selectable_mailboxes={"Work"})
+    resolver = IMAPPolicyResolver(
+        folder_metadata={},
+        policy=IMAPAccessPolicyConfig(
+            folder_access=IMAPFolderAccessConfig(
+                rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+            ),
+            create_folders=["Work.My Tasks"],
+        ),
+    )
+    client = _client(server)
+    if status == "OK":
+        client.create_folder("Work.My Tasks", resolver)
+    else:
+        with pytest.raises(OperationError) as error:
+            client.create_folder("Work.My Tasks", resolver)
+        assert error.value.domain_code == "folder_create_rejected"
+        assert "private" not in str(error.value.to_dict())
+    assert sum(" CREATE " in line for line in server.commands) == 1

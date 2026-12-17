@@ -117,6 +117,34 @@ Folder keys can be literal names or metadata patterns. Named captures, such as
 See [Folder Pattern Syntax](./reference#folder-pattern-syntax) for the full
 pattern reference.
 
+### Allow folder creation
+
+For a bot that starts with only INBOX and Sent, add the following to its IMAP
+policy. Use a separate policy if other accounts must stay read-only.
+
+```yaml
+folder_access:
+  rules:
+    - deny_glob: "*"
+    - allow_exact: INBOX
+    - allow_exact: Sent
+    - allow_exact: Drafts
+    - allow_exact: Trash
+    - allow_exact: Archives
+create_folders: [Drafts, Trash, Archives]
+```
+
+`create_folders` defaults to an empty list. Each entry must be an exact,
+printable ASCII mailbox name without outer spaces, `*`, `%` or braces.
+INBOX is reserved in every spelling. Folder access must also allow the name.
+Message permissions, including append and delete, never grant this operation.
+Accounts that share a policy share its creation list.
+
+Use the provider's hierarchy delimiter for nested names. Grant each missing
+parent separately and [create it first](./behavior#creating-a-folder).
+Check existing provider folders before granting creation. Creating a folder
+called Trash does not set its special-use role on the server.
+
 ### Enable quarantine
 
 Create a dedicated mailbox in a separate mail client. Use its exact name in

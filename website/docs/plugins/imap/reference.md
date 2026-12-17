@@ -83,6 +83,7 @@ class IMAPAccessPolicyConfig(Policy):
         default_factory=IMAPFolderPolicyDefaultsConfig
     )
     folders: dict[str, IMAPFolderOperationPolicyConfig] = field(default_factory=dict)
+    create_folders: list[str] = field(default_factory=list)
 ```
 
 System flag fields use OmegaConf missing values so folder policy overrides can
@@ -117,6 +118,7 @@ by a literal `.`, the capture and delimiter are optional together. For example,
 The IMAP policy gates:
 
 - folder access
+- [folder creation](./configure#allow-folder-creation) for exact names in `create_folders`, empty by default
 - read
 - search
 - move

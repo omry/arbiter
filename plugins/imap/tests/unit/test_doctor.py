@@ -5,6 +5,7 @@ from collections.abc import Sequence
 
 import pytest
 
+from arbiter_server.errors import OperationError
 from arbiter_imap import IMAPRuntime
 from arbiter_imap.client import IMAPClient
 from arbiter_imap.config import (
@@ -58,11 +59,12 @@ def runtime_for(
     monkeypatch: pytest.MonkeyPatch,
     folders: dict[str, IMAPFolderKind | None],
     *,
+    create: tuple[str, ...] = (),
     append: bool = True,
     delete_draft: bool = False,
     default_folder: str | None = "INBOX",
 ) -> IMAPRuntime:
-    policy = IMAPAccessPolicyConfig()
+    policy = IMAPAccessPolicyConfig(create_folders=list(create))
     policy.folder_access.rules = [
         IMAPFolderAccessRuleConfig(allow_glob="*"),
         IMAPFolderAccessRuleConfig(deny_exact="Private"),
@@ -390,3 +392,129 @@ def test_quarantine_doctor_checks_capabilities_and_policy_without_repair(monkeyp
         runtime.test_accounts()["bot"]
     )
     assert not server.creates
+
+
+def test_create_folder_on_minimal_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = MailboxServer()
+    server.folders["Sent"] = ""
+    names = ("My Drafts", "Trash", "Archives", "Archives/2026")
+    runtime = runtime_for(
+        server,
+        monkeypatch,
+        {"My Drafts": IMAPFolderKind.DRAFTS, "Trash": IMAPFolderKind.TRASH},
+        create=names,
+        append=False,
+    )
+    runtime.test_accounts()
+    assert not server.creates
+    for name in names:
+        assert runtime.create_folder("bot", name) == {
+            "account": "bot",
+            "folder": name,
+            "created": True,
+        }
+    with pytest.raises(OperationError) as error:
+        runtime.create_folder("bot", "Trash")
+    assert error.value.domain_code == "folder_exists"
+    assert server.creates == [f'"{name}"' for name in names]
+
+
+def test_create_folder_preview_and_denials_are_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = MailboxServer()
+    runtime = runtime_for(
+        server,
+        monkeypatch,
+        {"Hidden": IMAPFolderKind.QUARANTINE, "Mail": IMAPFolderKind.INBOX},
+        create=("Trash", "Private", "hidden", "Mail"),
+    )
+    monkeypatch.setattr(
+        runtime, "_make_client", lambda config: pytest.fail("unexpected connection")
+    )
+    summary = runtime.account_summaries()["bot"]
+    assert isinstance(summary, dict) and summary["create_folders"] == ["Trash"]
+    args = {"account": "bot", "folder": "Trash"}
+    assert runtime.check_operation("create_folder", args) == {
+        "operation": "imap:create_folder",
+        "allowed": True,
+        "folder": "Trash",
+        "server_support_pending": True,
+    }
+    for folder in (
+        "Other",
+        "trash",
+        "Private",
+        "hidden",
+        "Mail",
+        "INbox",
+        "",
+        "A\nB",
+        "*",
+    ):
+        args["folder"] = folder
+        assert runtime.check_operation("create_folder", args)["allowed"] is False
+        with pytest.raises(OperationError):
+            runtime.create_folder(**args)
+    assert not server.creates
+
+
+@pytest.mark.parametrize(
+    "name", ["", " ", " Work", "A\rB", "Entwürfe", "inbox", "A*", "A%", "{year}"]
+)
+def test_create_folder_requires_literal_policy_names(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    with pytest.raises(ValueError, match="create_folders"):
+        runtime_for(MailboxServer(), monkeypatch, {}, create=(name,))
+
+
+def test_create_folder_requires_verified_hierarchy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = MailboxServer()
+    server.folders.update({"Root": "", "Private": "", "Blocked": r"\Noselect"})
+    names = (
+        "Missing/Child",
+        "Private/Child",
+        "Root//Child",
+        "Root/",
+        "Blocked",
+        "Work",
+    )
+    runtime = runtime_for(server, monkeypatch, {}, create=names)
+    for name in names:
+        if name == "Work":
+            server.hierarchy = []
+        with pytest.raises(OperationError) as error:
+            runtime.create_folder("bot", name)
+        assert error.value.code == "conflict"
+        assert error.value.replay == "safe"
+    assert not server.creates
+
+
+@pytest.mark.parametrize("failure", ["refused", "disconnect", "unselectable"])
+def test_create_folder_outcomes(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    server = MailboxServer()
+    runtime = runtime_for(server, monkeypatch, {}, create=("Work",))
+    create = server.create
+
+    def respond(mailbox: str) -> tuple[str, list[bytes]]:
+        if failure == "refused":
+            server.refuse.add("Work")
+        result = create(mailbox)
+        if failure == "disconnect":
+            raise OSError("private")
+        if failure == "unselectable":
+            server.folders["Work"] = r"\Noselect"
+        return result
+
+    monkeypatch.setattr(server, "create", respond)
+    with pytest.raises(OperationError) as error:
+        runtime.create_folder("bot", "Work")
+    assert server.creates == ['"Work"']
+    assert "private" not in str(error.value.to_dict())
+    if failure == "refused":
+        assert error.value.code == "upstream_rejected" and error.value.replay == "safe"
+    else:
+        assert error.value.code == "partial_failure" and error.value.replay == "unsafe"
