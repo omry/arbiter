@@ -33,7 +33,13 @@ from arbiter_imap.policy import validate_imap_policy
             IMAPConfig(),
             IMAPAccessPolicyConfig(),
             {"default_folder", "folders", "quarantine_undo_seconds"},
-            {"folder_access", "operation_defaults", "folders", "create_folders"},
+            {
+                "folder_access",
+                "operation_defaults",
+                "folders",
+                "create_folders",
+                "rename_folders",
+            },
         ),
     ],
 )
@@ -139,3 +145,34 @@ def test_imap_projection_matches_enforcement_for_scalar_and_mapping_moves(
     projection = IMAPServicePlugin().public_policy_config(OmegaConf.structured(policy))
     wire = json.loads(json.dumps(_jsonable(projection)))
     assert wire["folders"]["INBOX"]["move"]["allowed"] is allowed
+
+
+def test_rename_rules_require_both_selectors_and_only_project_public_keys():
+    plugin = IMAPServicePlugin()
+
+    def load(pair):
+        policy = OmegaConf.merge(
+            OmegaConf.structured(IMAPAccessPolicyConfig),
+            {
+                "folder_access": {"rules": [{"allow_glob": "*"}]},
+                "rename_folders": [pair],
+            },
+        )
+        plugin.check_config(accounts={}, policies={"bot": policy})
+        return policy
+
+    source = {"allow_exact": "Old"}
+    destination = {"allow_regex": "New[0-9]+"}
+    pair = {"source": source, "destination": destination}
+    policy = load(pair)
+    OmegaConf.set_struct(policy.rename_folders[0].source, False)
+    policy.rename_folders[0].source.extra = "${oc.env:UNDEFINED_PRIVATE_FIELD}"
+    assert plugin.public_policy_config(policy)["rename_folders"] == [pair]
+    for invalid in (
+        {"source": source},
+        {"destination": destination},
+        {"source": source, "destination": {"allow_regex": "["}},
+        {"source": {**source, **destination}, "destination": destination},
+    ):
+        with pytest.raises(ValueError, match="rename_folders"):
+            load(invalid)

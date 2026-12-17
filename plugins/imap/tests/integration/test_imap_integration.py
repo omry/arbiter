@@ -23,7 +23,8 @@ from arbiter_imap.config import (
     IMAPConfig,
     IMAPFolderAccessConfig,
     IMAPFolderAccessRuleConfig,
-    IMAPFolderCreationRuleConfig,
+    IMAPFolderNameRuleConfig,
+    IMAPFolderRenameRuleConfig,
     IMAPFolderConfig,
     IMAPFolderKind,
     IMAPFolderPolicyDefaultsConfig,
@@ -3014,7 +3015,7 @@ def test_create_folder_over_imap(imap_server_factory, monkeypatch, status):
             folder_access=IMAPFolderAccessConfig(
                 rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
             ),
-            create_folders=[IMAPFolderCreationRuleConfig(allow_exact="Work.My Tasks")],
+            create_folders=[IMAPFolderNameRuleConfig(allow_exact="Work.My Tasks")],
         ),
     )
     client = _client(server)
@@ -3027,3 +3028,62 @@ def test_create_folder_over_imap(imap_server_factory, monkeypatch, status):
         assert error.value.domain_code == "folder_create_rejected"
         assert "private" not in str(error.value.to_dict())
     assert sum(" CREATE " in line for line in server.commands) == 1
+
+
+@pytest.mark.parametrize("status", ["OK", "BAD"])
+def test_rename_folder_over_imap(imap_server_factory, monkeypatch, status):
+    original = _LocalIMAPServerRunner._response
+
+    def respond(self, tag, command, rest):
+        if command == "LIST":
+            if rest == '"Work.New Name" ""':
+                return b'* LIST () "." ""\r\n' + f"{tag} OK listed\r\n".encode()
+            rows = "".join(
+                f'* LIST () "." "{name}"\r\n' for name in self.selectable_mailboxes
+            )
+            return (rows + f"{tag} OK listed\r\n").encode()
+        if command == "RENAME":
+            assert rest == '"Work.Old" "Work.New Name"'
+            if status == "OK":
+                self.selectable_mailboxes = {
+                    "Work",
+                    "Work.New Name",
+                    "Work.New Name.Child",
+                }
+                return (
+                    b'* LIST () "." "Work.New Name"\r\n'
+                    + f"{tag} OK renamed\r\n".encode()
+                )
+            return f"{tag} BAD private diagnostic\r\n".encode()
+        return original(self, tag, command, rest)
+
+    monkeypatch.setattr(_LocalIMAPServerRunner, "_response", respond)
+    server = imap_server_factory(
+        selectable_mailboxes={"Work", "Work.Old", "Work.Old.Child"}
+    )
+    resolver = IMAPPolicyResolver(
+        folder_metadata={},
+        policy=IMAPAccessPolicyConfig(
+            folder_access=IMAPFolderAccessConfig(
+                rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
+            ),
+            rename_folders=[
+                IMAPFolderRenameRuleConfig(
+                    source=IMAPFolderNameRuleConfig(allow_regex=r"Work\.Old(\.Child)?"),
+                    destination=IMAPFolderNameRuleConfig(
+                        allow_regex=r"Work\.New Name(\.Child)?"
+                    ),
+                )
+            ],
+        ),
+    )
+    client = _client(server)
+    if status == "OK":
+        client.rename_folder("Work.Old", "Work.New Name", resolver)
+    else:
+        with pytest.raises(OperationError) as error:
+            client.rename_folder("Work.Old", "Work.New Name", resolver)
+        assert error.value.domain_code == "folder_rename_rejected"
+        assert "private" not in str(error.value.to_dict())
+    assert sum(" RENAME " in line for line in server.commands) == 1
+    assert not any(" CREATE " in line or " DELETE " in line for line in server.commands)

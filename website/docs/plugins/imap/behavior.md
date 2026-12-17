@@ -22,18 +22,23 @@ IMAP literals when appending messages or saving drafts.
 
 ## Creating a folder
 
-Check the name against the account policy, then create the folder.
+Inspect the account's `create_folders` rules without changing any folders.
 
 ```bash
-arbiter op check imap:create_folder --args '{"account":"bot","folder":"Drafts"}'
+arbiter plugins imap account bot
+```
+
+The following command creates the folder if the policy and server allow it.
+
+```bash
 arbiter op run imap:create_folder --args '{"account":"bot","folder":"Drafts"}'
 ```
 
 The [creation list](./configure#allow-folder-creation) and folder access rules
 apply together. Account summaries show accessible exact names and configured
-regular expressions. Check a specific name to verify its permissions.
-The offline preview returns `server_support_pending: true`
-when policy allows creation. Only execution checks the live hierarchy.
+regular expressions. The summary does not evaluate a specific request.
+If the plugin's offline policy check allows the name, it returns
+`server_support_pending: true`. Only execution checks the live hierarchy.
 Arbiter refuses INBOX, folders mapped as INBOX, and quarantine mailboxes.
 It can create a missing mapped Drafts or Trash folder. It never changes the
 mapping, permissions or existing mail. Routine configuration checks stay
@@ -56,7 +61,58 @@ If the server rejects CREATE, check provider permissions and naming rules.
 If the connection drops during CREATE or verification fails, the folder may
 exist. For `folder_create_unverified`, use `imap:list_folders` with
 `recursive: true` and check the provider before retrying. Arbiter does not
-roll back creation, rename folders or delete folders.
+roll back creation.
+
+## Renaming a folder
+
+Inspect the account's `rename_folders` rules before choosing the two names.
+
+```shell
+arbiter plugins imap account bot
+```
+
+The following command renames the folder and its descendants if all checks pass.
+
+```shell
+arbiter op run imap:rename_folder --args '{"account":"bot","folder":"Projects/Old","destination_folder":"Projects/New"}'
+```
+
+The account summary shows configured pairs except those with inaccessible
+or protected exact names. A listed pair alone does not guarantee permission.
+Before sending RENAME, Arbiter checks the server inventory and applies the
+[rename rules](./configure#allow-folder-renaming) to the requested pair
+and every affected descendant.
+
+Use the same literal name format as for creation. Arbiter protects INBOX,
+the account default, folders with a configured kind, and mailboxes the
+provider lists with a special-use role. Case-only changes are refused.
+The source and destination must use the same delimiter and have existing,
+accessible parents. Any existing destination or subtree blocks the rename.
+A missing source returns `folder_not_found`. A collision returns `folder_exists`.
+
+Arbiter checks the complete server listing, including folders hidden by
+Arbiter policy. It rejects inaccessible, nonselectable or protected children
+and any change to their message permissions. It sends one RENAME, then
+checks that the original tree is gone and the expected names are selectable.
+
+**Concurrency limit.** The provider must list every affected folder. Avoid
+other hierarchy edits during this operation. IMAP cannot combine the check
+and rename into one atomic step. A hidden or newly created child could move
+without a policy check. A parent removed in the meantime could be recreated.
+Verification can detect unexpected visible changes after the fact. It cannot
+prevent them or roll them back.
+
+For `folder_rename_rejected`, check provider support and permissions.
+For `folder_rename_unverified`, inspect both trees with a recursive
+`imap:list_folders` and the provider's own tools before retrying. A lost
+connection can leave a completed or partial change. Check subscriptions
+and saved folder references after any rename.
+
+Static mappings and policy rules stay at their original names. To restore
+a mapping, update its key in the account configuration, review the policy
+for the new name and run the live configuration check. Alternatively, rename
+the folder back through the provider or with a separately permitted reverse
+rename. Recheck the destination before making either change.
 
 ## Folder Metadata
 
@@ -253,8 +309,8 @@ usable, that message fails and other messages can still move. Archiving a
 2024 message in 2026 still selects the 2024 folder.
 
 The source needs `archive: allow`. Check `operations.archive` on the source
-folder and the account's `ACTIVE_ARCHIVE` entry. An offline `arbiter op check`
-can verify the source policy and configuration. For a yearly destination,
+folder and the account's `ACTIVE_ARCHIVE` entry. The plugin's offline policy
+check verifies the source policy and configuration. For a yearly destination,
 `destination_policy_pending: true` means Arbiter must read the message date
 before it can check access to the exact folder. The preview reports
 `message_count` and leaves `marker_verification_pending` true until execution.
@@ -796,17 +852,18 @@ management. Check the folder before saving again.
 
 With read permission, `imap:get_message_flags` reports the current management
 status and UIDVALIDITY in a managed Drafts folder. Use the exact account,
-folder, message ID and UIDVALIDITY for subsequent changes.
+folder, message ID and UIDVALIDITY for subsequent changes. For example,
+this JSON shows the arguments for `imap:update_draft`.
 
-```bash
-arbiter op check imap:update_draft --args '{
+```json
+{
   "account": "personal", "folder": "Drafts",
   "message_id": "42", "uid_validity": "73",
   "message": "Subject: Updated plans\r\n\r\nMeet at seven."
-}'
+}
 ```
 
-The offline check verifies configuration and permissions. At execution Arbiter
+The plugin checks configuration and permissions. At execution Arbiter
 requires an accessible, selectable Trash folder and checks that the specified
 UID still has both `\Draft` and `arbiter-managed` in the same Drafts mailbox.
 A changed UIDVALIDITY or missing marker prevents the operation.

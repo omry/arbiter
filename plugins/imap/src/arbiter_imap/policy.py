@@ -16,6 +16,7 @@ from .config import (
     IMAPFolderAccessRuleConfig,
     IMAPFolderConfig,
     IMAPFolderKind,
+    IMAPFolderNameRuleConfig,
     IMAPFolderOperationPolicyConfig,
     IMAPFolderPolicyDefaultsConfig,
     IMAPMovePolicyConfig,
@@ -147,7 +148,9 @@ class IMAPPolicyResolver:
         *,
         folder_metadata: Mapping[str, IMAPFolderConfig],
         policy: IMAPAccessPolicyConfig,
+        default_folder: str | None = None,
     ) -> None:
+        self._default_folder = default_folder
         self._folder_metadata = folder_metadata
         self._policy = policy
         validate_imap_policy(policy)
@@ -171,22 +174,55 @@ class IMAPPolicyResolver:
         )
 
     def creation_allowed(self, name: str) -> bool:
-        if not any(
-            rule.allow_exact == name
-            or (rule.allow_regex is not None and re.fullmatch(rule.allow_regex, name))
-            for rule in self._policy.create_folders
-        ):
+        if not any(_name_matches(rule, name) for rule in self._policy.create_folders):
             return False
         target = self.resolve_folder(name)
         return (
             target.access.allowed and target.metadata.kind is not IMAPFolderKind.INBOX
         )
 
+    def rename_endpoint_allowed(self, name: str) -> bool:
+        metadata = resolve_folder_metadata(self._folder_metadata, name)
+        return (
+            canonical_folder_name(name) != "INBOX"
+            and (
+                not self._default_folder
+                or self._default_folder.casefold() != name.casefold()
+            )
+            and metadata.kind is None
+            and resolve_folder_access(self._policy, name, metadata).allowed
+            and not any(
+                mapping.kind is not None and pattern.casefold() == name.casefold()
+                for pattern, mapping in self._folder_metadata.items()
+            )
+        )
+
+    def rename_allowed(self, source: str, destination: str) -> bool:
+        return (
+            source.casefold() != destination.casefold()
+            and any(
+                _name_matches(rule.source, source)
+                and _name_matches(rule.destination, destination)
+                for rule in self._policy.rename_folders
+            )
+            and self.rename_endpoint_allowed(source)
+            and self.rename_endpoint_allowed(destination)
+            and resolve_folder_policy(self._policy, source)
+            == resolve_folder_policy(self._policy, destination)
+        )
+
     def accessible(self, folder_name: str) -> bool:
         return self.resolve_folder(folder_name).access.allowed
 
 
-def validate_creation_name(name: str) -> None:
+def _name_matches(rule: IMAPFolderNameRuleConfig, name: str) -> bool:
+    return rule.allow_exact == name or (
+        rule.allow_regex is not None
+        and re.fullmatch(rule.allow_regex, name) is not None
+    )
+
+
+def validate_folder_name(name: str, setting: str) -> None:
     if (
         not isinstance(name, str)
         or not name.strip()
@@ -197,24 +233,31 @@ def validate_creation_name(name: str) -> None:
         or canonical_folder_name(name) == "INBOX"
     ):
         raise ValueError(
-            "create_folders requires exact printable ASCII names without "
+            f"{setting} requires exact printable ASCII names without "
             "outer spaces, wildcards, braces or INBOX"
         )
 
 
+def _validate_name_rule(rule: IMAPFolderNameRuleConfig, setting: str) -> None:
+    if rule.allow_exact is not None and rule.allow_regex is None:
+        validate_folder_name(rule.allow_exact, setting)
+    elif rule.allow_exact is None and rule.allow_regex:
+        try:
+            re.compile(rule.allow_regex)
+        except (re.error, OverflowError) as exc:
+            raise ValueError(f"Invalid {setting} regex: {exc}") from exc
+    else:
+        raise ValueError(
+            f"{setting} requires one allow_exact or allow_regex per selector"
+        )
+
+
 def validate_imap_policy(policy: IMAPAccessPolicyConfig) -> None:
-    for rule in policy.create_folders:
-        if rule.allow_exact is not None and rule.allow_regex is None:
-            validate_creation_name(rule.allow_exact)
-        elif rule.allow_exact is None and rule.allow_regex:
-            try:
-                re.compile(rule.allow_regex)
-            except (re.error, OverflowError) as exc:
-                raise ValueError(f"Invalid create_folders regex: {exc}") from exc
-        else:
-            raise ValueError(
-                "create_folders requires one allow_exact or allow_regex per rule"
-            )
+    for selector in policy.create_folders:
+        _validate_name_rule(selector, "create_folders")
+    for pair in policy.rename_folders:
+        _validate_name_rule(pair.source, "rename_folders.source")
+        _validate_name_rule(pair.destination, "rename_folders.destination")
     rules = policy.folder_access.rules
     if not rules:
         raise ValueError("IMAP policy folder_access.rules must not be empty")

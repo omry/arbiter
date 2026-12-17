@@ -77,9 +77,15 @@ class IMAPFlagMode(str, Enum):
 
 
 @dataclass
-class IMAPFolderCreationRuleConfig:
+class IMAPFolderNameRuleConfig:
     allow_exact: str | None = None
     allow_regex: str | None = None
+
+
+@dataclass
+class IMAPFolderRenameRuleConfig:
+    source: IMAPFolderNameRuleConfig = field(default_factory=IMAPFolderNameRuleConfig)
+    destination: IMAPFolderNameRuleConfig = field(default_factory=IMAPFolderNameRuleConfig)
 
 
 @dataclass
@@ -89,7 +95,8 @@ class IMAPAccessPolicyConfig(Policy):
         default_factory=IMAPFolderPolicyDefaultsConfig
     )
     folders: dict[str, IMAPFolderOperationPolicyConfig] = field(default_factory=dict)
-    create_folders: list[IMAPFolderCreationRuleConfig] = field(default_factory=list)
+    create_folders: list[IMAPFolderNameRuleConfig] = field(default_factory=list)
+    rename_folders: list[IMAPFolderRenameRuleConfig] = field(default_factory=list)
 ```
 
 System flag fields use OmegaConf missing values so folder policy overrides can
@@ -125,6 +132,7 @@ The IMAP policy gates:
 
 - folder access
 - [folder creation](./configure#allow-folder-creation) for exact names or regular expressions in `create_folders`, empty by default
+- [folder renaming](./configure#allow-folder-renaming) for paired source and destination selectors in `rename_folders`, empty by default
 - read
 - search
 - move
@@ -143,17 +151,16 @@ The IMAP policy gates:
 When exposed, `imap:get_attachment` and `imap:get_raw_message` are read-only
 and governed by the effective `read` decision for the selected folder.
 
-Use `op check` to ask why a specific operation payload is allowed or denied
-without calling the upstream IMAP server:
+Inspect an account and the arguments for a move without moving mail.
 
 ```bash
-arbiter op check imap:move_message --args '{
-  "account": "bot",
-  "folder": "INBOX",
-  "message_id": "42",
-  "destination_folder": "Archive"
-}'
+arbiter plugins imap account bot
+arbiter op desc imap:move_message
 ```
+
+These commands show account settings and the operation schema. The CLI
+does not provide a dry run for a specific payload. `arbiter op run` executes
+the operation if the request passes its checks.
 
 ## Config Checks
 
