@@ -58,7 +58,7 @@ from .policy import (
     IMAPPolicyResolver,
     IMAPResolvedFolderPolicy,
     folder_metadata_matches,
-    validate_creation_name,
+    validate_folder_name,
     validate_imap_policy,
 )
 from .errors import imap_operation_error
@@ -66,7 +66,12 @@ from .drafts import draft_guidance, is_managed
 from .doctor import folder_findings
 from .wire import validate_imap_string
 from .criteria import SEARCH_FIELDS, normalize_search, search_flags
-from .discovery import creation_rules, public_account_config, public_policy_config
+from .discovery import (
+    creation_rules,
+    public_account_config,
+    public_policy_config,
+    rename_rules,
+)
 
 from .runtime_policy import (
     _IMAPRuntimePolicyMixin,
@@ -126,6 +131,10 @@ class IMAPClientProtocol(Protocol):
     def list_folders(self) -> list[IMAPMailbox]: ...
 
     def create_folder(self, name: str, resolver: IMAPPolicyResolver) -> None: ...
+
+    def rename_folder(
+        self, source: str, destination: str, resolver: IMAPPolicyResolver
+    ) -> None: ...
 
     def plan_folder_repairs(
         self, resolver: IMAPPolicyResolver
@@ -324,6 +333,7 @@ _OperationArgumentSpec = str | tuple[str, object]
 IMAP_OPERATION_ARGUMENTS: Mapping[str, tuple[_OperationArgumentSpec, ...]] = {
     "list_messages": ("account", "folder", ("limit", 20), ("offset", 0)),
     "create_folder": ("account", "folder"),
+    "rename_folder": ("account", "folder", "destination_folder"),
     "list_folders": ("account", "root", ("recursive", False)),
     "get_message": ("account", "message_id", "folder"),
     "get_raw_message": ("account", "message_id", "folder"),
@@ -444,6 +454,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 "enabled": True,
                 "message": self._message_summary(imap_policy),
                 "create_folders": creation_rules(imap_policy, resolver),
+                "rename_folders": rename_rules(imap_policy, resolver),
             }
         return summaries
 
@@ -693,12 +704,44 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
             ],
         }
 
+    def _prepare_rename_folder(
+        self, account: str, folder: str, destination_folder: str
+    ) -> tuple[IMAPConfig, IMAPPolicyResolver]:
+        config = self._resolve_account_config("rename_folder", account)
+        try:
+            for name in (folder, destination_folder):
+                validate_folder_name(name, "rename_folders")
+        except ValueError as exc:
+            raise PluginValidationError("imap", str(exc)) from None
+        resolver = self._resolver(config)
+        if not resolver.rename_allowed(folder, destination_folder):
+            raise PluginPolicyError(
+                "imap",
+                "Rename requires a matching source and destination rule, access to both ordinary folders and unchanged message permissions.",
+                domain_code="operation_denied",
+            )
+        return config, resolver
+
+    def rename_folder(
+        self, account: str, folder: str, destination_folder: str
+    ) -> dict[str, object]:
+        config, resolver = self._prepare_rename_folder(
+            account, folder, destination_folder
+        )
+        self._make_client(config).rename_folder(folder, destination_folder, resolver)
+        return {
+            "account": account,
+            "folder": folder,
+            "destination_folder": destination_folder,
+            "renamed": True,
+        }
+
     def _prepare_create_folder(
         self, account: str, folder: str
     ) -> tuple[IMAPConfig, IMAPPolicyResolver]:
         config = self._resolve_account_config("create_folder", account)
         try:
-            validate_creation_name(folder)
+            validate_folder_name(folder, "create_folders")
         except ValueError as exc:
             raise PluginValidationError("imap", str(exc)) from None
         resolver = self._resolver(config)
@@ -1538,6 +1581,18 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                         "server_support_pending": True,
                     },
                 }
+            if operation == "rename_folder":
+                folder = cast(str, arguments.get("folder"))
+                destination = cast(str, arguments.get("destination_folder"))
+                self._prepare_rename_folder(account, folder, destination)
+                return {
+                    "operation": operation_id,
+                    "allowed": True,
+                    "folder": folder,
+                    "destination_folder": destination,
+                    "descendant_checks_pending": True,
+                    "server_support_pending": True,
+                }
             if operation == "create_folder":
                 folder = cast(str, arguments.get("folder"))
                 self._prepare_create_folder(account, folder)
@@ -2086,6 +2141,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         return IMAPPolicyResolver(
             folder_metadata=imap_config.folders,
             policy=imap_policy,
+            default_folder=imap_config.default_folder,
         )
 
     def _make_client(self, imap_config: IMAPConfig) -> IMAPClientProtocol:
@@ -2502,6 +2558,7 @@ folder_access:
   rules:
 {access_rule}
 create_folders: []
+rename_folders: []
 operation_defaults:
   read: allow
   search: allow

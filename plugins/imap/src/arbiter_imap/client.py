@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
@@ -35,6 +36,7 @@ from .quarantine import (
 from .drafts import appended_uid, draft_flags, draft_support, is_managed
 from .policy import IMAPPolicyResolver, canonical_folder_name, resolve_folder_metadata
 from .doctor import folder_findings, parent_problem
+from .rename import rename_targets, rename_verified
 from .config import (
     IMAPConfig,
     IMAPFolderKind,
@@ -204,20 +206,7 @@ def _quarantine_problem(
     matching = [box for box in boxes if box.name.casefold() == target.casefold()]
     if len(matching) != 1 or matching[0].name != target or not matching[0].selectable:
         return "The quarantine mailbox is missing, ambiguous or not selectable."
-    if any(
-        flag.lower()
-        in {
-            r"\all",
-            r"\flagged",
-            r"\important",
-            r"\trash",
-            r"\junk",
-            r"\drafts",
-            r"\sent",
-            r"\archive",
-        }
-        for flag in matching[0].flags
-    ):
+    if matching[0].special_use:
         return "Quarantine requires a dedicated mailbox."
     return None
 
@@ -351,31 +340,93 @@ class IMAPClient:
                 return False, exc.message
             return True, "created"
 
-    def create_folder(self, name: str, resolver: IMAPPolicyResolver) -> None:
+    @contextmanager
+    def _folder_change(self) -> Iterator[imaplib.IMAP4]:
         verified = False
         try:
             with self._session() as server:
-                mailboxes = self._list_folders(server)
-                if any(box.name == name for box in mailboxes):
-                    raise OperationError(
-                        "conflict",
-                        "Folder already exists.",
-                        plugin="imap",
-                        domain_code="folder_exists",
-                        replay="safe",
-                    )
-                self._create_leaf(server, name, mailboxes, resolver)
+                yield server
                 verified = True
-        except (imaplib.IMAP4.error, OSError, ValueError) as exc:
-            if not verified:
-                raise imap_operation_error(exc, replay="safe") from None
         except OperationError as exc:
             if verified:
-                # LOGOUT cannot undo a verified CREATE.
+                # LOGOUT cannot undo a verified change.
                 return
             if isinstance(exc, IMAPOperationError):
                 exc.replay = "safe"
             raise
+        except (imaplib.IMAP4.error, OSError, ValueError) as exc:
+            if not verified:
+                raise imap_operation_error(exc, replay="safe") from None
+
+    def rename_folder(
+        self, source: str, destination: str, resolver: IMAPPolicyResolver
+    ) -> None:
+        with self._folder_change() as server:
+            roots = self._list_folders(server, hierarchy_for=destination)
+            if len(roots) != 1:
+                raise OperationError(
+                    "conflict",
+                    "Cannot determine destination hierarchy.",
+                    plugin="imap",
+                    domain_code="folder_hierarchy_unavailable",
+                    replay="safe",
+                )
+            delimiter = roots[0].delimiter
+            expected = rename_targets(
+                self._list_folders(server), source, destination, delimiter, resolver
+            )
+            try:
+                status, _ = _command_with_bad_status(
+                    "RENAME",
+                    server.rename,
+                    self._quote_mailbox(source),
+                    self._quote_mailbox(destination),
+                )
+                if status == "OK":
+                    # Discard unsolicited RENAME rows before obtaining fresh evidence.
+                    server.response("LIST")
+                    if rename_verified(
+                        self._list_folders(server),
+                        source,
+                        destination,
+                        delimiter,
+                        expected,
+                    ):
+                        return
+            except (OperationError, imaplib.IMAP4.error, OSError, ValueError):
+                status = None
+            if status in ("NO", "BAD"):
+                raise OperationError(
+                    "upstream_rejected",
+                    (
+                        "Provider refused RENAME."
+                        if status == "NO"
+                        else "Provider does not accept RENAME."
+                    ),
+                    plugin="imap",
+                    domain_code="folder_rename_rejected",
+                    replay="safe",
+                )
+            raise OperationError(
+                "partial_failure",
+                "Could not verify folder rename. Check both folder trees before retrying.",
+                plugin="imap",
+                domain_code="folder_rename_unverified",
+                replay="unsafe",
+            )
+
+    def create_folder(self, name: str, resolver: IMAPPolicyResolver) -> None:
+        with self._folder_change() as server:
+            mailboxes = self._list_folders(server)
+            if any(box.name == name for box in mailboxes):
+                raise OperationError(
+                    "conflict",
+                    "Folder already exists.",
+                    plugin="imap",
+                    domain_code="folder_exists",
+                    replay="safe",
+                )
+            self._create_leaf(server, name, mailboxes, resolver)
 
     def _create_leaf(
         self,
