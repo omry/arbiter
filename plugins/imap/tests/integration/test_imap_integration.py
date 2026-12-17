@@ -23,6 +23,7 @@ from arbiter_imap.config import (
     IMAPConfig,
     IMAPFolderAccessConfig,
     IMAPFolderAccessRuleConfig,
+    IMAPFolderCreationRuleConfig,
     IMAPFolderConfig,
     IMAPFolderKind,
     IMAPFolderPolicyDefaultsConfig,
@@ -3013,7 +3014,7 @@ def test_create_folder_over_imap(imap_server_factory, monkeypatch, status):
             folder_access=IMAPFolderAccessConfig(
                 rules=[IMAPFolderAccessRuleConfig(allow_glob="*")]
             ),
-            create_folders=["Work.My Tasks"],
+            create_folders=[IMAPFolderCreationRuleConfig(allow_exact="Work.My Tasks")],
         ),
     )
     client = _client(server)

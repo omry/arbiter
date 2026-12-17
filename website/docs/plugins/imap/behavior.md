@@ -30,7 +30,9 @@ arbiter op run imap:create_folder --args '{"account":"bot","folder":"Drafts"}'
 ```
 
 The [creation list](./configure#allow-folder-creation) and folder access rules
-apply together. The offline preview returns `server_support_pending: true`
+apply together. Account summaries show accessible exact names and configured
+regular expressions. Check a specific name to verify its permissions.
+The offline preview returns `server_support_pending: true`
 when policy allows creation. Only execution checks the live hierarchy.
 Arbiter refuses INBOX, folders mapped as INBOX, and quarantine mailboxes.
 It can create a missing mapped Drafts or Trash folder. It never changes the

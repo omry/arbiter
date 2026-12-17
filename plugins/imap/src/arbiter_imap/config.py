@@ -136,6 +136,12 @@ class IMAPFolderAccessRuleConfig:
 
 
 @dataclass
+class IMAPFolderCreationRuleConfig:
+    allow_exact: str | None = None
+    allow_regex: str | None = None
+
+
+@dataclass
 class IMAPFolderAccessConfig:
     rules: list[IMAPFolderAccessRuleConfig] = field(default_factory=list)
 
@@ -196,7 +202,7 @@ class IMAPAccessPolicyConfig(Policy):
         default_factory=IMAPFolderPolicyDefaultsConfig
     )
     folders: dict[str, IMAPFolderOperationPolicyConfig] = field(default_factory=dict)
-    create_folders: list[str] = field(default_factory=list)
+    create_folders: list[IMAPFolderCreationRuleConfig] = field(default_factory=list)
 
 
 USER_FLAG_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")

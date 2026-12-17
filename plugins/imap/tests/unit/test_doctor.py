@@ -12,6 +12,7 @@ from arbiter_imap.config import (
     IMAPAccessPolicyConfig,
     IMAPConfig,
     IMAPFolderAccessRuleConfig,
+    IMAPFolderCreationRuleConfig,
     IMAPFolderConfig,
     IMAPFolderKind,
     IMAPOperationDecision,
@@ -60,11 +61,20 @@ def runtime_for(
     folders: dict[str, IMAPFolderKind | None],
     *,
     create: tuple[str, ...] = (),
+    create_regex: str | None = None,
     append: bool = True,
     delete_draft: bool = False,
     default_folder: str | None = "INBOX",
 ) -> IMAPRuntime:
-    policy = IMAPAccessPolicyConfig(create_folders=list(create))
+    policy = IMAPAccessPolicyConfig(
+        create_folders=[
+            IMAPFolderCreationRuleConfig(allow_exact=name) for name in create
+        ]
+    )
+    if create_regex is not None:
+        policy.create_folders.append(
+            IMAPFolderCreationRuleConfig(allow_regex=create_regex)
+        )
     policy.folder_access.rules = [
         IMAPFolderAccessRuleConfig(allow_glob="*"),
         IMAPFolderAccessRuleConfig(deny_exact="Private"),
@@ -432,6 +442,47 @@ def test_create_folder_only_needs_creation_permission_for_the_leaf(
     assert server.creates == ['"Archives/2026"']
 
 
+def test_create_folder_regex_selects_one_complete_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = MailboxServer()
+    server.folders["Archives"] = ""
+    pattern = r"Archives/[0-9]{4}"
+    runtime = runtime_for(
+        server, monkeypatch, {}, create=("Trash",), create_regex=pattern
+    )
+    summary = runtime.account_summaries()["bot"]
+    assert isinstance(summary, dict) and summary["create_folders"] == [
+        {"allow_exact": "Trash"},
+        {"allow_regex": pattern},
+    ]
+    for name in (
+        "Archives",
+        "Archives/20260",
+        "OtherArchives/2026",
+        "Archives/2026/Sub",
+    ):
+        with pytest.raises(OperationError) as error:
+            runtime.create_folder("bot", name)
+        assert error.value.domain_code == "operation_denied"
+    args = {"account": "bot", "folder": "Archives/2026"}
+    assert runtime.check_operation("create_folder", args)["allowed"] is True
+    assert not server.creates
+    runtime.create_folder(**args)
+    with pytest.raises(OperationError) as error:
+        runtime.create_folder(**args)
+    assert error.value.domain_code == "folder_exists"
+    assert server.creates == ['"Archives/2026"']
+
+
+@pytest.mark.parametrize("pattern", ["", "[", "a{9999999999999999999}"])
+def test_create_folder_invalid_regex(
+    monkeypatch: pytest.MonkeyPatch, pattern: str
+) -> None:
+    with pytest.raises(ValueError, match="create_folders"):
+        runtime_for(MailboxServer(), monkeypatch, {}, create_regex=pattern)
+
+
 def test_create_folder_preview_and_denials_are_offline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -441,12 +492,16 @@ def test_create_folder_preview_and_denials_are_offline(
         monkeypatch,
         {"Hidden": IMAPFolderKind.QUARANTINE, "Mail": IMAPFolderKind.INBOX},
         create=("Trash", "Private", "hidden", "Mail"),
+        create_regex="Private|hidden|Mail|INbox|A.*",
     )
     monkeypatch.setattr(
         runtime, "_make_client", lambda config: pytest.fail("unexpected connection")
     )
     summary = runtime.account_summaries()["bot"]
-    assert isinstance(summary, dict) and summary["create_folders"] == ["Trash"]
+    assert isinstance(summary, dict) and summary["create_folders"] == [
+        {"allow_exact": "Trash"},
+        {"allow_regex": "Private|hidden|Mail|INbox|A.*"},
+    ]
     args = {"account": "bot", "folder": "Trash"}
     assert runtime.check_operation("create_folder", args) == {
         "operation": "imap:create_folder",
@@ -463,6 +518,7 @@ def test_create_folder_preview_and_denials_are_offline(
         "INbox",
         "",
         "A\nB",
+        "A*",
         "*",
     ):
         args["folder"] = folder

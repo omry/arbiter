@@ -130,19 +130,30 @@ folder_access:
     - allow_exact: Sent
     - allow_exact: Drafts
     - allow_exact: Trash
-    - allow_exact: Archives
-create_folders: [Drafts, Trash, Archives]
+    - allow_regex: '^Archives(/[0-9]{4})?$'
+create_folders:
+  - allow_exact: Drafts
+  - allow_exact: Trash
+  - allow_regex: '^Archives(/[0-9]{4})?$'
 ```
 
-`create_folders` defaults to an empty list. Each entry must be an exact,
-printable ASCII mailbox name without outer spaces, `*`, `%` or braces.
+`create_folders` defaults to an empty list. Use one `allow_exact` or
+`allow_regex` per rule. Any matching rule permits the name. A regular
+expression must match the entire name. The example permits `Archives` and
+children such as `Archives/2026`, but excludes `Archives/2026/Private`.
+Use `'Archives/[0-9]{4}'` in the creation rule to permit only the children.
+Unlike `create_folders`, `folder_access` regexes match anywhere in the
+canonical folder name unless you anchor them with `^` and `$`.
+
+Each request names one literal, printable ASCII mailbox without outer spaces,
+`*`, `%` or braces. These restrictions also apply to `allow_exact`.
 INBOX is reserved in every spelling. Folder access must also allow the name.
 Message permissions, including append and delete, never grant this operation.
 Accounts that share a policy share its creation list.
 
-Use the provider's hierarchy delimiter for nested names. For example, if
-`Archives` exists, the bot needs access to it but only needs `Archives/2026`
-in `create_folders` to create that child. If a parent is missing,
+Use the provider's hierarchy delimiter for nested names. If `Archives` exists,
+the bot needs access to it and creation permission only for the child.
+If a parent is missing,
 [create it separately](./behavior#creating-a-folder) first.
 Check existing provider folders before granting creation. Creating a folder
 called Trash does not set its special-use role on the server.
