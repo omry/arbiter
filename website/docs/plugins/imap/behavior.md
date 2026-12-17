@@ -56,7 +56,51 @@ If the server rejects CREATE, check provider permissions and naming rules.
 If the connection drops during CREATE or verification fails, the folder may
 exist. For `folder_create_unverified`, use `imap:list_folders` with
 `recursive: true` and check the provider before retrying. Arbiter does not
-roll back creation, rename folders or delete folders.
+roll back creation.
+
+## Renaming a folder
+
+```shell
+arbiter op check imap:rename_folder --args '{"account":"bot","folder":"Projects/Old","destination_folder":"Projects/New"}'
+arbiter op run imap:rename_folder --args '{"account":"bot","folder":"Projects/Old","destination_folder":"Projects/New"}'
+```
+
+The offline check applies [rename rules](./configure#allow-folder-renaming)
+to the two requested names. The account summary shows configured pairs
+except those with inaccessible or protected exact names. Check each
+proposed change even if a rule appears in the summary. The server inventory
+and descendant checks remain pending until execution.
+
+Use the same literal name format as for creation. Arbiter protects INBOX,
+the account default, folders with a configured kind, and mailboxes the
+provider lists with a special-use role. Case-only changes are refused.
+The source and destination must use the same delimiter and have existing,
+accessible parents. Any existing destination or subtree blocks the rename.
+A missing source returns `folder_not_found`. A collision returns `folder_exists`.
+
+Arbiter checks the complete server listing, including folders hidden by
+Arbiter policy. It rejects inaccessible, nonselectable or protected children
+and any change to their message permissions. It sends one RENAME, then
+checks that the original tree is gone and the expected names are selectable.
+
+**Concurrency limit.** The provider must list every affected folder. Avoid
+other hierarchy edits during this operation. IMAP cannot combine the check
+and rename into one atomic step. A hidden or newly created child could move
+without a policy check. A parent removed in the meantime could be recreated.
+Verification can detect unexpected visible changes after the fact. It cannot
+prevent them or roll them back.
+
+For `folder_rename_rejected`, check provider support and permissions.
+For `folder_rename_unverified`, inspect both trees with a recursive
+`imap:list_folders` and the provider's own tools before retrying. A lost
+connection can leave a completed or partial change. Check subscriptions
+and saved folder references after any rename.
+
+Static mappings and policy rules stay at their original names. To restore
+a mapping, update its key in the account configuration, review the policy
+for the new name and run the live configuration check. Alternatively, rename
+the folder back through the provider or with a separately permitted reverse
+rename. Recheck the destination before making either change.
 
 ## Folder Metadata
 

@@ -158,6 +158,40 @@ If a parent is missing,
 Check existing provider folders before granting creation. Creating a folder
 called Trash does not set its special-use role on the server.
 
+### Allow folder renaming
+
+Only enable this on an account that can list the full hierarchy. Keep the
+hierarchy stable during a rename, including requests from other agents.
+See [rename checks and recovery](./behavior#renaming-a-folder).
+
+For example, allow a bot to rename `Projects/Old` to `Projects/New` and
+carry one child named `Notes` with it. The example uses a slash delimiter.
+
+```yaml title="arbiter/policy/imap/bot.yaml"
+folder_access:
+  rules:
+    - deny_glob: '*'
+    - allow_exact: Projects
+    - allow_regex: '^Projects/(Old|New)(/Notes)?$'
+rename_folders:
+  - source: {allow_exact: Projects/Old}
+    destination: {allow_exact: Projects/New}
+  - source: {allow_regex: 'Projects/Old/Notes'}
+    destination: {allow_regex: 'Projects/New/Notes'}
+```
+
+`rename_folders` defaults to `[]`. A single rule must match both the old and
+new names. Each side takes one `allow_exact` or a whole-name `allow_regex`.
+A rule permits any pair matched by its two selectors. Use separate exact
+pairs to limit which destinations each source can use. Each descendant
+also needs a matching pair. For example, a second child called `Private`
+would block this rename. The operation preserves each child's suffix.
+
+Both names must pass folder access checks and have identical effective
+message permissions, including move destinations and flag settings.
+Accounts using the same policy share the rules. Neither message operations
+nor folder creation enable renaming.
+
 ### Enable quarantine
 
 Create a dedicated mailbox in a separate mail client. Use its exact name in

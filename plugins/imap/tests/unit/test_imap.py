@@ -70,6 +70,7 @@ def test_operation_schemas_describe_imap_inputs() -> None:
     assert list(schemas) == [
         "list_folders",
         "create_folder",
+        "rename_folder",
         "list_messages",
         "get_message",
         "get_raw_message",
@@ -95,6 +96,7 @@ def test_operation_schemas_describe_imap_inputs() -> None:
     assert {name: schema["required"] for name, schema in schemas.items()} == {
         "list_folders": ["account"],
         "create_folder": ["account", "folder"],
+        "rename_folder": ["account", "folder", "destination_folder"],
         "list_messages": ["account"],
         "get_message": ["account", "message_id"],
         "get_raw_message": ["account", "message_id"],
@@ -673,6 +675,9 @@ class _NoReplyCalls:
 
     def plan_folder_repairs(self, resolver: object) -> dict[str, str | None]:
         raise AssertionError("unexpected repair preview")
+
+    def rename_folder(self, source: str, destination: str, resolver: object) -> None:
+        raise AssertionError("unexpected folder rename")
 
     def create_folder(self, name: str, resolver: object) -> None:
         raise AssertionError("unexpected folder creation")

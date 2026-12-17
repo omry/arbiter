@@ -7,6 +7,7 @@ from omegaconf import MISSING, OmegaConf
 from .config import (
     IMAPAccessPolicyConfig,
     IMAPConfig,
+    IMAPFolderNameRuleConfig,
     IMAPFolderOperationPolicyConfig,
     IMAPFolderPolicyDefaultsConfig,
     IMAPSystemFlag,
@@ -96,10 +97,31 @@ def creation_rules(
     return rules
 
 
+def rename_rules(
+    policy: IMAPAccessPolicyConfig, resolver: IMAPPolicyResolver | None = None
+) -> list[dict[str, dict[str, str]]]:
+    def selector(rule: IMAPFolderNameRuleConfig) -> dict[str, str]:
+        if rule.allow_exact is not None:
+            return {"allow_exact": rule.allow_exact}
+        return {"allow_regex": cast(str, rule.allow_regex)}
+
+    return [
+        {"source": selector(pair.source), "destination": selector(pair.destination)}
+        for pair in policy.rename_folders
+        if resolver is None
+        or all(
+            rule.allow_exact is None
+            or resolver.rename_endpoint_allowed(rule.allow_exact)
+            for rule in (pair.source, pair.destination)
+        )
+    ]
+
+
 def public_policy_config(config: object) -> dict[str, object]:
     policy = cast(IMAPAccessPolicyConfig, config)
     return {
         "create_folders": creation_rules(policy),
+        "rename_folders": rename_rules(policy),
         "folder_access": {
             "rules": [
                 {

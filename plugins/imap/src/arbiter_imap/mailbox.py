@@ -15,6 +15,23 @@ class IMAPMailbox:
     flags: tuple[str, ...] = ()
 
     @property
+    def special_use(self) -> bool:
+        return any(
+            flag.lower()
+            in {
+                r"\all",
+                r"\flagged",
+                r"\important",
+                r"\trash",
+                r"\junk",
+                r"\drafts",
+                r"\sent",
+                r"\archive",
+            }
+            for flag in self.flags
+        )
+
+    @property
     def selectable(self) -> bool:
         return not any(
             flag.lower() in {r"\noselect", r"\nonexistent"} for flag in self.flags

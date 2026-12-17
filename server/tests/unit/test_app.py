@@ -176,6 +176,9 @@ class FakeIMAPClient:
     def plan_folder_repairs(self, resolver: object) -> dict[str, str | None]:
         raise AssertionError("unexpected repair preview")
 
+    def rename_folder(self, source: str, destination: str, resolver: object) -> None:
+        raise AssertionError("unexpected folder rename")
+
     def create_folder(self, name: str, resolver: object) -> None:
         raise AssertionError("unexpected folder creation")
 
@@ -561,6 +564,16 @@ def test_imap_service_plugin_invocation_dispatches_runtime_arguments() -> None:
             },
         ),
         (
+            "rename_folder",
+            {"account": "personal", "folder": "Old", "destination_folder": "New"},
+            {
+                "operation": "rename_folder",
+                "account": "personal",
+                "folder": "Old",
+                "destination_folder": "New",
+            },
+        ),
+        (
             "create_folder",
             {"account": "personal", "folder": "Drafts"},
             {"operation": "create_folder", "account": "personal", "folder": "Drafts"},
@@ -891,6 +904,7 @@ def test_list_accounts_returns_service_grouped_summaries() -> None:
                 "policy": "personal",
                 "enabled": True,
                 "create_folders": [],
+                "rename_folders": [],
                 "message": {
                     "defaults": {
                         "read": "allow",

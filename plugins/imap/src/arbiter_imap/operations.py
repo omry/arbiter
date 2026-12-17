@@ -43,6 +43,15 @@ class CreateFolderInput:
 
 
 @dataclass(frozen=True)
+class RenameFolderInput:
+    account: str = field(metadata={"description": "Configured IMAP account name."})
+    folder: str = field(metadata={"description": "Exact existing folder name."})
+    destination_folder: str = field(
+        metadata={"description": "New full name under existing parents."}
+    )
+
+
+@dataclass(frozen=True)
 class ListMessagesInput:
     account: str = field(
         metadata={"description": "Configured IMAP account name."},
@@ -519,6 +528,11 @@ IMAP_OPERATION_DESCRIPTORS = (
         name="create_folder",
         description="Create one explicitly permitted folder. All parents must already exist.",
         input_schema=CreateFolderInput,
+    ),
+    OperationDescriptor(
+        name="rename_folder",
+        description="Rename a permitted folder and its descendants without changing their message permissions.",
+        input_schema=RenameFolderInput,
     ),
     OperationDescriptor(
         name="list_messages",
