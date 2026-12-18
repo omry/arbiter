@@ -33,6 +33,16 @@ class ListFoldersInput:
 
 
 @dataclass(frozen=True)
+class CreateFolderInput:
+    account: str = field(metadata={"description": "Configured IMAP account name."})
+    folder: str = field(
+        metadata={
+            "description": "Exact permitted mailbox name, including any existing parents."
+        }
+    )
+
+
+@dataclass(frozen=True)
 class ListMessagesInput:
     account: str = field(
         metadata={"description": "Configured IMAP account name."},
@@ -504,6 +514,11 @@ IMAP_OPERATION_DESCRIPTORS = (
             "limit or pagination; upstream response byte limits still apply."
         ),
         input_schema=ListFoldersInput,
+    ),
+    OperationDescriptor(
+        name="create_folder",
+        description="Create one explicitly permitted folder. All parents must already exist.",
+        input_schema=CreateFolderInput,
     ),
     OperationDescriptor(
         name="list_messages",

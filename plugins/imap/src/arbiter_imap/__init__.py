@@ -58,6 +58,7 @@ from .policy import (
     IMAPPolicyResolver,
     IMAPResolvedFolderPolicy,
     folder_metadata_matches,
+    validate_creation_name,
     validate_imap_policy,
 )
 from .errors import imap_operation_error
@@ -123,6 +124,8 @@ class IMAPClientProtocol(Protocol):
     ) -> dict[str, object]: ...
 
     def list_folders(self) -> list[IMAPMailbox]: ...
+
+    def create_folder(self, name: str, resolver: IMAPPolicyResolver) -> None: ...
 
     def plan_folder_repairs(
         self, resolver: IMAPPolicyResolver
@@ -320,6 +323,7 @@ _OperationArgumentSpec = str | tuple[str, object]
 
 IMAP_OPERATION_ARGUMENTS: Mapping[str, tuple[_OperationArgumentSpec, ...]] = {
     "list_messages": ("account", "folder", ("limit", 20), ("offset", 0)),
+    "create_folder": ("account", "folder"),
     "list_folders": ("account", "root", ("recursive", False)),
     "get_message": ("account", "message_id", "folder"),
     "get_raw_message": ("account", "message_id", "folder"),
@@ -432,12 +436,18 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         summaries: dict[str, object] = {}
         for account_name, account in sorted(self._accounts.items()):
             imap_policy = self._policies[account.policy]
+            resolver = self._resolver(account)
             summaries[account_name] = {
                 "description": account.description,
                 "guidance": account.guidance,
                 "policy": account.policy,
                 "enabled": True,
                 "message": self._message_summary(imap_policy),
+                "create_folders": [
+                    name
+                    for name in imap_policy.create_folders
+                    if resolver.creation_allowed(name)
+                ],
             }
         return summaries
 
@@ -686,6 +696,28 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 for message in page.messages
             ],
         }
+
+    def _prepare_create_folder(
+        self, account: str, folder: str
+    ) -> tuple[IMAPConfig, IMAPPolicyResolver]:
+        config = self._resolve_account_config("create_folder", account)
+        try:
+            validate_creation_name(folder)
+        except ValueError as exc:
+            raise PluginValidationError("imap", str(exc)) from None
+        resolver = self._resolver(config)
+        if not resolver.creation_allowed(folder):
+            raise PluginPolicyError(
+                "imap",
+                "Folder creation requires an accessible, unprotected name in create_folders.",
+                domain_code="operation_denied",
+            )
+        return config, resolver
+
+    def create_folder(self, account: str, folder: str) -> dict[str, object]:
+        config, resolver = self._prepare_create_folder(account, folder)
+        self._make_client(config).create_folder(folder, resolver)
+        return {"account": account, "folder": folder, "created": True}
 
     def list_folders(
         self,
@@ -1509,6 +1541,15 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                         "marker_verification_pending": True,
                         "server_support_pending": True,
                     },
+                }
+            if operation == "create_folder":
+                folder = cast(str, arguments.get("folder"))
+                self._prepare_create_folder(account, folder)
+                return {
+                    "operation": operation_id,
+                    "allowed": True,
+                    "folder": folder,
+                    "server_support_pending": True,
                 }
             if operation == "quarantine_message":
                 config, _, _ = self._quarantine_route(
@@ -2464,6 +2505,7 @@ defaults:
 folder_access:
   rules:
 {access_rule}
+create_folders: []
 operation_defaults:
   read: allow
   search: allow

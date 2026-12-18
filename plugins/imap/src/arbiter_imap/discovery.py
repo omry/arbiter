@@ -86,6 +86,7 @@ def _operation_policy(
 def public_policy_config(config: object) -> dict[str, object]:
     policy = cast(IMAPAccessPolicyConfig, config)
     return {
+        "create_folders": list(policy.create_folders),
         "folder_access": {
             "rules": [
                 {

@@ -345,18 +345,84 @@ class IMAPClient:
                 for item in folder_findings(self._config, resolver, mailboxes)
             ):
                 return False, "no longer eligible for creation"
-            problem = self._parent_problem(server, name, mailboxes, resolver)
-            if problem:
-                return False, problem
-            status, _ = server.create(self._quote_mailbox(name))
-            if status != "OK":
-                return False, "provider refused CREATE"
-            if not any(
+            try:
+                self._create_leaf(server, name, mailboxes, resolver)
+            except OperationError as exc:
+                return False, exc.message
+            return True, "created"
+
+    def create_folder(self, name: str, resolver: IMAPPolicyResolver) -> None:
+        verified = False
+        try:
+            with self._session() as server:
+                mailboxes = self._list_folders(server)
+                if any(box.name == name for box in mailboxes):
+                    raise OperationError(
+                        "conflict",
+                        "Folder already exists.",
+                        plugin="imap",
+                        domain_code="folder_exists",
+                        replay="safe",
+                    )
+                self._create_leaf(server, name, mailboxes, resolver)
+                verified = True
+        except (imaplib.IMAP4.error, OSError, ValueError) as exc:
+            if not verified:
+                raise imap_operation_error(exc, replay="safe") from None
+        except OperationError as exc:
+            if verified:
+                # LOGOUT cannot undo a verified CREATE.
+                return
+            if isinstance(exc, IMAPOperationError):
+                exc.replay = "safe"
+            raise
+
+    def _create_leaf(
+        self,
+        server: imaplib.IMAP4,
+        name: str,
+        mailboxes: Sequence[IMAPMailbox],
+        resolver: IMAPPolicyResolver,
+    ) -> None:
+        problem = self._parent_problem(server, name, mailboxes, resolver)
+        if problem:
+            raise OperationError(
+                "conflict",
+                problem,
+                plugin="imap",
+                domain_code="folder_hierarchy_unavailable",
+                replay="safe",
+            )
+        try:
+            status, _ = _command_with_bad_status(
+                "CREATE", server.create, self._quote_mailbox(name)
+            )
+            if status == "OK" and any(
                 box.name == name and box.selectable
                 for box in self._list_folders(server)
             ):
-                return False, "CREATE acknowledged but folder is not selectable"
-            return True, "created"
+                return
+        except (OperationError, imaplib.IMAP4.error, OSError, ValueError):
+            status = None
+        if status in ("NO", "BAD"):
+            raise OperationError(
+                "upstream_rejected",
+                (
+                    "provider refused CREATE"
+                    if status == "NO"
+                    else "provider does not accept CREATE"
+                ),
+                plugin="imap",
+                domain_code="folder_create_rejected",
+                replay="safe",
+            )
+        raise OperationError(
+            "partial_failure",
+            "Could not verify folder creation. List folders before retrying.",
+            plugin="imap",
+            domain_code="folder_create_unverified",
+            replay="unsafe",
+        )
 
     def _identities(
         self,
