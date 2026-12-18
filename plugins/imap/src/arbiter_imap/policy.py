@@ -181,7 +181,7 @@ class IMAPPolicyResolver:
             target.access.allowed and target.metadata.kind is not IMAPFolderKind.INBOX
         )
 
-    def rename_endpoint_allowed(self, name: str) -> bool:
+    def ordinary_folder_allowed(self, name: str) -> bool:
         metadata = resolve_folder_metadata(self._folder_metadata, name)
         return (
             canonical_folder_name(name) != "INBOX"
@@ -197,6 +197,11 @@ class IMAPPolicyResolver:
             )
         )
 
+    def deletion_allowed(self, name: str) -> bool:
+        return any(
+            _name_matches(rule, name) for rule in self._policy.delete_folders
+        ) and self.ordinary_folder_allowed(name)
+
     def rename_allowed(self, source: str, destination: str) -> bool:
         return (
             source.casefold() != destination.casefold()
@@ -205,8 +210,8 @@ class IMAPPolicyResolver:
                 and _name_matches(rule.destination, destination)
                 for rule in self._policy.rename_folders
             )
-            and self.rename_endpoint_allowed(source)
-            and self.rename_endpoint_allowed(destination)
+            and self.ordinary_folder_allowed(source)
+            and self.ordinary_folder_allowed(destination)
             and resolve_folder_policy(self._policy, source)
             == resolve_folder_policy(self._policy, destination)
         )
@@ -255,6 +260,8 @@ def _validate_name_rule(rule: IMAPFolderNameRuleConfig, setting: str) -> None:
 def validate_imap_policy(policy: IMAPAccessPolicyConfig) -> None:
     for selector in policy.create_folders:
         _validate_name_rule(selector, "create_folders")
+    for selector in policy.delete_folders:
+        _validate_name_rule(selector, "delete_folders")
     for pair in policy.rename_folders:
         _validate_name_rule(pair.source, "rename_folders.source")
         _validate_name_rule(pair.destination, "rename_folders.destination")

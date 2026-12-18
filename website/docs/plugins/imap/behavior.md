@@ -114,6 +114,56 @@ for the new name and run the live configuration check. Alternatively, rename
 the folder back through the provider or with a separately permitted reverse
 rename. Recheck the destination before making either change.
 
+## Deleting a folder
+
+:::danger
+Deletion is permanent. IMAP checks the message count and deletes the folder in
+separate commands. A message delivered or moved into the folder between them
+can be lost, even if the account cannot delete messages through Arbiter.
+Arbiter cannot detect that loss or undo the deletion. Keep deletion disabled
+where that risk is unacceptable.
+:::
+
+Inspect the account's [deletion rules](./configure#allow-folder-deletion)
+without changing any folders.
+
+```sh
+arbiter plugins imap account bot
+```
+
+The summary omits inaccessible and protected exact names. It shows regular
+expressions as configured. An offline policy preview checks the literal name
+and permissions. The hierarchy, message count and server support checks
+remain pending.
+
+The following command **permanently deletes** the named folder if the live
+checks pass.
+
+```sh
+arbiter op run imap:delete_folder --args '{"account":"bot","folder":"Scratch/Old"}'
+```
+
+Arbiter uses the provider's folder listing to check for a unique, selectable
+folder. It refuses a special-use role reported by the provider, a child flag
+or any listed descendant, including one hidden by Arbiter policy. It then
+requests the total message count with `STATUS`. Messages marked `\Deleted`
+still count until expunged. Only a verified zero allows one `DELETE`.
+Arbiter never empties a folder or deletes children for you.
+
+- For `folder_not_found` or `folder_hierarchy_unavailable`, check the name,
+  delimiter and listing with the provider.
+- For `folder_not_empty` or `folder_has_children`, inspect the contents and
+  children before deciding what to keep.
+- For `folder_delete_rejected`, check provider support and permissions.
+- For `folder_delete_unverified`, do not retry automatically. The provider
+  may have deleted the folder. Check the account directly before acting.
+
+After a successful command, Arbiter checks that the mailbox is no longer
+selectable. The provider may leave a `\Noselect` or `\NonExistent` entry.
+Review subscriptions and any static mappings or access rules that still
+refer to the name. Arbiter does not update them. Recreating the folder
+does not recover mail. Ask the provider about backups if needed.
+
 ## Folder Metadata
 
 Account folder entries are overlays on top of folders that already exist on the

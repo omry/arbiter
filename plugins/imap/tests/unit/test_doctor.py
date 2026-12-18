@@ -5,7 +5,11 @@ from collections.abc import Sequence
 
 import pytest
 
-from arbiter_server.errors import OperationError
+from arbiter_server.errors import (
+    OperationError,
+    PluginPolicyError,
+    PluginValidationError,
+)
 from arbiter_imap import IMAPRuntime
 from arbiter_imap.client import IMAPClient
 from arbiter_imap.config import (
@@ -27,6 +31,7 @@ class MailboxServer:
 
     def __init__(self) -> None:
         self.folders = {"INBOX": ""}
+        self.deletes: list[str] = []
         self.creates: list[str] = []
         self.renames: list[tuple[str, str]] = []
         self.refuse: set[str] = set()
@@ -41,7 +46,16 @@ class MailboxServer:
         return "OK", [b"0"]
 
     def response(self, name: str) -> None:
-        assert name == "LIST"
+        assert name in ("LIST", "STATUS")
+
+    def status(self, mailbox: str, fields: str) -> tuple[str, list[bytes]]:
+        assert fields == "(MESSAGES)"
+        return "OK", [f"{mailbox} (MESSAGES 0)".encode()]
+
+    def delete(self, mailbox: str) -> tuple[str, list[bytes]]:
+        self.deletes.append(mailbox)
+        del self.folders[mailbox[1:-1]]
+        return "OK", []
 
     def rename(self, source: str, destination: str) -> tuple[str, list[bytes]]:
         self.renames.append((source, destination))
@@ -78,6 +92,7 @@ def runtime_for(
     create: tuple[str, ...] = (),
     create_regex: str | None = None,
     rename: Sequence[IMAPFolderRenameRuleConfig] = (),
+    delete: Sequence[IMAPFolderNameRuleConfig] = (),
     overrides: dict[str, IMAPFolderOperationPolicyConfig] | None = None,
     append: bool = True,
     delete_draft: bool = False,
@@ -85,6 +100,7 @@ def runtime_for(
 ) -> IMAPRuntime:
     policy = IMAPAccessPolicyConfig(
         rename_folders=list(rename),
+        delete_folders=list(delete),
         folders=overrides or {},
         create_folders=[IMAPFolderNameRuleConfig(allow_exact=name) for name in create],
     )
@@ -892,3 +908,197 @@ def test_rename_reports_provider_outcomes(
             exc.value.domain_code == "folder_rename_unverified"
             and exc.value.replay == "unsafe"
         )
+
+
+def test_delete_folder_preview_and_protection(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = MailboxServer()
+    protected = ["Home", "Sent", "Isolation", "Private"]
+    selectors = [
+        IMAPFolderNameRuleConfig(allow_exact=name) for name in ["Old", *protected]
+    ]
+    selectors.append(IMAPFolderNameRuleConfig(allow_regex="Tmp/[0-9]+"))
+    runtime = runtime_for(
+        server,
+        monkeypatch,
+        {"Sent": IMAPFolderKind.SENT, "Isolation": IMAPFolderKind.QUARANTINE},
+        default_folder="Home",
+        delete=selectors,
+    )
+    monkeypatch.setattr(runtime, "_make_client", lambda config: pytest.fail("offline"))
+    summary = runtime.account_summaries()["bot"]
+    assert isinstance(summary, dict) and summary["delete_folders"] == [
+        {"allow_exact": "Old"},
+        {"allow_regex": "Tmp/[0-9]+"},
+    ]
+    for name in ["Old", "Tmp/123"]:
+        assert runtime.check_operation(
+            "delete_folder", {"account": "bot", "folder": name}
+        ) == {
+            "operation": "imap:delete_folder",
+            "allowed": True,
+            "folder": name,
+            "descendant_checks_pending": True,
+            "message_count_pending": True,
+            "server_support_pending": True,
+        }
+    for name in [*protected, "PreTmp/1", "Tmp/1/Sub", "Tmp/", "INBOX", "Old*"]:
+        with pytest.raises(OperationError):
+            runtime.delete_folder("bot", name)
+        assert not runtime.check_operation(
+            "delete_folder", {"account": "bot", "folder": name}
+        )["allowed"]
+
+
+def test_delete_folder_regex_respects_name_and_access_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = MailboxServer()
+    server.folders["Tmp/1"] = ""
+    runtime = runtime_for(
+        server,
+        monkeypatch,
+        {"Sent": IMAPFolderKind.SENT, "Isolation": IMAPFolderKind.QUARANTINE},
+        default_folder="Home",
+        delete=[IMAPFolderNameRuleConfig(allow_regex=".*")],
+    )
+    for name in ["HOME", "sent", "isolation", "Private"]:
+        with pytest.raises(PluginPolicyError):
+            runtime.delete_folder("bot", name)
+    for name in ["inbox", "A*", "A%", "{x}"]:
+        with pytest.raises(PluginValidationError):
+            runtime.delete_folder("bot", name)
+    assert not server.deletes
+    assert runtime.delete_folder("bot", "Tmp/1")["deleted"]
+    assert server.deletes == ['"Tmp/1"']
+
+
+def test_delete_folder_is_independent(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = MailboxServer()
+    server.folders["Old"] = ""
+    other = runtime_for(
+        server,
+        monkeypatch,
+        {},
+        create=("Old",),
+        rename=[rename_rule(".*", ".*")],
+        overrides={
+            "Old": IMAPFolderOperationPolicyConfig(delete=IMAPOperationDecision.allow)
+        },
+    )
+    with pytest.raises(OperationError, match="delete_folders"):
+        other.delete_folder("bot", "Old")
+    assert not server.deletes
+    runtime = runtime_for(
+        server,
+        monkeypatch,
+        {"Old": None},
+        delete=[IMAPFolderNameRuleConfig(allow_exact="Old")],
+        append=False,
+    )
+    with pytest.raises(OperationError):
+        runtime.create_folder("bot", "Old")
+    with pytest.raises(OperationError):
+        runtime.rename_folder("bot", "Old", "New")
+    assert runtime.delete_folder("bot", "Old") == {
+        "account": "bot",
+        "folder": "Old",
+        "deleted": True,
+    }
+    assert server.deletes == ['"Old"']
+    with pytest.raises(OperationError) as exc:
+        runtime.delete_folder("bot", "Old")
+    assert exc.value.domain_code == "folder_not_found"
+    assert server.deletes == ['"Old"']
+
+
+@pytest.mark.parametrize(
+    "name,flags,extra,code",
+    [
+        ("Old", r"\Sent", None, "operation_denied"),
+        ("Old", r"\NoSelect", None, "folder_hierarchy_unavailable"),
+        ("Old", r"\NonExistent", None, "folder_hierarchy_unavailable"),
+        ("Old", r"\HasChildren", None, "folder_has_children"),
+        ("Old", r"\HasNoChildren", "Old/Child", "folder_has_children"),
+        ("Old", "", "Old/Missing/Leaf", "folder_has_children"),
+        ("Old", "", "OLD", "folder_hierarchy_unavailable"),
+        ("Old/", "", None, "folder_hierarchy_unavailable"),
+    ],
+)
+def test_delete_folder_requires_selectable_leaf(
+    monkeypatch: pytest.MonkeyPatch, name: str, flags: str, extra: str | None, code: str
+) -> None:
+    server = MailboxServer()
+    server.folders[name] = flags
+    if extra:
+        server.folders[extra] = r"\NoSelect"
+    runtime = runtime_for(
+        server, monkeypatch, {}, delete=[IMAPFolderNameRuleConfig(allow_regex=".*")]
+    )
+    with pytest.raises(OperationError) as exc:
+        runtime.delete_folder("bot", name)
+    assert exc.value.domain_code == code
+    assert not server.deletes and not server.renames and not server.creates
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        [None],
+        [],
+        [b"Other (MESSAGES 0)"],
+        [b"Old (UNSEEN 0)"],
+        [b"Old (MESSAGES -1)"],
+        [b"Old (MESSAGES 0)", b"Old (MESSAGES 1)"],
+        [b"Old (MESSAGES 0) extra"],
+        [(b"{4}", b"Old"), b" (MESSAGES 0)"],
+    ],
+)
+def test_delete_folder_requires_verified_count(
+    monkeypatch: pytest.MonkeyPatch, data: list[object]
+) -> None:
+    server = MailboxServer()
+    server.folders["Old"] = ""
+    monkeypatch.setattr(server, "status", lambda *args: ("OK", data))
+    runtime = runtime_for(
+        server, monkeypatch, {}, delete=[IMAPFolderNameRuleConfig(allow_exact="Old")]
+    )
+    with pytest.raises(OperationError) as exc:
+        runtime.delete_folder("bot", "Old")
+    assert exc.value.domain_code == "invalid_response" and exc.value.replay == "safe"
+    assert not server.deletes
+
+
+@pytest.mark.parametrize(
+    "result", ["disconnect", "remaining", "no", "placeholder", "list-failed"]
+)
+def test_delete_folder_outcomes(monkeypatch: pytest.MonkeyPatch, result: str) -> None:
+    server = MailboxServer()
+    server.folders["Old"] = ""
+
+    def delete(mailbox: str) -> tuple[str, list[bytes]]:
+        server.deletes.append(mailbox)
+        if result == "disconnect":
+            raise OSError("private detail")
+        if result == "no":
+            return "NO", [b"private detail"]
+        if result == "placeholder":
+            server.folders["Old"] = r"\Noselect"
+        if result == "list-failed":
+            monkeypatch.setattr(server, "list", lambda: ("NO", [b"private detail"]))
+        return "OK", []
+
+    monkeypatch.setattr(server, "delete", delete)
+    runtime = runtime_for(
+        server, monkeypatch, {}, delete=[IMAPFolderNameRuleConfig(allow_exact="Old")]
+    )
+    if result == "placeholder":
+        assert runtime.delete_folder("bot", "Old")["deleted"]
+    else:
+        with pytest.raises(OperationError) as exc:
+            runtime.delete_folder("bot", "Old")
+        assert "private" not in str(exc.value.to_dict())
+        assert exc.value.replay == ("safe" if result == "no" else "unsafe")
+        assert exc.value.domain_code == (
+            "folder_delete_rejected" if result == "no" else "folder_delete_unverified"
+        )
+    assert server.deletes == ['"Old"']

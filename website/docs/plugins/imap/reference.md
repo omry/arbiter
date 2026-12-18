@@ -97,6 +97,7 @@ class IMAPAccessPolicyConfig(Policy):
     folders: dict[str, IMAPFolderOperationPolicyConfig] = field(default_factory=dict)
     create_folders: list[IMAPFolderNameRuleConfig] = field(default_factory=list)
     rename_folders: list[IMAPFolderRenameRuleConfig] = field(default_factory=list)
+    delete_folders: list[IMAPFolderNameRuleConfig] = field(default_factory=list)
 ```
 
 System flag fields use OmegaConf missing values so folder policy overrides can
@@ -133,6 +134,7 @@ The IMAP policy gates:
 - folder access
 - [folder creation](./configure#allow-folder-creation) for exact names or regular expressions in `create_folders`, empty by default
 - [folder renaming](./configure#allow-folder-renaming) for paired source and destination selectors in `rename_folders`, empty by default
+- [folder deletion](./configure#allow-folder-deletion) for exact names or whole-name regular expressions in `delete_folders`, empty by default
 - read
 - search
 - move
