@@ -662,3 +662,201 @@ def test_managed_draft_identity_survives_composition(mail, kind, args):
     mail.client.save_managed_draft.assert_called_once()
     mail.client.append_message.assert_not_called()
     mail.no_delivery()
+
+
+@pytest.mark.parametrize("kind,args", [("email", NEW), ("reply", REPLY)])
+def test_preview_format_discovery_and_validation(mail, kind, args):
+    op = "smtp:preview_" + kind
+    field = mail.catalog.describe_operation(op)["input_schema"]["properties"][
+        "preview_format"
+    ]
+    assert field["default"] == "json"
+    assert all(
+        word in field["description"] for word in ("html", "text", "rendered_preview")
+    )
+    assert mail.catalog.check_operation(op, {**args, "preview_format": "html"})[
+        "allowed"
+    ]
+    invalid = {**args, "preview_format": "pdf"}
+    assert not mail.catalog.check_operation(op, invalid)["allowed"]
+    with pytest.raises(PluginValidationError, match="preview_format"):
+        mail.run("preview_" + kind, invalid)
+    for action in (
+        "send_email" if kind == "email" else "reply_email",
+        f"save_{kind}_draft",
+    ):
+        schema = mail.catalog.describe_operation("smtp:" + action)["input_schema"]
+        assert "preview_format" not in schema["properties"]
+        with pytest.raises(OperationError, match="unknown argument"):
+            mail.run(
+                action, {**args, "preview_format": "html", "preview_digest": "unused"}
+            )
+    mail.client.read_reply_source.assert_not_called()
+    mail.no_delivery()
+
+
+@pytest.mark.parametrize("kind,args", [("email", NEW), ("reply", REPLY)])
+@pytest.mark.parametrize("mode", ["text", "html"])
+def test_display_is_independent_of_composition_and_delivery(mail, kind, args, mode):
+    args = {
+        **args,
+        "html_body": "<p>שלום <strong>there</strong></p>",
+        "bcc" if kind == "email" else "add_bcc": ["secret@example.org"],
+        "cc" if kind == "email" else "add_cc": ["other@example.org"],
+    }
+    op = "preview_" + kind
+    original = mail.run(op, args)
+    assert "rendered_preview" not in original
+    assert original == mail.run(op, {**args, "preview_format": "json"})
+    result = mail.run(op, {**args, "preview_format": mode})
+    assert set(result) == {"rendered_preview", "preview_digest"}
+    assert result["preview_digest"] == original["preview_digest"]
+    view = result["rendered_preview"]
+    for value in (
+        "From",
+        "agent@example.com",
+        "To",
+        "Cc",
+        "other@example.org",
+        "Bcc",
+        "secret@example.org",
+        "Drafts",
+        "Sent",
+        original["subject"],
+    ):
+        assert value in view
+    if mode == "html":
+        assert view.startswith("<!doctype html>")
+        header, message = view.split("</header>")
+        assert "secret@example.org" in header and "Drafts" not in header
+        assert message.index("שלום <strong>there</strong>") < message.index(
+            "Delivery details"
+        )
+        assert "Sending allowed" in message
+        if kind == "reply":
+            assert "Reply-To differs" in header
+        assert args["text_body"] not in view and "Plain text alternative" not in view
+    else:
+        assert args["text_body"] in view
+        assert "שלום" not in view and "<strong>" not in view
+    if kind == "reply":
+        assert "Reply-To differs" in view and "will see quoted history" in view
+        assert view.count("Dinner at 7?") == 1
+        assert "private@example.com" not in view
+        assert view.index("Quoted history") < view.index("Dinner at 7?")
+        if mode == "html":
+            assert "<summary>Quoted history</summary>" in view
+            assert "&lt;please confirm&gt;" in view
+    mail.no_delivery()
+    mail.client.append_message.assert_not_called()
+    approved = {**args, "preview_digest": result["preview_digest"]}
+    mail.run(f"save_{kind}_draft", approved)
+    mail.run("send_email" if kind == "email" else "reply_email", approved)
+    for wire in (
+        mail.client.append_message.call_args.kwargs["message_bytes"],
+        mail.smtp.send.call_args.args[0],
+    ):
+        msg = BytesParser(policy=policy.default).parsebytes(wire)
+        for mime_type in ("html", "plain"):
+            part = msg.get_body((mime_type,))
+            assert part is not None
+            key = "html_body" if mime_type == "html" else "text_body"
+            assert part.get_content().replace("\r\n", "\n").rstrip() == original[key]
+
+
+@pytest.mark.parametrize("mode", ["text", "html"])
+@pytest.mark.parametrize("quote", [True, False])
+def test_html_only_reply_view(mail, mode, quote):
+    body = (
+        '<p onclick="run()">Fish &amp; chips<br>Today</p>'
+        "<style>private-style-content</style><script>run()</script>"
+        '<img alt="Dinner" src="https://example.org/pixel">'
+        '<iframe src="https://example.org/embed"></iframe>'
+        '<a href="https://menu.example.org">Menu</a>'
+        "<blockquote>My own quote</blockquote>"
+    )
+    preview = mail.run(
+        "preview_reply",
+        {
+            **REPLY,
+            "text_body": None,
+            "html_body": body,
+            "quote": quote,
+            "preview_format": mode,
+        },
+    )
+    view = preview["rendered_preview"]
+    assert "html_body" not in preview
+    assert "My own quote" in view and "[Dinner]" in view
+    assert "Menu (https://menu.example.org)" in view
+    assert ("Dinner at 7?" in view) == quote
+    assert ("Quoted history" in view) == quote
+    assert all(
+        token not in view
+        for token in (
+            "run()",
+            "private-style-content",
+            "<script",
+            "onclick",
+            "<iframe",
+            "<img",
+            "href=",
+            "/pixel",
+            "/embed",
+        )
+    )
+    if mode == "html":
+        assert "default-src 'none'" in view and "Fish &amp; chips<br>Today" in view
+        assert "<please confirm>" not in view
+    else:
+        assert "Fish & chips\nToday" in view and "<p" not in view.replace(
+            "<please confirm>", ""
+        )
+    mail.no_delivery()
+
+
+@pytest.mark.parametrize("mode", ["text", "html"])
+def test_plain_preview_with_denial_and_control_characters(mail, mode):
+    mail.policy.sent_copy.enabled = False
+    mail.policy.recipient_policy.blocked_domain_patterns = ["example.org"]
+    args = {
+        **NEW,
+        "subject": "A & <B>",
+        "text_body": "first\n<script>alert(1)</script>\x1b[31m",
+    }
+    result = mail.run("preview_email", {**args, "preview_format": mode})
+    view = result["rendered_preview"]
+    assert "Blocked" in view and "blocked by domain policy" in view
+    assert "Disabled by SMTP policy" in view and "Unavailable" in view
+    assert "text_body" not in result and "\x1b" not in view
+    if mode == "html":
+        assert "blocked by domain policy" in view.split("</header>")[0]
+        assert "Sending allowed" not in view
+        assert "A &amp; &lt;B&gt;" in view and "<script>" not in view
+        assert "first\n&lt;script&gt;" in view
+    else:
+        assert "Subject: A & <B>" in view and "first\n<script>" in view
+    mail.no_delivery()
+
+
+@pytest.mark.parametrize("mode", ["text", "html"])
+def test_identical_alternatives_appear_once(mail, mode):
+    result = mail.run(
+        "preview_email", {**NEW, "html_body": "<p>Hello</p>", "preview_format": mode}
+    )
+    assert result["rendered_preview"].count("Hello") == 1
+    assert "HTML converted to text matches" not in result["rendered_preview"]
+
+
+@pytest.mark.parametrize("name", ["", "Zoë <Team>"])
+def test_mail_reader_sender_is_visible_and_escaped(mail, name):
+    mail.runtime._accounts["personal"].from_name = name
+    view = mail.run("preview_email", {**NEW, "preview_format": "html"})[
+        "rendered_preview"
+    ]
+    header = view.split("</header>")[0]
+    assert "agent@example.com" in header
+    assert "<Team>" not in header
+    if name:
+        assert "Zoë &lt;Team&gt;" in header
+    assert "Quoted history" not in view
