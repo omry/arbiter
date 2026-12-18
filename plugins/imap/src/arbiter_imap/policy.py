@@ -171,7 +171,11 @@ class IMAPPolicyResolver:
         )
 
     def creation_allowed(self, name: str) -> bool:
-        if name not in self._policy.create_folders:
+        if not any(
+            rule.allow_exact == name
+            or (rule.allow_regex is not None and re.fullmatch(rule.allow_regex, name))
+            for rule in self._policy.create_folders
+        ):
             return False
         target = self.resolve_folder(name)
         return (
@@ -199,8 +203,18 @@ def validate_creation_name(name: str) -> None:
 
 
 def validate_imap_policy(policy: IMAPAccessPolicyConfig) -> None:
-    for name in policy.create_folders:
-        validate_creation_name(name)
+    for rule in policy.create_folders:
+        if rule.allow_exact is not None and rule.allow_regex is None:
+            validate_creation_name(rule.allow_exact)
+        elif rule.allow_exact is None and rule.allow_regex:
+            try:
+                re.compile(rule.allow_regex)
+            except (re.error, OverflowError) as exc:
+                raise ValueError(f"Invalid create_folders regex: {exc}") from exc
+        else:
+            raise ValueError(
+                "create_folders requires one allow_exact or allow_regex per rule"
+            )
     rules = policy.folder_access.rules
     if not rules:
         raise ValueError("IMAP policy folder_access.rules must not be empty")

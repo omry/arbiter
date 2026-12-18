@@ -66,7 +66,7 @@ from .drafts import draft_guidance, is_managed
 from .doctor import folder_findings
 from .wire import validate_imap_string
 from .criteria import SEARCH_FIELDS, normalize_search, search_flags
-from .discovery import public_account_config, public_policy_config
+from .discovery import creation_rules, public_account_config, public_policy_config
 
 from .runtime_policy import (
     _IMAPRuntimePolicyMixin,
@@ -443,11 +443,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 "policy": account.policy,
                 "enabled": True,
                 "message": self._message_summary(imap_policy),
-                "create_folders": [
-                    name
-                    for name in imap_policy.create_folders
-                    if resolver.creation_allowed(name)
-                ],
+                "create_folders": creation_rules(imap_policy, resolver),
             }
         return summaries
 
@@ -709,7 +705,7 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         if not resolver.creation_allowed(folder):
             raise PluginPolicyError(
                 "imap",
-                "Folder creation requires an accessible, unprotected name in create_folders.",
+                "Folder creation requires an accessible, unprotected name matching create_folders.",
                 domain_code="operation_denied",
             )
         return config, resolver

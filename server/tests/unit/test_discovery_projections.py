@@ -60,6 +60,30 @@ def test_mail_projections_ignore_unknown_fields_and_keep_public_policy(
     assert "access" not in str(policy_projection).replace("folder_access", "")
 
 
+def test_imap_creation_rules_validate_and_project_only_public_selectors():
+    plugin = IMAPServicePlugin()
+
+    def load_policy(selectors):
+        policy = OmegaConf.merge(
+            OmegaConf.structured(IMAPAccessPolicyConfig),
+            {
+                "folder_access": {"rules": [{"allow_glob": "*"}]},
+                "create_folders": selectors,
+            },
+        )
+        plugin.check_config(accounts={}, policies={"bot": policy})
+        return policy
+
+    rules = [{"allow_exact": "Trash"}, {"allow_regex": "Archives/[0-9]{4}"}]
+    policy = load_policy(rules)
+    OmegaConf.set_struct(policy.create_folders[1], False)
+    policy.create_folders[1].access = "${oc.env:DBB_PRIVATE_VARIABLE_DOES_NOT_EXIST}"
+    assert plugin.public_policy_config(policy)["create_folders"] == rules
+    for invalid in ({}, {"allow_exact": "Trash", "allow_regex": ".*"}):
+        with pytest.raises(ValueError, match="create_folders"):
+            load_policy([invalid])
+
+
 def test_imap_projection_filters_nested_move_fields_and_serializes_selectors():
     policy = OmegaConf.structured(IMAPAccessPolicyConfig())
     policy.operation_defaults.move = {
