@@ -42,10 +42,13 @@ from .errors import SMTPPreSubmissionError, smtp_operation_error
 from .composition import Composed, Mailbox, compose, digest, mailbox_address
 from .inputs import (
     COMPOSE_OPERATIONS,
+    EmailInput,
     PreviewEmailInput,
     PreviewReplyInput,
+    ReplyInput,
     SendEmailInput,
 )
+from .preview import render_preview
 from .runtime_policy import _SMTPRuntimePolicyMixin
 
 SERVER_API_VERSION = "0.9"
@@ -285,7 +288,7 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
         return results
 
     def _compose(
-        self, request: PreviewEmailInput | PreviewReplyInput, imap: Mailbox | None
+        self, request: EmailInput | ReplyInput, imap: Mailbox | None
     ) -> Composed:
         config, _ = self._resolve_context(request.account)
         mail = compose(config, request, imap)
@@ -431,7 +434,7 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
         bcc: list[str] | None = None,
         idempotency_key: str | None = None,
     ) -> SendEmailResult:
-        request = PreviewEmailInput(account, to, subject, text_body, html_body, cc, bcc)
+        request = EmailInput(account, to, subject, text_body, html_body, cc, bcc)
         return self._submit(self._compose(request, None), None, idempotency_key, None)
 
     def _submit(
@@ -633,7 +636,7 @@ class SMTPRuntime(_SMTPRuntimePolicyMixin):
         try:
             request = _request(operation, arguments)
             config, policy = self._resolve_context(request.account)
-            if isinstance(request, PreviewReplyInput):
+            if isinstance(request, ReplyInput):
                 if imap is None or not hasattr(imap, "read_reply_source"):
                     raise PluginValidationError("smtp", "IMAP reply unavailable")
                 if not request.text_body and not request.html_body:
@@ -1499,14 +1502,25 @@ sent_copy:
 
 def _request(
     operation: str, arguments: Mapping[str, object]
-) -> PreviewEmailInput | PreviewReplyInput:
+) -> EmailInput | ReplyInput:
     values = dict(arguments)
     values.pop("preview_digest", None)
     values.pop("idempotency_key", None)
-    if operation in ("reply_email", "preview_reply", "save_reply_draft"):
-        return PreviewReplyInput(**cast(dict[str, Any], values))
-    if operation in ("send_email", "preview_email", "save_email_draft"):
-        return PreviewEmailInput(**cast(dict[str, Any], values))
+    if operation in ("preview_email", "preview_reply"):
+        if values.get("preview_format", "json") not in ("json", "text", "html"):
+            raise PluginValidationError(
+                "smtp",
+                "preview_format must be json, text or html",
+                domain_code="invalid_preview_format",
+            )
+        schema = (
+            PreviewEmailInput if operation == "preview_email" else PreviewReplyInput
+        )
+        return schema(**cast(dict[str, Any], values))
+    if operation in ("reply_email", "save_reply_draft"):
+        return ReplyInput(**cast(dict[str, Any], values))
+    if operation in ("send_email", "save_email_draft"):
+        return EmailInput(**cast(dict[str, Any], values))
     raise PluginValidationError("smtp", f"unknown SMTP operation: {operation}")
 
 
@@ -1668,9 +1682,16 @@ class SMTPServicePlugin:
     ) -> object:
         runtime = context.runtimes.require(self.name, SMTPRuntime)
         imap = cast(Mailbox | None, context.runtimes.runtimes.get("imap"))
-        mail = runtime._compose(_request(operation, arguments), imap)
-        if operation in ("preview_email", "preview_reply"):
-            return runtime._preview(mail, imap)
+        request = _request(operation, arguments)
+        mail = runtime._compose(request, imap)
+        if isinstance(request, (PreviewEmailInput, PreviewReplyInput)):
+            plan = runtime._preview(mail, imap)
+            if request.preview_format == "json":
+                return plan
+            return {
+                "preview_digest": plan["preview_digest"],
+                "rendered_preview": render_preview(plan, request),
+            }
         if operation in ("save_email_draft", "save_reply_draft"):
             return runtime._save_draft(
                 mail, imap, cast(str, arguments["preview_digest"])

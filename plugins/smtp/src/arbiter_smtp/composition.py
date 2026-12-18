@@ -21,7 +21,7 @@ from typing import Protocol, cast
 from arbiter_server.errors import PluginValidationError
 
 from .config import SMTPConfig
-from .inputs import PreviewEmailInput, PreviewReplyInput
+from .inputs import EmailInput, ReplyInput
 
 
 class Mailbox(Protocol):
@@ -221,7 +221,7 @@ def _quotation(original: EmailMessage) -> str:
 
 def compose(
     config: SMTPConfig,
-    request: PreviewEmailInput | PreviewReplyInput,
+    request: EmailInput | ReplyInput,
     imap: Mailbox | None,
 ) -> Composed:
     if not request.text_body and not request.html_body:
@@ -229,7 +229,7 @@ def compose(
             "smtp", "send_email requires text_body or html_body"
         )
     sender = formataddr((config.from_name, config.from_email))
-    if isinstance(request, PreviewEmailInput):
+    if isinstance(request, EmailInput):
         return Composed(
             request.account,
             sender,
@@ -272,7 +272,7 @@ def compose(
 def _reply(
     config: SMTPConfig,
     sender: str,
-    request: PreviewReplyInput,
+    request: ReplyInput,
     original: EmailMessage,
     validity: str,
     fingerprint: str,
