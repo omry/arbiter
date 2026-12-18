@@ -6,7 +6,7 @@ from arbiter_server.services import OperationDescriptor
 
 
 @dataclass(frozen=True)
-class PreviewEmailInput:
+class EmailInput:
     account: str = field(
         metadata={"description": "Configured SMTP account name."},
     )
@@ -32,8 +32,22 @@ class PreviewEmailInput:
     )
 
 
+_FORMAT = {
+    "description": (
+        "Choose json (the existing structured result), text or html. "
+        "Text and HTML return only rendered_preview and preview_digest. Omit preview_format "
+        "when sending or saving a draft."
+    )
+}
+
+
 @dataclass(frozen=True)
-class SendEmailInput(PreviewEmailInput):
+class PreviewEmailInput(EmailInput):
+    preview_format: str = field(default="json", metadata=_FORMAT)
+
+
+@dataclass(frozen=True)
+class SendEmailInput(EmailInput):
     preview_digest: str | None = field(
         default=None,
         metadata={"description": "Reject changes since preview_email when supplied."},
@@ -51,7 +65,7 @@ class SendEmailInput(PreviewEmailInput):
 
 
 @dataclass(frozen=True)
-class PreviewReplyInput:
+class ReplyInput:
     account: str = field(
         metadata={"description": "Matching SMTP and IMAP account name."}
     )
@@ -85,7 +99,12 @@ class PreviewReplyInput:
 
 
 @dataclass(frozen=True)
-class ReplyEmailInput(PreviewReplyInput):
+class PreviewReplyInput(ReplyInput):
+    preview_format: str = field(default="json", metadata=_FORMAT)
+
+
+@dataclass(frozen=True)
+class ReplyEmailInput(ReplyInput):
     preview_digest: str | None = field(
         default=None,
         metadata={"description": "Reject changes since preview_reply when supplied."},
@@ -97,24 +116,24 @@ class ReplyEmailInput(PreviewReplyInput):
 
 
 @dataclass(frozen=True, kw_only=True)
-class SaveEmailDraftInput(PreviewEmailInput):
+class SaveEmailDraftInput(EmailInput):
     preview_digest: str = field(metadata={"description": "Digest from preview_email."})
 
 
 @dataclass(frozen=True, kw_only=True)
-class SaveReplyDraftInput(PreviewReplyInput):
+class SaveReplyDraftInput(ReplyInput):
     preview_digest: str = field(metadata={"description": "Digest from preview_reply."})
 
 
 COMPOSE_OPERATIONS = (
     OperationDescriptor(
         "preview_email",
-        "Show the message, send policy and planned effects without writing.",
+        "Preview a message, policy and planned effects in JSON, text or HTML. No writes.",
         PreviewEmailInput,
     ),
     OperationDescriptor(
         "preview_reply",
-        "Read an IMAP message and preview a threaded reply. Defaults to reply-all and quoting. No writes.",
+        "Read an IMAP message and preview a threaded reply in JSON, text or HTML. Defaults to reply-all and quoting. No writes.",
         PreviewReplyInput,
     ),
     OperationDescriptor(
