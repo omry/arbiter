@@ -12,7 +12,10 @@ from arbiter_imap.config import (
     IMAPAccessPolicyConfig,
     IMAPConfig,
     IMAPFolderAccessRuleConfig,
-    IMAPFolderCreationRuleConfig,
+    IMAPFolderNameRuleConfig,
+    IMAPFolderRenameRuleConfig,
+    IMAPFolderOperationPolicyConfig,
+    IMAPFlagMode,
     IMAPFolderConfig,
     IMAPFolderKind,
     IMAPOperationDecision,
@@ -25,6 +28,7 @@ class MailboxServer:
     def __init__(self) -> None:
         self.folders = {"INBOX": ""}
         self.creates: list[str] = []
+        self.renames: list[tuple[str, str]] = []
         self.refuse: set[str] = set()
         self.hierarchy = [b'() "/" ""']
 
@@ -35,6 +39,17 @@ class MailboxServer:
         assert readonly
         assert mailbox[1:-1] in self.folders
         return "OK", [b"0"]
+
+    def response(self, name: str) -> None:
+        assert name == "LIST"
+
+    def rename(self, source: str, destination: str) -> tuple[str, list[bytes]]:
+        self.renames.append((source, destination))
+        old, new = source[1:-1], destination[1:-1]
+        for name in list(self.folders):
+            if name == old or name.startswith(old + "/"):
+                self.folders[new + name[len(old) :]] = self.folders.pop(name)
+        return "OK", []
 
     def create(self, mailbox: str) -> tuple[str, list[bytes]]:
         assert mailbox.startswith('"') and mailbox.endswith('"')
@@ -62,19 +77,19 @@ def runtime_for(
     *,
     create: tuple[str, ...] = (),
     create_regex: str | None = None,
+    rename: Sequence[IMAPFolderRenameRuleConfig] = (),
+    overrides: dict[str, IMAPFolderOperationPolicyConfig] | None = None,
     append: bool = True,
     delete_draft: bool = False,
     default_folder: str | None = "INBOX",
 ) -> IMAPRuntime:
     policy = IMAPAccessPolicyConfig(
-        create_folders=[
-            IMAPFolderCreationRuleConfig(allow_exact=name) for name in create
-        ]
+        rename_folders=list(rename),
+        folders=overrides or {},
+        create_folders=[IMAPFolderNameRuleConfig(allow_exact=name) for name in create],
     )
     if create_regex is not None:
-        policy.create_folders.append(
-            IMAPFolderCreationRuleConfig(allow_regex=create_regex)
-        )
+        policy.create_folders.append(IMAPFolderNameRuleConfig(allow_regex=create_regex))
     policy.folder_access.rules = [
         IMAPFolderAccessRuleConfig(allow_glob="*"),
         IMAPFolderAccessRuleConfig(deny_exact="Private"),
@@ -587,3 +602,293 @@ def test_create_folder_outcomes(monkeypatch: pytest.MonkeyPatch, failure: str) -
         assert error.value.code == "upstream_rejected" and error.value.replay == "safe"
     else:
         assert error.value.code == "partial_failure" and error.value.replay == "unsafe"
+
+
+def rename_rule(source: str, destination: str) -> IMAPFolderRenameRuleConfig:
+    return IMAPFolderRenameRuleConfig(
+        source=IMAPFolderNameRuleConfig(allow_regex=source),
+        destination=IMAPFolderNameRuleConfig(allow_regex=destination),
+    )
+
+
+def test_rename_summary_filters_protected_exact_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exact_pairs = [
+        ("Old", "New"),
+        ("Home", "Y"),
+        ("X", "Home"),
+        ("Sent", "X"),
+        ("X", "Sent"),
+        ("Isolation", "X"),
+        ("X", "Isolation"),
+        ("Private", "X"),
+        ("X", "Private"),
+    ]
+    rules = [
+        IMAPFolderRenameRuleConfig(
+            source=IMAPFolderNameRuleConfig(allow_exact=source),
+            destination=IMAPFolderNameRuleConfig(allow_exact=destination),
+        )
+        for source, destination in exact_pairs
+    ]
+    rules.append(rename_rule(r"Archive/.*", r"Completed/.*"))
+    runtime = runtime_for(
+        MailboxServer(),
+        monkeypatch,
+        {"Sent": IMAPFolderKind.SENT, "Isolation": IMAPFolderKind.QUARANTINE},
+        rename=rules,
+        default_folder="Home",
+    )
+
+    summary = runtime.account_summaries()["bot"]
+    assert isinstance(summary, dict)
+    assert summary["rename_folders"] == [
+        {"source": {"allow_exact": "Old"}, "destination": {"allow_exact": "New"}},
+        {
+            "source": {"allow_regex": r"Archive/.*"},
+            "destination": {"allow_regex": r"Completed/.*"},
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "destination", "setting"),
+    [
+        ("INBOX", "New", "rename_folders.source"),
+        ("Old", "INBOX", "rename_folders.destination"),
+    ],
+)
+def test_rename_exact_inbox_rule_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    destination: str,
+    setting: str,
+) -> None:
+    rule = IMAPFolderRenameRuleConfig(
+        source=IMAPFolderNameRuleConfig(allow_exact=source),
+        destination=IMAPFolderNameRuleConfig(allow_exact=destination),
+    )
+    with pytest.raises(ValueError, match=setting):
+        runtime_for(MailboxServer(), monkeypatch, {}, rename=[rule])
+
+
+def test_rename_checks_the_whole_tree_and_preserves_mappings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = MailboxServer()
+    server.folders.update(
+        {"Old": "", "Old/Child": "", "Old/Child/Deep": "", "Older": "", "Parent": ""}
+    )
+    runtime = runtime_for(
+        server,
+        monkeypatch,
+        {"Old": None},
+        rename=[rename_rule("Old(/.*)?", "Parent/New(/.*)?")],
+    )
+    args = {"account": "bot", "folder": "Old", "destination_folder": "Parent/New"}
+    assert runtime.check_operation("rename_folder", args) == {
+        "operation": "imap:rename_folder",
+        "allowed": True,
+        "folder": "Old",
+        "destination_folder": "Parent/New",
+        "descendant_checks_pending": True,
+        "server_support_pending": True,
+    }
+    assert runtime.rename_folder(**args) == {**args, "renamed": True}
+    assert set(server.folders) == {
+        "INBOX",
+        "Parent",
+        "Parent/New",
+        "Parent/New/Child",
+        "Parent/New/Child/Deep",
+        "Older",
+    }
+    assert server.renames == [('"Old"', '"Parent/New"')]
+    assert not server.creates
+    assert set(runtime._accounts["bot"].folders) == {"Old"}
+
+
+def test_rename_is_independent_and_pairs_cannot_be_combined(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = MailboxServer()
+    disabled = runtime_for(server, monkeypatch, {}, create_regex=".*")
+    runtime = runtime_for(
+        server,
+        monkeypatch,
+        {},
+        rename=[rename_rule("Old", "New"), rename_rule("Work", "Projects")],
+    )
+    for instance in (disabled, runtime):
+        monkeypatch.setattr(
+            instance,
+            "_make_client",
+            lambda config: pytest.fail("unexpected connection"),
+        )
+    for instance, src, dest in (
+        (disabled, "Old", "New"),
+        (runtime, "Old", "Projects"),
+        (runtime, "Old/X", "New/X"),
+        (runtime, "Work", "New"),
+        (runtime, "New", "Old"),
+    ):
+        with pytest.raises(OperationError):
+            instance.rename_folder("bot", src, dest)
+    assert runtime.check_operation(
+        "rename_folder",
+        {"account": "bot", "folder": "Old", "destination_folder": "New"},
+    )["allowed"]
+    with pytest.raises(OperationError):
+        runtime.create_folder("bot", "New")
+
+
+def test_rename_preview_denies_protected_and_invalid_names_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = MailboxServer()
+    runtime = runtime_for(
+        server,
+        monkeypatch,
+        {"Sent": IMAPFolderKind.SENT, "Isolation": IMAPFolderKind.QUARANTINE},
+        rename=[rename_rule(".*", ".*")],
+        default_folder="Home",
+    )
+    monkeypatch.setattr(
+        runtime, "_make_client", lambda config: pytest.fail("unexpected connection")
+    )
+    for name in (
+        "INBox",
+        "sent",
+        "Isolation",
+        "Private",
+        "Home",
+        "*",
+        "X%",
+        " X",
+        "X\n",
+        "New",
+    ):
+        for source, destination in ((name, "New"), ("New", name)):
+            args = {
+                "account": "bot",
+                "folder": source,
+                "destination_folder": destination,
+            }
+            assert not runtime.check_operation("rename_folder", args)["allowed"]
+            with pytest.raises(OperationError):
+                runtime.rename_folder(**args)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        IMAPFolderOperationPolicyConfig(read=IMAPOperationDecision.deny),
+        IMAPFolderOperationPolicyConfig(move=True),
+        IMAPFolderOperationPolicyConfig(user_flags={"work": IMAPFlagMode.read_write}),
+    ],
+)
+@pytest.mark.parametrize("changed", ["Old", "New", "Old/Child", "New/Child"])
+def test_rename_rejects_changed_message_permissions(
+    monkeypatch: pytest.MonkeyPatch,
+    changed: str,
+    override: IMAPFolderOperationPolicyConfig,
+) -> None:
+    server = MailboxServer()
+    server.folders.update({"Old": "", "Old/Child": ""})
+    runtime = runtime_for(
+        server,
+        monkeypatch,
+        {},
+        rename=[rename_rule(".*", ".*")],
+        overrides={changed: override},
+    )
+    with pytest.raises(OperationError) as exc:
+        runtime.rename_folder("bot", "Old", "New")
+    assert exc.value.domain_code == "operation_denied"
+    assert not server.renames
+
+
+@pytest.mark.parametrize(
+    ("source", "dest", "extra", "code"),
+    [
+        ("Missing", "New", {}, "folder_not_found"),
+        ("Old", "New", {"New": r"\Noselect"}, "folder_exists"),
+        ("Old", "New", {"New/Other": ""}, "folder_exists"),
+        ("Old", "Old/Sub", {}, "folder_hierarchy_unavailable"),
+        ("Old", "Missing/New", {}, "folder_hierarchy_unavailable"),
+        ("Old", "Private/New", {"Private": ""}, "folder_hierarchy_unavailable"),
+        ("Old", "New", {"Old": r"\HasChildren"}, "folder_hierarchy_unavailable"),
+        (
+            "Old",
+            "New",
+            {"Old": r"\NoInferiors", "Old/Child": ""},
+            "folder_hierarchy_unavailable",
+        ),
+        ("Old", "New", {"Old/Child": r"\Sent"}, "operation_denied"),
+        ("Old", "New", {"Old/Hidden": ""}, "operation_denied"),
+        ("Old", "New", {"Old/Trash": ""}, "operation_denied"),
+        ("Old", "New", {"Old/NoRule": ""}, "operation_denied"),
+    ],
+)
+def test_rename_refuses_unverified_or_protected_subtrees(
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    dest: str,
+    extra: dict[str, str],
+    code: str,
+) -> None:
+    server = MailboxServer()
+    server.folders["Old"] = ""
+    server.folders.update(extra)
+    before = dict(server.folders)
+    runtime = runtime_for(
+        server,
+        monkeypatch,
+        {"Old/Hidden": IMAPFolderKind.QUARANTINE, "New/Trash": IMAPFolderKind.TRASH},
+        rename=[rename_rule("Old(/(Child|Trash|Hidden))?|Missing", ".*")],
+    )
+    with pytest.raises(OperationError) as exc:
+        runtime.rename_folder("bot", source, dest)
+    assert exc.value.domain_code == code
+    assert not server.renames and not server.creates and server.folders == before
+
+
+@pytest.mark.parametrize(
+    "failure", ["refusal", "disconnect", "partial", "unexpected", "hidden"]
+)
+def test_rename_reports_provider_outcomes(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    server = MailboxServer()
+    server.folders.update({"Old": "", "Old/Sub": ""})
+    runtime = runtime_for(server, monkeypatch, {}, rename=[rename_rule(".*", ".*")])
+
+    def rename(source: str, destination: str) -> tuple[str, list[bytes]]:
+        if failure == "refusal":
+            return "NO", [b"private detail"]
+        if failure == "disconnect":
+            raise OSError("private detail")
+        server.folders["New"] = server.folders.pop("Old")
+        if failure == "hidden":
+            server.folders.pop("Old/Sub")
+            server.folders["New/Sub"] = r"\HasChildren"
+        if failure == "unexpected":
+            server.folders["New/Sub"] = server.folders.pop("Old/Sub")
+            server.folders["New/Extra"] = ""
+        return "OK", []
+
+    monkeypatch.setattr(server, "rename", rename)
+    with pytest.raises(OperationError) as exc:
+        runtime.rename_folder("bot", "Old", "New")
+    assert "private" not in str(exc.value.to_dict())
+    if failure == "refusal":
+        assert (
+            exc.value.domain_code == "folder_rename_rejected"
+            and exc.value.replay == "safe"
+        )
+    else:
+        assert (
+            exc.value.domain_code == "folder_rename_unverified"
+            and exc.value.replay == "unsafe"
+        )
