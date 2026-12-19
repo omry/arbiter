@@ -52,8 +52,50 @@ destination. A denial includes `why_not` and `failed_gate`. Planned effects
 describe what Arbiter will attempt after successful submission. The preview
 cannot predict provider-side actions or guarantee delivery.
 
-Choose **one** action. Repeat the preview inputs unchanged with the returned
-`preview_digest`. For example, to leave final sending to a person, run
+### Choose a display format
+
+For both `smtp:preview_email` and `smtp:preview_reply`, the client chooses
+`preview_format` according to what it can display. Omit it or use `json` for
+the original structured result. Each of the other formats returns only
+`rendered_preview` and the same `preview_digest`. The digest covers the
+complete message, including any body the selected view omits.
+
+| Format | What the client displays |
+| --- | --- |
+| `text` | Plain text with labeled headers, warnings and inline quoted history. Arbiter converts HTML to text only if there is no plain text body. |
+| `html` | A self-contained HTML document with basic formatting and expandable quoted history. If there is no HTML body, Arbiter escapes the plain text and preserves line breaks. |
+
+To display a reply in a terminal, extract the text with `jq`. Keep the full JSON response if you also need the digest.
+
+```bash
+arbiter op run smtp:preview_reply --args '{
+  "account": "personal", "folder": "INBOX", "message_id": "42",
+  "text_body": "Sounds good!", "preview_format": "text"
+}' | jq -r '.result.rendered_preview'
+```
+
+An HTML client can request a formatted preview of a new message.
+
+```bash
+arbiter op run smtp:preview_email --args '{
+  "account": "personal", "to": ["alice@example.org"], "subject": "Dinner",
+  "html_body": "<p>See you at <strong>7 pm</strong>.</p>",
+  "preview_format": "html"
+}'
+```
+
+Display the HTML `result.rendered_preview` in a separate, sandboxed document.
+It omits scripts, styles and remote images and shows link targets as inactive
+text. When both bodies are supplied, each view shows only its own version.
+Request the other format separately or use `json` to inspect both original
+bodies. Treat previews as private because they include Bcc recipients and
+may include earlier mail.
+
+### Send or save
+
+Choose **one** action. Keep the original message arguments and the returned
+`preview_digest`. Omit `preview_format` and never use the rendered view as
+the outgoing body. For example, to leave final sending to a person, run
 
 ```bash
 arbiter op run smtp:save_reply_draft --args '{
