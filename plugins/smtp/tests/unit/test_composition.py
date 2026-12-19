@@ -312,6 +312,79 @@ def test_reply_excludes_configured_alias(mail):
     mail.no_delivery()
 
 
+def _reply_bytes(mail, preview, draft):
+    args = {**REPLY, "preview_digest": preview["preview_digest"]}
+    if draft:
+        mail.run("save_reply_draft", args)
+        return mail.client.append_message.call_args.kwargs["message_bytes"]
+    mail.run("reply_email", args)
+    wire = mail.smtp.send.call_args.args[0]
+    assert wire == mail.copy.append_sent_message.call_args.kwargs["message_bytes"]
+    return wire
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_split_reference_keeps_intact_history_in_preview_and_reply(mail, draft):
+    original = (
+        b"From: Sender <sender@example.org>\r\n"
+        b"Subject: Thread test\r\n"
+        b"Message-ID: <parent@example.org>\r\n"
+        b"References: <root@example.org> <earlier@example.org> <la\r\n"
+        b" st@example.org>\r\n\r\n"
+    )
+    mail.client.read_reply_source.return_value = (original, "17")
+    preview = mail.run("preview_reply", REPLY)
+    assert preview["in_reply_to"] == "<parent@example.org>"
+    assert preview["references"] == [
+        "<root@example.org>",
+        "<earlier@example.org>",
+        "<parent@example.org>",
+    ]
+    assert preview["warnings"] == [
+        "Skipped invalid entries in References. The direct reply is intact."
+    ]
+    mail.no_delivery()
+    wire = _reply_bytes(mail, preview, draft)
+    msg = BytesParser(policy=policy.default).parsebytes(wire)
+    assert msg["In-Reply-To"] == preview["in_reply_to"]
+    assert str(msg["References"]).split() == preview["references"]
+
+
+@pytest.mark.parametrize(
+    "history, expected, warned",
+    [
+        (b"References: <a@b>\r\n\t<c@d>", ["<a@b>", "<c@d>"], False),
+        (
+            b"References: <a@b> broken <original@example.org> <c@d> <a@b>",
+            ["<a@b>", "<c@d>"],
+            True,
+        ),
+        pytest.param(
+            b"References: <a@b> <" + b"x" * 980 + b"@d>", ["<a@b>"], True, id="oversize"
+        ),
+        (b"References: ( see <fake@b> )", [], True),
+        (b'References: " see <fake@b> "', [], True),
+        (b"References: bad\r\nIn-Reply-To: <a@b>", [], True),
+        (b"References: <a@b>\r\nReferences: <c@d>", [], True),
+        (b"In-Reply-To: <a@b>", ["<a@b>"], False),
+        (b"In-Reply-To: <a@b> invalid", [], True),
+        (b"In-Reply-To: <a@b> <c@d>", [], True),
+        (b"In-Reply-To: <a@b>\r\nIn-Reply-To: <c@d>", [], True),
+    ],
+)
+def test_reply_history_selection(mail, history, expected, warned):
+    original = ORIGINAL.replace(
+        b"References: <first@example.org> <second@example.org>", history
+    )
+    mail.client.read_reply_source.return_value = (original, "17")
+    preview = mail.run("preview_reply", REPLY)
+    assert preview["references"] == [*expected, "<original@example.org>"]
+    assert (
+        any("thread history" in w or "References" in w for w in preview["warnings"])
+        == warned
+    )
+
+
 @pytest.mark.parametrize("draft", [False, True])
 def test_long_thread_ids_stay_literal_on_wire(mail, draft):
     parent = b"<" + b"a" * 966 + b"@example.org>"
@@ -321,14 +394,7 @@ def test_long_thread_ids_stay_literal_on_wire(mail, draft):
     )
     mail.client.read_reply_source.return_value = (original, "17")
     plan = mail.run("preview_reply", REPLY)
-    args = {**REPLY, "preview_digest": plan["preview_digest"]}
-    if draft:
-        mail.run("save_reply_draft", args)
-        wire = mail.client.append_message.call_args.kwargs["message_bytes"]
-    else:
-        mail.run("reply_email", args)
-        wire = mail.smtp.send.call_args.args[0]
-        assert wire == mail.copy.append_sent_message.call_args.kwargs["message_bytes"]
+    wire = _reply_bytes(mail, plan, draft)
     headers = wire.split(b"\r\n\r\n", 1)[0]
     assert all(len(line) <= 998 for line in headers.splitlines())
     unfolded = headers.replace(b"\r\n ", b" ").splitlines()
