@@ -308,7 +308,11 @@
           "tools/release_packages.py",
           "tools/upgrade_release_line",
           "tools/extract_release_notes",
-          "tools/smoke_release_install"
+          "tools/smoke_release_install",
+          "client/go-cli/internal/cli/version_generated.go",
+          "plugins/whatsapp/src/arbiter_whatsapp/__init__.py",
+          "server/pyproject.toml",
+          "skill/pyproject.toml"
         ],
         "dependencies": [
           "whatsapp-account-plugin/1",
