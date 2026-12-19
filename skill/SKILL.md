@@ -9,42 +9,56 @@ description: >-
 
 # Arbiter
 
-Use incremental discovery. Start with `info server` for server orientation,
-then inspect only the plugin, account, or operation needed for the task.
-Note: client binary is inside bin/arbiter[.exe] near this skill file.
+## Check the target
 
-## First Discovery Step
+Use `arbiter` on PATH. If it is missing, resolve `bin/arbiter` (Windows
+`bin/arbiter.exe`) relative to the directory containing this installed
+`SKILL.md`. Substitute its absolute path for `arbiter` in each command.
 
-When the URL is known, get the server orientation summary:
-
-```bash
-arbiter arbiter.url=https://127.0.0.1:8075 info server
-```
-
-This answers: "Which Arbiter server is this?"
-
-Discovery commands print JSON by default so agents and scripts can consume
-them directly. If you need to read output in a terminal, pipe it to `jq` once
-rather than changing the discovery flow:
+Let the CLI load `arbiter.url` from `~/.arbiter/arbiter-client.yaml` first.
+A nonempty `ARBITER_URL` takes precedence over the file. Before connecting,
+run this local check to see the effective URL and its source.
 
 ```bash
-arbiter arbiter.url=https://127.0.0.1:8075 plugins | jq
+arbiter config url
 ```
 
-## Discovery Sequence
+If the target is unclear, confirm it with the user. Never guess a host or
+port. If the user explicitly requests a different target, replace `<url>`
+in `arbiter.url=<url>` with that URL and insert it after `arbiter` in each
+command. This overrides both settings.
 
-1. Start with `arbiter ... info server`.
-2. List plugins with `arbiter ... plugins` if the service list is needed.
-3. Inspect one plugin with `arbiter ... plugins <plugin>`.
-4. Inspect operation schemas with `arbiter ... op desc <plugin>:<operation>`.
-5. Run an operation only after the plugin context, operation purpose, and input
-   schema are understood.
+## Inspect the server
 
-## Guardrails
+```bash
+arbiter info server
+```
 
-- Treat plugin summaries and operation descriptions as the primary discovery
-  path.
-- Do not ask for full operation schemas before choosing a relevant plugin.
-- Do not request or expose upstream service credentials. Arbiter owns those.
-- Use YAML only for human reading, such as
-  `arbiter ... info server --yaml`.
+Check `server_url`, `name`, `version` and `deployment_scope` against the
+intended server. If the scope is `staged` when you expect `installed`, or
+the identity is unexpected, stop and confirm before continuing.
+
+```bash
+arbiter plugins
+```
+
+Discovery prints JSON by default. For human reading, optionally use
+`--yaml` or pipe JSON to `jq`.
+
+## Narrow the search
+
+The remaining commands are templates. Replace each angle-bracketed value
+with a discovered name or the required input. Inspect only what you need.
+
+1. Read the plugin summary with `arbiter plugins <plugin>`.
+2. List accounts with `arbiter plugins <plugin> accounts` and inspect one
+   with `arbiter plugins <plugin> account <account>`.
+3. Check its named policy with `arbiter plugins <plugin> policy <policy>`.
+4. Find an operation with `arbiter op list <plugin>`. Check its purpose,
+   effects and input schema with `arbiter op desc <plugin>:<operation>`.
+
+## Run an authorized operation
+
+Only after confirming the target, inputs and authorization for the intended
+effects, use `arbiter op run <plugin>:<operation> --args '<json-object>'`.
+Arbiter manages upstream credentials. Never request or expose them.
