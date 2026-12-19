@@ -157,10 +157,13 @@ Preview operations accept neither retry keys nor digests.
   `Forward planning` becomes `Re: Forward planning`.
 - Arbiter requires one valid original Message-ID in `<local@domain>`
   dot-atom form. A missing, malformed or duplicate ID stops composition
-  with `invalid_reply_message_id`. In-Reply-To uses that ID. References
-  preserves valid history and appends the parent once. If References is
-  absent, one valid In-Reply-To can supply the history. Invalid or
-  ambiguous history produces a warning and only the parent is retained.
+  with `invalid_reply_message_id`. In-Reply-To uses that ID. Arbiter keeps
+  distinct valid IDs from a single References header in order and appends
+  the parent once. It warns and skips malformed entries, including an ID
+  split across lines. A line break between IDs is fine. If References is
+  absent, one valid In-Reply-To can supply the history. Duplicate headers,
+  comments, quoted strings or entirely invalid history leave only the
+  parent and a warning.
 
 After submission, the reply result reports `submitted: true`, the new
 `message_id`, `source`, `sent_copy` and `mark_answered`. Arbiter attempts

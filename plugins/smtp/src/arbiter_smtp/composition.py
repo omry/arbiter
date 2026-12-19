@@ -144,8 +144,11 @@ def _thread(message: EmailMessage, warnings: list[str]) -> tuple[str, list[str]]
             if key.lower() == name
         ]
 
+    def valid_id(value: str) -> bool:
+        return len(value) <= 980 and _ID.fullmatch(value) is not None
+
     ids = values("message-id")
-    if len(ids) != 1 or not _ID.fullmatch(ids[0]) or len(ids[0]) > 980:
+    if len(ids) != 1 or not valid_id(ids[0]):
         raise PluginValidationError(
             "smtp",
             "Expected a single valid Message-ID",
@@ -156,14 +159,24 @@ def _thread(message: EmailMessage, warnings: list[str]) -> tuple[str, list[str]]
     fallback = not history
     if fallback:
         history = values("in-reply-to")
-    refs = history[0].split() if history else []
+    entries = history[0].split() if history else []
+    # A token inside a comment or quoted string can look like a complete ID.
     if (
         len(history) > 1
-        or (fallback and len(refs) > 1)
-        or any(not _ID.fullmatch(item) or len(item) > 980 for item in refs)
+        or (fallback and len(entries) > 1)
+        or (history and any(char in history[0] for char in '()"'))
     ):
         warnings.append("Ignored invalid or ambiguous thread history.")
-        refs = []
+        return parent, [parent]
+
+    # Unfolding can leave whitespace inside a damaged ID. Never join fragments.
+    refs = [entry for entry in entries if valid_id(entry)]
+    if len(refs) != len(entries):
+        warnings.append(
+            "Skipped invalid entries in References. The direct reply is intact."
+            if refs
+            else "Ignored invalid or ambiguous thread history."
+        )
     return parent, list(dict.fromkeys(ref for ref in refs if ref != parent)) + [parent]
 
 
