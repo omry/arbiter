@@ -4,13 +4,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 import zipfile
 from pathlib import Path
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - exercised on Python 3.10.
-    import tomli as tomllib  # type: ignore[no-redef]
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -108,7 +104,7 @@ def test_skill_wheel_contains_only_asi_metadata_payload(tmp_path: Path) -> None:
     assert "Author-email: Omry Yadan <omry@yadan.net>\n" in wheel_metadata
     assert "Maintainer: Omry Yadan\n" in wheel_metadata
     assert "Keywords: agent,skill,http,access-control,arbiter\n" in wheel_metadata
-    assert "Classifier: Programming Language :: Python :: 3.10\n" in wheel_metadata
+    assert "Classifier: Programming Language :: Python :: 3.11\n" in wheel_metadata
     assert (
         "Project-URL: Repository, https://github.com/omry/arbiter\n" in wheel_metadata
     )
