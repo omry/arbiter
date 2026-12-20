@@ -12,13 +12,9 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from tomllib import loads as load_toml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-try:
-    from tomllib import loads as load_toml  # type: ignore[import-not-found]
-except ModuleNotFoundError:  # pragma: no cover - exercised on Python 3.10.
-    from tomli import loads as load_toml
 
 from release_packages import (  # noqa: E402
     CLIENT_PLATFORM_TAGS,

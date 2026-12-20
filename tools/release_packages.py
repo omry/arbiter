@@ -2,11 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-
-try:
-    from tomllib import loads as load_toml  # type: ignore[import-not-found]
-except ModuleNotFoundError:  # pragma: no cover - exercised on Python 3.10.
-    from tomli import loads as load_toml
+from tomllib import loads as load_toml
 
 
 @dataclass(frozen=True)
