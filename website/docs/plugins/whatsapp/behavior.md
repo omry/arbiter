@@ -1,9 +1,9 @@
 # Receive updates and replay
 
-The optional WhatsApp plugin currently supports account enrollment, credential
-replacement, `whatsapp:receive_updates` and typed text `whatsapp:send_message`.
-Artifact media upload is available. Media sending and downloading arrive in later slices. See [configuration](configure.md) for
-setup, private storage and credential recovery.
+Use `whatsapp:receive_updates` to poll and `whatsapp:send_message` to reply
+with text or uploaded media. See [configuration](configure.md) for enrollment,
+private storage and credential recovery. See the [operation reference](reference.md)
+for examples and permissions.
 
 All trusted local callers share the configured account policy and its normal
 cursor. Account names do not isolate callers. Only the operator can change the
@@ -123,10 +123,11 @@ Automation must pass the observed inbound message ID as `reply_to_message_id`
 and its exact sender as `participant_id`. The plugin records sources while
 polling, including explicit replay. An unknown source, another participant or
 an unobserved status receipt fails before submission. The optional quote
-context does not establish a source. See the [text operation](reference.md).
+context does not establish a source.
 
 A keyed reply binds that source to the complete normalized outbound payload,
-including text, URL preview and quote context. Identical calls return the
+including text, URL preview, media ID, caption, filename and quote context.
+Identical calls return the
 retained result without submitting again. Changed payloads return
 `conflict/reply_payload_conflict`; changing the key is not safe recovery.
 
@@ -203,3 +204,28 @@ state. Artifact URLs, filenames and payloads are excluded from diagnostics.
 Local image checks bound the format, dimensions and decoded allocation.
 The provider still decides codec suitability, including JPEG entropy details
 that Pillow may tolerate. Local validation does not certify full codec conformance.
+
+## Media download and deletion
+
+Provider media expires 30 days after storage. Keep the media ID while you need
+it. The provider can give the same `upstream_rejected/media_unavailable` error
+for an unknown, expired, deleted or inaccessible ID. This error proves neither
+ownership nor deletion. Request a fresh copy from the sender or upload again
+when appropriate. Back off on `rate_limited`.
+
+Metadata omits the provider URL. Its SHA-256 is hexadecimal. Incoming messages
+encode the same digest in Base64. Decode both before comparing them.
+Each download fetches fresh metadata and uses the signed URL only for that
+request. The plugin accepts only the matching media path on
+`lookaside.fbsbx.com` over HTTPS on port 443 and refuses redirects.
+
+Metadata and content share a checked 30-second budget. Downloads use the same
+MIME and byte limits as uploads, subject to the server artifact cap. The plugin
+verifies the exact length and digest before creating an artifact. A mismatch
+or exhausted storage returns no descriptor. Each successful download creates
+a separate one-time capability with its own idle expiry.
+
+Deletion affects the provider object. It cannot retract a delivered message or
+revoke an existing Arbiter artifact. The plugin never retries a delete. If the
+connection fails after submission or the acknowledgement is ambiguous, treat
+the outcome as unknown and respect `retry.replay: unsafe`.
