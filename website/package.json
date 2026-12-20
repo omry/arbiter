@@ -23,11 +23,8 @@
   "devDependencies": {
     "@docusaurus/module-type-aliases": "^3.8.1"
   },
-  "overrides": {
-    "serialize-javascript": "7.0.5"
-  },
   "engines": {
     "node": ">=24"
   },
-  "packageManager": "npm@11.9.0"
+  "packageManager": "pnpm@11.28.5"
 }
