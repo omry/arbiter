@@ -1,16 +1,12 @@
 import shutil
 import subprocess
 import sys
+import tomllib
 import zipfile
 from pathlib import Path
 from typing import Any, cast
 
 from omegaconf import OmegaConf
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - exercised on Python 3.10.
-    import tomli as tomllib  # type: ignore[no-redef]
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
