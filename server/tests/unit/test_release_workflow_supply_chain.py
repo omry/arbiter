@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,33 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+def test_python_support_matches_packages_and_test_matrices() -> None:
+    supported = {"3.11", "3.12", "3.13", "3.14", "3.15"}
+    projects = [
+        ROOT / "server/pyproject.toml",
+        ROOT / "client/pyproject.toml",
+        ROOT / "skill/pyproject.toml",
+        ROOT / "meta/arbiter-suite/pyproject.toml",
+        *sorted((ROOT / "plugins").glob("*/pyproject.toml")),
+    ]
+    for metadata in projects:
+        project = tomllib.loads(metadata.read_text(encoding="utf-8"))["project"]
+        assert project["requires-python"] == ">=3.11,<3.16", metadata
+        prefix = "Programming Language :: Python :: 3."
+        versions = {
+            tag.split()[-1] for tag in project["classifiers"] if tag.startswith(prefix)
+        }
+        assert versions == supported, metadata
+
+    for name, job in (("ci.yml", "tests"), ("publish.yml", "platform-tests")):
+        workflow = yaml.safe_load((ROOT / ".github/workflows" / name).read_text())
+        rows = workflow["jobs"][job]["strategy"]["matrix"]["include"]
+        assert {row["python_version"] for row in rows} == supported, name
+        for row in rows:
+            if not row.get("platform_id"):
+                assert row["nox_session"] == f"compat-{row['python_version']}", name
 
 
 def _approved_reusable_workflow(reference: str, filename: str) -> bool:

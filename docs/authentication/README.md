@@ -19,6 +19,13 @@ not approve changed text; every changed design must complete DBB/general review
 and receive a current stamp before acceptance. Review approval is separate from
 implementation authorization, merge and publication.
 
+## Python compatibility
+
+Arbiter now supports Python 3.11 through 3.15. The reviewed design and plan
+record the earlier Python 3.10 floor. Reassess their receive buffering
+assumptions against the [current support matrix](../../website/docs/maintain/testing-release.md)
+before implementing streaming.
+
 ## Current state and proposed next work
 
 Merged baseline: `25a8cf2196f36499ff92ce890f313901b51b4f2b`.

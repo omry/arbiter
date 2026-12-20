@@ -84,7 +84,6 @@ def install_project(session: nox.Session) -> None:
         "pyrefly>=0.39,<0.40",
         "pytest>=7.4,<9.0",
         "setuptools>=68",
-        "tomli>=2.0,<3.0",
         "wheel",
     )
     session.install("-e", "server")
@@ -139,7 +138,7 @@ def lint(session: nox.Session) -> None:
         "black",
         "--check",
         "--target-version",
-        "py310",
+        "py311",
         "--workers",
         "1",
         *BLACK_TARGETS,
@@ -153,7 +152,7 @@ def lint_fix(session: nox.Session) -> None:
     session.run(
         "black",
         "--target-version",
-        "py310",
+        "py311",
         "--workers",
         "1",
         *(session.posargs or BLACK_TARGETS),

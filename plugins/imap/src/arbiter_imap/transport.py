@@ -54,10 +54,11 @@ class _BoundedLiteralMixin:
     untagged_responses: dict[str, list[Any]]
 
     def _response_stream(self) -> BinaryIO:
-        # Python 3.14 moved to _file and a separate socket read buffer. Use
-        # one stream for both framing and literal reads on every supported
-        # version; mixing those two buffers loses prefetched literal bytes.
-        stream = getattr(self, "_file", None)
+        # Use one stream for framing and literals to keep prefetched bytes.
+        # Python 3.14 moved file to _file and 3.15 renamed it _imaplib_file.
+        stream = getattr(self, "_imaplib_file", None)
+        if stream is None:
+            stream = getattr(self, "_file", None)
         return stream if stream is not None else getattr(self, "file")
 
     def _match(self, cre: Any, data: bytes) -> bool:

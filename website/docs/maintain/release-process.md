@@ -155,7 +155,7 @@ with `--require-hashes --only-binary=:all:`. This lock includes transitive
 Python tooling dependencies and all distribution build backends. Release
 builds pass `--no-isolation`, so Python build isolation cannot download a
 different backend. Missing locked backends fail the build. The lock supports
-the release validation matrix's Python 3.10 and newer interpreters; distribution
+the release validation matrix's Python 3.11 and newer interpreters; distribution
 building uses Python 3.13.
 
 For a local build rehearsal, use a fresh Python 3.13 virtual environment:
@@ -170,7 +170,7 @@ Update `.github/requirements-release.in` and regenerate the lock with uv 0.13.1
 in a separate tooling environment:
 
 ```bash
-uv pip compile --universal --python-version 3.10 --generate-hashes --no-emit-index-url --upgrade --output-file .github/requirements-release.txt .github/requirements-release.in
+uv pip compile --universal --python-version 3.11 --generate-hashes --no-emit-index-url --upgrade --output-file .github/requirements-release.txt .github/requirements-release.in
 ```
 
 Review version and hash changes in a PR, install the lock in a clean environment,

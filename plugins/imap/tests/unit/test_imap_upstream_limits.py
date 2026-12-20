@@ -64,6 +64,16 @@ def connection(request):
     return build
 
 
+@pytest.mark.filterwarnings("error:.*IMAP4.file.*:DeprecationWarning")
+def test_python_315_response_stream_reads_framing_and_literal(connection):
+    server = connection()
+    del server._file
+    server._imaplib_file = RecordedReads(b"{4}\r\nbody)\r\n")
+    assert server.readline() == b"{4}\r\n"
+    assert server.read(4) == b"body"
+    assert server.readline() == b")\r\n"
+
+
 def test_nested_limit_is_independent_and_composes():
     config = OmegaConf.structured(IMAPConfig())
     assert config.limits.upstream_server.max_response_bytes == 64 * 1024 * 1024

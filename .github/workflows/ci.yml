@@ -44,10 +44,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Python 3.10
-            runner: ubuntu-latest
-            python_version: "3.10"
-            nox_session: compat-3.10
           - name: Python 3.11
             runner: ubuntu-latest
             python_version: "3.11"
@@ -60,6 +56,10 @@ jobs:
             runner: ubuntu-latest
             python_version: "3.14"
             nox_session: compat-3.14
+          - name: Python 3.15
+            runner: ubuntu-latest
+            python_version: "3.15"
+            nox_session: compat-3.15
           - name: Platform Linux x64
             runner: ubuntu-24.04
             python_version: "3.13"
