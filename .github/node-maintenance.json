@@ -1,6 +1,9 @@
 {
   "directory": "website",
   "validationScript": "build",
+  "toolchain": {
+    "pnpm": "11.28.5"
+  },
   "defaults": {
     "repository": "hydra-ecosystem/github-actions",
     "path": "defaults/node-maintenance.json",

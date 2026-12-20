@@ -141,6 +141,6 @@ if (failed) {
   console.error(
     "To publish with a known temporary recording breakage, rerun with:",
   );
-  console.error("  ARBITER_WEBSITE_ALLOW_STALE_RECORDINGS=1 npm run build");
+  console.error("  ARBITER_WEBSITE_ALLOW_STALE_RECORDINGS=1 pnpm run build");
   process.exit(1);
 }

@@ -3,13 +3,13 @@
 This directory contains the Docusaurus website.
 
 ```bash
-npm install --global npm@11.9.0
-npm ci
-npm run start
-npm run build
+npm install --global pnpm@11.28.5
+pnpm install --frozen-lockfile
+pnpm run start
+pnpm run build
 ```
 
-`npm run build` runs a cheap fingerprint check before Docusaurus so published
+`pnpm run build` runs a cheap fingerprint check before Docusaurus so published
 terminal recordings cannot silently drift from their source scripts. If a
 recording is stale, regenerate it first:
 
@@ -21,7 +21,7 @@ For a known temporary breakage, such as an in-progress deployment-flow rewrite,
 you can explicitly bypass the recording freshness gate:
 
 ```bash
-ARBITER_WEBSITE_ALLOW_STALE_RECORDINGS=1 npm run build
+ARBITER_WEBSITE_ALLOW_STALE_RECORDINGS=1 pnpm run build
 ```
 
 Terminal recordings live under `static/casts/`. Rendered images for docs live
@@ -29,8 +29,11 @@ under `static/img/casts/`.
 
 ## Dependency maintenance
 
-Use Node 24 and npm 11.9.0, matching the project declarations. Install the
-pinned npm version with `npm install --global npm@11.9.0`, then use `npm ci`.
+Use Node 24 and pnpm 11.28.5, matching the project declarations. Install the
+pinned pnpm version with `npm install --global pnpm@11.28.5`, then use
+`pnpm install --frozen-lockfile`. The authoritative lockfile is `pnpm-lock.yaml`.
+The project settings in `pnpm-workspace.yaml` retain the ten-day release cooldown,
+restrict dependency build scripts and preserve the `serialize-javascript` override.
 
 The [Node maintenance workflows](https://github.com/hydra-ecosystem/github-actions/blob/main/docs/node-maintenance.md)
 check security every Monday at 02:00 UTC and propose routine upgrades quarterly,
