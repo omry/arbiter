@@ -76,9 +76,11 @@ references remain valid for maintenance too. See the shared
 
 The Docusaurus website lives in [website/](website/):
 
-- `cd website && npm install`
-- `cd website && npm run start`
-- `cd website && npm run build`
+- `cd website && pnpm install --frozen-lockfile`
+- `cd website && pnpm run start`
+- `cd website && pnpm run build`
+
+Use Node 24 and pnpm 11.21.0; see [website setup](website/README.md).
 
 The native client implementation lives in [client/go-cli/](client/go-cli/).
 Build all default release targets from the repo root with:
