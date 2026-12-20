@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,21 @@ def _project_version(path: Path) -> str:
     version = project["version"]
     assert isinstance(version, str)
     return version
+
+
+def test_skill_discovery_examples_use_configured_endpoint() -> None:
+    text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+    examples = re.findall(r"```bash\n(.*?)\n```", text, re.DOTALL)
+    commands = "\n".join(examples).splitlines()
+    assert "arbiter info server" in commands
+    assert "arbiter plugins" in commands
+    inline = re.findall(r"`([^`\n]+)`", text)
+    commands.extend(example for example in inline if "arbiter " in example)
+    assert any(command.startswith("arbiter op run ") for command in commands)
+    for command in commands:
+        assert "arbiter.url=" not in command
+        assert "ARBITER_URL=" not in command
+    assert "bin/arbiter.exe" not in text
 
 
 def test_skill_payload_installs_only_skill_file_before_external_wheels() -> None:
