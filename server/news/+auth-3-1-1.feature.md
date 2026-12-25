@@ -1,0 +1,1 @@
+Share the bounded TLS pump used by fixed authentication control. Failed or cancelled pump operations close the carrier while outstanding workers retain their resource ownership. This adds no public native API route.
