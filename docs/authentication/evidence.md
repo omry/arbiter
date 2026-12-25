@@ -1,14 +1,15 @@
 # Authentication design: decision and evidence index
 
-Current reading scope: the [requirements baseline](requirements.md) is the
-requirements surface for the initial stamp. This index preserves provenance
+Current reading scope: the [requirements baseline](requirements.md) is the only
+requirements surface. A review stamp covers only the exact file versions that it
+names. Earlier stamps do not cover later edits. This index preserves provenance
 and historical dispositions in the earlier synthesis; candidate mechanisms and
 old readiness statements are not extra requirements. The staged review does
 not require treating the entire archive as a current normative baseline.
 
 Supporting evidence, 2026-10-20. The historical consolidation review used the
 [brief](reviews/initial-brief.md) and [earlier synthesis](design.md).
-For the current stamped requirements, HLD and implementation plan, start with
+For the current requirements, HLD and implementation plan, start with
 the [authentication overview](README.md). This index and the archives preserve
 provenance; they do not define the target of a new DBB review.
 
@@ -172,6 +173,15 @@ Workflow-only interaction preferences stay with the updated interview prototype.
 | D102 | Agreed | [Grants follow plugin/account names, including repointed upstream accounts.](design.md#account-grants-and-revocation) | 2496 |
 | D103 | Provisional, DBB-dependent | [Separate portable owner-certified identity key grants no ordinary service access.](design.md#actors-trust-and-credentials) | 2571 |
 | D104 | Agreed | [Operator-triggered server-key replacement; verified adoption; no periodic schedule.](design.md#client-key-rotation-recovery-and-server-replacement) | 2623 |
+
+Later owner decisions have no source line in the archived interview. They were
+given directly in the delivery thread on the stated date.
+
+| Decision | Disposition | Outcome |
+| --- | --- | --- |
+| D105, 2026-12-22 | Agreed; narrows R12 | Arbiter is self-hosted for now, so a dedicated network listener is over-engineering. Keep end-to-end encryption, authentication and standard Uvicorn networking. Replace the strict 256 KiB limit across every transport layer with bounded application queues and framework backpressure. Handle overload gracefully where that stays simple. Accept variable transport memory, refused connections and failed health checks under total saturation. Authentication, grants and denial still hold under load. |
+| D106, 2026-12-25 | Agreed; planning scope | Limit the active plan to milestone 3. Keep milestones 4–11 as a short roadmap with their open findings. No requirement is dropped. Milestone 3 must avoid choices that conflict with later milestones. |
+| D107, 2026-12-25 | Agreed; narrows R16 | The server may save each client's last contact time at most once an hour. The 180-day cutoff can then come about an hour early, or earlier after a skipped save, but never late. |
 
 ## Not approved or performed
 

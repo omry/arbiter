@@ -14,6 +14,10 @@ relative links retain their original spelling and may need resolving against
 the original path above; do not rewrite these evidence files to repair links.
 The current evidence index provides usable paths for the required review inputs.
 
+The [milestones 4–11 draft](later-milestones-draft-2026-12-22.md) was added on
+2026-12-25. It is an edited extract of an unreviewed plan, not a byte-preserved
+snapshot, so the manifest does not cover it.
+
 Use the [current overview](../../authentication/README.md),
 [requirements](../../authentication/requirements.md),
 [HLD](../../authentication/high-level-design.md) and
