@@ -1,9 +1,10 @@
 # Authentication and mutual enrollment requirements
 
-Stage: requirements baseline, 2026-10-20. This document specifies the intended
-behavior and acceptance conditions for the first authentication delivery. It
-does not select a complete architecture, wire protocol, implementation plan or
-production dependency. An initial requirements stamp attests this level only.
+Draft amendment for self-hosted Arbiter, 2026-12-25. R12 narrows the resource
+guarantee to work and buffers Arbiter controls (D105). R16 allows contact to
+be recorded at most hourly (D107). R10 still requires end-to-end native
+encryption through a forwarding proxy. Prior reviews cover their original bytes
+only. This revision needs affected review before adoption.
 
 The owner approved this sequence: requirements and stamp; high-level design and
 stamp; implementation plan with slices and stamp. Actual DBB must review the
@@ -14,7 +15,7 @@ Nothing here authorizes product implementation or release.
 
 ## Authority and reading scope
 
-The requirements below are the current baseline. D references identify original
+This draft amends the requirements baseline. D references identify original
 owner decisions through the [provenance index](evidence.md), including later
 supersessions. The mixed historical interview and earlier synthesis are source
 evidence, not additional documents whose every statement is normative. Later
@@ -176,22 +177,34 @@ recommended public recipe; Apache termination is a trusted alternative, not
 mandatory dual support. Browser trust must not impose public infrastructure on
 private native setup. (D4, D39, D81–D82; DBB browser-boundary findings)
 
-**R12 — bounded work and truthful diagnostics.** Bound sockets, incomplete
-handshakes, cryptographic work, buffering, control traffic, temporary storage and
-worker admission, with backpressure and ownership retained until actual cleanup.
-Preserve existing connection budgets and download idle-progress semantics;
-control pings are not artifact progress. Select exact transport limits in design;
-U53's proposed 64-connection default is not approved. Diagnostics distinguish
-unverified server identity from verified client rejection and identify specific
-causes only when authenticated evidence supports them. Never repair by clearing
-denials, guessing the cause, exposing keys or replaying uncertain operations.
-(D76, D97–D98; reviewed resource and diagnostic constraints)
+**R12 — bounded work and truthful diagnostics.** On a self-hosted server,
+limit native connections, incomplete native handshakes, cryptographic work,
+application queues, control traffic, temporary storage and workers. Apply
+backpressure to slow peers. Keep each reservation until its owner finishes,
+even after disconnect or cancellation. Preserve connection deadlines and
+download idle-progress rules. Control pings are never artifact progress.
+The hosting stack can buffer data before Arbiter can pause it. This release
+makes no hard guarantee about total socket count, transport memory or uptime
+under saturation. U53's proposed 64-connection default remains unapproved.
 
-Acceptance: proxy substitution, changed outer certificate and wrong durable
-server are distinguishable. Proxy changes preserve valid native trust without
-exposing native secrets. An unrelated local service or old browser state cannot
-obtain admin authority. Overload, disconnect and cancellation release bounded
-resources only after their real owners finish; failures provide honest guidance.
+When capacity runs out, reject new work without queuing it. Give a useful
+busy response when the protocol and available capacity allow it. Otherwise
+the connection may fail. Never bypass authentication, grants, denial or
+resource limits to serve a request or report an error. Distinguish an
+unverified connection failure from a verified rejection. Report a specific
+cause only with evidence. Never clear denials, expose keys or automatically
+replay an uncertain operation. (D76, D97–D98, D105)
+
+Acceptance: distinguish proxy substitution, a changed outer certificate and a
+wrong durable server. Preserve valid native trust across proxy changes without
+exposing secrets. Keep R10 and R11 in force under load. An unrelated local
+service or old browser state cannot obtain admin authority. Exhaust each
+application limit, verify refusal without extra work, then verify recovery
+after actual cleanup. Health stays usable when only operation workers are
+full. Local denial and grant removal must still work when native carriers,
+handshakes, crypto and operation workers are all occupied. Under total
+host saturation even local control and health may fail. Stopping service
+ends access but does not record a denial.
 
 ## Account access and revocation
 
@@ -238,9 +251,11 @@ without weakening ordinary credential validation. Neither receipt cleanup nor
 certificate expiry may impose an earlier mandatory re-pairing deadline. The
 default inactivity cutoff is 180 days since authenticated client contact, not
 arbitrary TCP traffic; cutoff disables ordinary access and unattended rotation
-until owner-approved pairing for the existing enrollment. Incomplete restricted
+until owner-approved pairing for the existing enrollment. The server may
+record contact at most once per hour and skip a record when its writer is busy.
+The cutoff may therefore fall early by that gap, but never late. Incomplete restricted
 exchanges must not keep moving either deadline. Denial/owner repair supersedes
-stale rotation or completion work. (D44, D74–D75; DBB restricted-completion finding)
+stale rotation or completion work. (D44, D74–D75, D107; DBB restricted-completion finding)
 
 **R17 — bounded rollback assistance and server replacement.** Retain current plus
 one immediate predecessor access credential per server, separately from a pending
