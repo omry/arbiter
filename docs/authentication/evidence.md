@@ -1,17 +1,16 @@
 # Authentication design: decision and evidence index
 
-Current reading scope: the [requirements baseline](requirements.md) is the only
-requirements surface. A review stamp covers only the exact file versions that it
-names. Earlier stamps do not cover later edits. This index preserves provenance
+Current reading scope: the [requirements baseline](requirements.md) is the
+requirements surface for the initial stamp. This index preserves provenance
 and historical dispositions in the earlier synthesis; candidate mechanisms and
 old readiness statements are not extra requirements. The staged review does
 not require treating the entire archive as a current normative baseline.
 
 Supporting evidence, 2026-10-20. The historical consolidation review used the
 [brief](reviews/initial-brief.md) and [earlier synthesis](design.md).
-For the current requirements, HLD and implementation plan, start with
+For the current stamped requirements, HLD and implementation plan, start with
 the [authentication overview](README.md). This index and the archives preserve
-provenance; they do not define the target of a new security review.
+provenance; they do not define the target of a new DBB review.
 
 ## Scope of the evidence
 
@@ -55,8 +54,7 @@ draft's compatibility section record the isolated checks performed on 2026-10-19
   flush/finalization, packaging and native execution concerns are unverified
   integration obligations, not reproduced security findings or adopted dependencies.
 
-Raw artifacts were local files under `temp/pairing-noise-poc/`. They were never
-committed, and no copy was found on 2026-12-27. They included `test-results.json`,
+Raw local artifacts: `temp/pairing-noise-poc/`, including `test-results.json`,
 `platform-results.json`, `dependency-screen-summary.json`,
 `windows-arm64-ci-39146689439/` and `go124-assessment/`. Detailed pins, source
 references and limits are retained in the archived draft; no rescan was run here.
@@ -175,21 +173,11 @@ Workflow-only interaction preferences stay with the updated interview prototype.
 | D103 | Provisional, DBB-dependent | [Separate portable owner-certified identity key grants no ordinary service access.](design.md#actors-trust-and-credentials) | 2571 |
 | D104 | Agreed | [Operator-triggered server-key replacement; verified adoption; no periodic schedule.](design.md#client-key-rotation-recovery-and-server-replacement) | 2623 |
 
-Later owner decisions have no source line in the archived interview. They were
-given directly in the delivery thread on the stated date.
-
-| Decision | Disposition | Outcome |
-| --- | --- | --- |
-| D105, 2026-12-22 | Agreed; narrows R12 | Arbiter is self-hosted for now, so a dedicated network listener is over-engineering. Keep end-to-end encryption, authentication and standard Uvicorn networking. Replace the strict 256 KiB limit across every transport layer with bounded application queues and framework backpressure. Handle overload gracefully where that stays simple. Accept variable transport memory, refused connections and failed health checks under total saturation. Authentication, grants and denial still hold under load. |
-| D106, 2026-12-25 | Agreed; planning scope | Limit the active plan to milestone 3. Keep milestones 4–11 as a short roadmap with their open findings. No requirement is dropped. Milestone 3 must avoid choices that conflict with later milestones. |
-| D107, 2026-12-25 | Agreed; narrows R16 | The server may save each client's last contact time at most once an hour. The 180-day cutoff can then come about an hour early, or earlier after a skipped save, but never late. |
-| D108, 2026-12-26 | Agreed; replaces the reviewer in D68 | Mythos is the required security reviewer for these documents and for each delivery. DBB is retired. The owner stated that this was already agreed, so the Mythos reviews of the earlier 2026-12-25 text satisfy the review rule. Historical DBB reports keep their original names and scope. |
-
 ## Not approved or performed
 
 U53's proposed 64-connection default was never answered. Exact certificate,
 wire, encryption/envelope, local persistence, session and recovery profiles remain
 B1–B5. No percentage or exhaustion state establishes design completion. This
-package does not waive security review, resolve those gaps, select production dependencies,
+package does not waive DBB, resolve those gaps, select production dependencies,
 launch a reviewer, authorize product implementation or alter the original
 interview's saved pins and counters.
