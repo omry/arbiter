@@ -15,6 +15,7 @@ from wsproto import ConnectionType, WSConnection, events
 from wsproto.utilities import LocalProtocolError, RemoteProtocolError
 
 from .limits import NativeTransportLimitsConfig
+from .native_stream import CarrierCredits
 from .pairing import PairingLease, PairingResponder, PairingSession, ReplayedHandshake
 
 PAIRING_PATH = "/api/v1/enrollment/requests/"
@@ -98,9 +99,7 @@ class PairingProtocol(asyncio.Protocol):
         # TLS keeps a copy of accepted ciphertext while it may also retain
         # decoded plaintext.  Keep a conservative half-budget owner for that
         # input so both native sides fit inside the inclusive carrier budget.
-        self._control_tls_fed = 0
-        self._control_tls_pending = 0
-        self._control_queued = 0
+        self.credits = CarrierCredits(limits.max_buffered_bytes, responder._lock)
         self.frame_limit = min(
             limits.max_noise_frame_bytes,
             limits.max_websocket_message_bytes,
@@ -224,9 +223,9 @@ class PairingProtocol(asyncio.Protocol):
             frame_size = len(self.buffer) + len(event.data)
             if self.control:
                 if (
-                    self._control_tls_fed
-                    + self._control_tls_pending
-                    + 2 * self._control_queued
+                    self.credits.fed
+                    + self.credits.pending
+                    + 2 * self.credits.queued
                     + 3 * frame_size
                     > self.limits.max_buffered_bytes
                 ):
@@ -239,7 +238,7 @@ class PairingProtocol(asyncio.Protocol):
                 frame_size = len(self.buffer)
                 projected_live = 2 * pending_size + 3 * frame_size
                 if (
-                    projected_live + self._control_tls_fed + self._control_tls_pending
+                    projected_live + self.credits.fed + self.credits.pending
                     > self.limits.max_buffered_bytes
                 ):
                     # pending + buffer + bytes(buffer) + pending+buffer remain
@@ -249,7 +248,7 @@ class PairingProtocol(asyncio.Protocol):
                     return
                 combined = pending + bytes(self.buffer)
                 if self.control:
-                    self._control_queued = len(combined)
+                    self.credits.queued = len(combined)
                 self.queue.put_nowait(combined)
                 self.buffer.clear()
                 assert self.transport is not None
@@ -306,7 +305,7 @@ class PairingProtocol(asyncio.Protocol):
         else:
             result = await self.queue.get()
         if self.control:
-            self._control_queued -= len(result)
+            self.credits.queued -= len(result)
         if not self.control:
             self.transport.resume_reading()
         return result
@@ -323,7 +322,7 @@ class PairingProtocol(asyncio.Protocol):
         if not self.control or self.control_started_once or self.closed:
             raise ValueError("Control is unavailable")
         assert self.lease is not None and self.timer is not None
-        if self._control_queued > self._control_tls_budget:
+        if self.credits.queued > self._control_tls_budget:
             raise ValueError("Control TLS input exceeded limit")
         with self.responder._lock:
             self.responder._check(self.lease)
@@ -338,18 +337,12 @@ class PairingProtocol(asyncio.Protocol):
         return max(1, self.limits.max_buffered_bytes // 2)
 
     def reserve_control_tls_input(self, size: int) -> None:
-        if (
-            not self.control
-            or size < 0
-            or self._control_tls_fed + size > self._control_tls_budget
-        ):
+        if not self.control:
             raise ValueError("Control TLS input exceeded limit")
-        self._control_tls_fed += size
+        self.credits.reserve_input(size)
 
     def update_control_tls_pending(self, size: int) -> None:
-        if size < 0 or self._control_tls_fed + size > self.limits.max_buffered_bytes:
-            raise ValueError("Control TLS pending data exceeded limit")
-        self._control_tls_pending = size
+        self.credits.update_pending(size)
 
     async def _exchange(self, selector: str | None) -> None:
         assert self.lease is not None
