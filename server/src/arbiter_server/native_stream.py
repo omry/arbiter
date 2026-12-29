@@ -1,11 +1,12 @@
-"""Shared fixed-control credits and serialized memory-BIO pump.
+"""Native carrier credits and the serialized memory-BIO pump.
 
 This private module does not select credentials, authorize callers or expose a route.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 from OpenSSL import SSL
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
     from .pairing_carrier import PairingProtocol
 
 CHUNK = 16384
+PARSE = 4096
 
 
 class CarrierCredits:
@@ -160,6 +162,52 @@ class CarrierCredits:
             self.pending = size
 
 
+class StreamCredits(CarrierCredits):
+    """Staging bounds for one ordinary stream, each direction on its own.
+
+    Nothing is cumulative, so a stream can move any amount. Input counts staged
+    ciphertext and the chunk on its way into TLS. Output counts the worker's
+    chunk and the transport's write buffer. The one framework delivery that the
+    carrier holds, OpenSSL state and socket buffers are outside these bounds.
+    """
+
+    def __init__(self, maximum: int, lock: Any) -> None:
+        super().__init__(maximum, lock)
+        self.take = min(CHUNK, max(1, maximum // 8))
+        self.parse = min(PARSE, max(1, maximum // 16))
+        self.staged = 0
+
+    def can_stage(self) -> bool:
+        """Leave room for one parse step's copies and for the next TLS chunk."""
+        with self.lock:
+            return self.staged + self.take + 3 * self.parse <= self.maximum
+
+    def set_staged(self, size: int) -> None:
+        with self.lock:
+            self.staged = size
+
+    def clear_carrier_buffers(self) -> None:
+        self.set_staged(0)
+
+    def reserve_input(self, size: int, *, outbound: int = 0) -> None:
+        """``can_stage`` already kept room for this chunk."""
+
+    def check(self, extra: int = 0) -> None:
+        with self.lock:
+            if self.worker + extra > self.maximum:
+                raise ValueError("Stream output exceeded limit")
+
+    def reserve_worker(self, size: int, *, outbound: int = 0) -> None:
+        self.set_worker(size)
+        self.check(outbound)
+
+    def update_pending(
+        self, size: int, *, worker: int | None = None, outbound: int = 0
+    ) -> None:
+        if worker is not None:
+            self.reserve_worker(worker, outbound=outbound)
+
+
 class TLSStream:
     """One in-flight operation, on the carrier's existing bounded crypto pool.
 
@@ -171,9 +219,46 @@ class TLSStream:
 
     def __init__(self, carrier: PairingProtocol, connection: SSL.Connection) -> None:
         self.carrier, self.connection = carrier, connection
-        self._calling = False
+        self._calling = self._active = self._ended = False
         self._input = b""
         self._offset = 0
+
+    @contextmanager
+    def _exclusive(self) -> Iterator[None]:
+        """Cover a whole read, write or close, which can take many steps."""
+        if self._active or self._ended or self.carrier.closed:
+            raise ValueError("TLS stream is busy or closed")
+        self._active = True
+        try:
+            yield
+        finally:
+            self._active = False
+
+    async def read(self, size: int = CHUNK) -> bytes:
+        """Return up to ``size`` bytes, or ``b""`` after the peer's TLS close."""
+
+        def receive() -> bytes:
+            try:
+                return self.connection.recv(max(1, min(size, CHUNK)))
+            except SSL.ZeroReturnError:
+                return b""
+
+        with self._exclusive():
+            return await self._call(receive)
+
+    async def write(self, data: bytes | bytearray | memoryview) -> None:
+        """Return when the carrier has taken every byte of ``data``."""
+        with self._exclusive():
+            view = memoryview(data).cast("B")
+            while view:
+                sent = await self._call(lambda: self.connection.send(view[:CHUNK]))
+                view = view[sent:]
+
+    async def close(self) -> None:
+        """Send the TLS close notification after all earlier output."""
+        with self._exclusive():
+            self._ended = True
+            await self._call(self.connection.shutdown)
 
     async def _call(self, operation: Callable[[], Any]) -> Any:
         with self.carrier.credits.lock:
