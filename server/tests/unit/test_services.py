@@ -200,6 +200,22 @@ def test_nested_catalog_schema_preserves_fields_requiredness_and_null():
     assert schema["properties"]["items"]["items"] == nested
 
 
+def test_recursion_and_depth_limits_apply_inside_unions():
+    from dataclasses import make_dataclass
+
+    recursive = make_dataclass("RecursiveUnion", [("child", int)])
+    recursive.__annotations__["child"] = recursive | int
+    with pytest.raises(TypeError, match="acyclic"):
+        operation_input_schema(recursive)
+    schema = NestedPayload
+    for index in range(7):
+        schema = make_dataclass(f"UnionLevel{index}", [("child", schema | int)])
+    operation_input_schema(schema)
+    schema = make_dataclass("UnionTooDeep", [("child", schema | int)])
+    with pytest.raises(TypeError, match="8 objects deep"):
+        operation_input_schema(schema)
+
+
 def test_recursive_and_excessively_deep_schemas_reject_before_publication():
     from dataclasses import make_dataclass
 
