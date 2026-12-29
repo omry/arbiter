@@ -19,6 +19,9 @@ RELEASE_NOTES_TARGETS = {
     "server": ReleaseNotesTarget("Arbiter Server", Path("server/NEWS.md")),
     "imap": ReleaseNotesTarget("Arbiter IMAP", Path("plugins/imap/NEWS.md")),
     "smtp": ReleaseNotesTarget("Arbiter SMTP", Path("plugins/smtp/NEWS.md")),
+    "whatsapp": ReleaseNotesTarget(
+        "Arbiter WhatsApp", Path("plugins/whatsapp/NEWS.md")
+    ),
     "meta:all": ReleaseNotesTarget(
         "Arbiter",
         Path("meta/arbiter-suite/NEWS.md"),

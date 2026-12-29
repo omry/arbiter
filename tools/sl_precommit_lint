@@ -15,6 +15,8 @@ PYREFLY_TARGETS = [
     "plugins/smtp/tests",
     "plugins/imap/src",
     "plugins/imap/tests",
+    "plugins/whatsapp/src",
+    "plugins/whatsapp/tests",
     "examples/plugins/echo/src",
     "examples/plugins/echo/tests",
     "noxfile.py",
