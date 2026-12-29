@@ -953,7 +953,11 @@ def test_real_cli_bootstrap_activation_enrollment_and_reopen(
 
     monkeypatch.setattr(cli, "_open_operator_terminal", lambda: Terminal())
     provider = Provider(
-        clock, [ProviderResponse(204), lambda: page(text=terminal.getvalue().strip())]
+        clock,
+        [
+            ProviderResponse(204),
+            lambda: page(text=terminal.getvalue().splitlines()[-1]),
+        ],
     )
     context_factory = cli._service_runtime_context
     state_root = tmp_path / "state"
@@ -1008,7 +1012,7 @@ def test_real_cli_bootstrap_activation_enrollment_and_reopen(
     terminal.truncate(0)
     provider.responses = [
         ProviderResponse(204),
-        lambda: page(text=terminal.getvalue().strip()),
+        lambda: page(text=terminal.getvalue().splitlines()[-1]),
     ]
     monkeypatch.setattr(cli.sys, "stdin", io.StringIO("secret-canary\n"))
     assert cli.main(command) == 0
