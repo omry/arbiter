@@ -32,8 +32,8 @@ classifiers = [
 dependencies = [
   "arbiter-server==0.9.4.dev6",
   "arbiter-client==0.9.4.dev6",
-  "arbiter-smtp==0.9.4.dev5",
-  "arbiter-imap==0.9.4.dev5",
+  "arbiter-smtp==0.9.4.dev6",
+  "arbiter-imap==0.9.4.dev6",
   "arbiter-whatsapp==0.9.4.dev6",
 ]
 
