@@ -30,6 +30,11 @@ environment:
           packages:
             python:
               requirements: [arbiter-smtp]
+        whatsapp:
+          description: Exchange WhatsApp messages and media.
+          packages:
+            python:
+              requirements: [arbiter-whatsapp]
       executables:
         server:
           source: python
@@ -122,9 +127,19 @@ environment:
       trigger: [config, activate]
       native_command: true
       deployed_command: true
-      forward_flags: [--plugin, --plugins, --account, --accounts]
+      forward_flags:
+        - --plugin
+        - --plugins
+        - --account
+        - --accounts
+        - --enroll
+        - --replace-credential
+        - --forward-verify
+        - --unenroll
+        - --token-stdin
       argv: [config, activate]
-      order: [binary, prefix, command, forwarded]
+      # Administration needs the server data paths in argv_suffix.
+      order: [binary, prefix, command, forwarded, suffix]
       mounts:
         deployment:
           writable: true
