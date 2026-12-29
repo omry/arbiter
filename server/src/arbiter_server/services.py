@@ -14,7 +14,6 @@ from omegaconf.experimental import from_input
 from .version import arbiter_server_version, compatibility_line, server_api_version
 from .errors import OperationError, OperationValidationError, log_unexpected
 
-
 RuntimeT = TypeVar("RuntimeT")
 SERVER_VERSION = arbiter_server_version()
 SERVER_API_VERSION = server_api_version()
@@ -178,6 +177,47 @@ class ServicePluginConfigChecker(Protocol):
         accounts: Mapping[str, object],
         policies: Mapping[str, object],
     ) -> Sequence[ConfigCheckWarning] | None: ...
+
+
+def administer_service_account(
+    service_plugin: ServicePlugin,
+    *,
+    action: str,
+    account: str,
+    resolved_accounts: Mapping[str, object],
+    resolved_policies: Mapping[str, object],
+    runtime_context: ServiceRuntimeContext,
+    secret_input: Callable[[], str],
+    challenge_output: Callable[[str], None],
+    forward_verify_requested: bool = False,
+) -> object:
+    """Optional local operator hook; deliberately outside ServicePlugin's contract."""
+    hook = getattr(service_plugin, "administer_account", None)
+    if not callable(hook):
+        raise OperationError(
+            "plugin_error",
+            "This plugin does not support local account administration.",
+            plugin=service_plugin.name,
+            domain_code="administration_unsupported",
+            transient="no",
+            replay="safe",
+        )
+    if (
+        action not in {"enroll", "replace", "unenroll"}
+        or account not in resolved_accounts
+        or (forward_verify_requested and action != "replace")
+    ):
+        raise ValueError("invalid local account administration selection")
+    return hook(
+        action=action,
+        account=account,
+        resolved_accounts=resolved_accounts,
+        resolved_policies=resolved_policies,
+        runtime_context=runtime_context,
+        secret_input=secret_input,
+        challenge_output=challenge_output,
+        forward_verify_requested=forward_verify_requested,
+    )
 
 
 @dataclass(frozen=True)
@@ -753,7 +793,14 @@ def _is_dataclass_schema_type(value: object) -> bool:
     return isinstance(value, type) and is_dataclass(value)
 
 
-def _dataclass_input_schema(schema_type: type[object]) -> dict[str, object]:
+def _dataclass_input_schema(
+    schema_type: type[object], ancestors: tuple[type[object], ...] = ()
+) -> dict[str, object]:
+    if schema_type in ancestors or len(ancestors) >= 8:
+        raise TypeError(
+            "operation input schemas must be acyclic and at most 8 objects deep"
+        )
+    ancestors = (*ancestors, schema_type)
     type_hints = get_type_hints(schema_type)
     properties: dict[str, object] = {}
     required: list[str] = []
@@ -762,6 +809,7 @@ def _dataclass_input_schema(schema_type: type[object]) -> dict[str, object]:
         field_schema = _field_input_schema(
             type_hints.get(field_name, object),
             schema_field,
+            ancestors,
         )
         properties[field_name] = field_schema
         if _field_is_required(schema_field):
@@ -777,8 +825,9 @@ def _dataclass_input_schema(schema_type: type[object]) -> dict[str, object]:
 def _field_input_schema(
     annotation: object,
     schema_field: Field[object],
+    ancestors: tuple[type[object], ...] = (),
 ) -> dict[str, object]:
-    field_schema = _type_input_schema(annotation)
+    field_schema = _type_input_schema(annotation, ancestors)
     description = schema_field.metadata.get("description")
     if isinstance(description, str):
         field_schema["description"] = description
@@ -792,22 +841,34 @@ def _field_input_schema(
     return field_schema
 
 
-def _type_input_schema(annotation: object) -> dict[str, object]:
+def _type_input_schema(
+    annotation: object, ancestors: tuple[type[object], ...] = ()
+) -> dict[str, object]:
     optional_type = _optional_inner_type(annotation)
     if optional_type is not None:
-        return _type_input_schema(optional_type)
+        nested = _type_input_schema(optional_type, ancestors)
+        if _is_dataclass_schema_type(optional_type):
+            return {"anyOf": [nested, {"type": "null"}]}
+        return nested
+
+    if _is_dataclass_schema_type(annotation):
+        return _dataclass_input_schema(cast(type[object], annotation), ancestors)
 
     origin = get_origin(annotation)
     args = get_args(annotation)
     if origin in (UnionType, Union):
         return {
-            "anyOf": [_type_input_schema(arg) for arg in args if arg is not type(None)]
+            "anyOf": [
+                _type_input_schema(arg, ancestors)
+                for arg in args
+                if arg is not type(None)
+            ]
         }
     if origin is list:
         item_type = args[0] if args else object
         return {
             "type": "array",
-            "items": _type_input_schema(item_type),
+            "items": _type_input_schema(item_type, ancestors),
         }
     if annotation is str:
         return {"type": "string"}
@@ -860,6 +921,7 @@ def _validate_dataclass_operation_arguments(
     schema_type: type[object],
     arguments: Mapping[str, Any],
 ) -> dict[str, Any]:
+    _dataclass_input_schema(schema_type)
     schema_fields = {
         schema_field.name: schema_field
         for schema_field in fields(cast(Any, schema_type))

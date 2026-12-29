@@ -4541,6 +4541,242 @@ def _test_service_plugins() -> list[ServicePlugin]:
     ]
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["config", "activate", "--enroll"],
+        ["config", "activate", "--token-stdin"],
+        [
+            "config",
+            "activate",
+            "--plugins",
+            "smtp,imap",
+            "--account",
+            "first",
+            "--enroll",
+        ],
+        [
+            "config",
+            "deactivate",
+            "--plugin",
+            "smtp",
+            "--account",
+            "first",
+            "--replace-credential",
+        ],
+        [
+            "config",
+            "activate",
+            "--plugin",
+            "smtp",
+            "--account",
+            "first",
+            "--forward-verify",
+        ],
+        [
+            "config",
+            "activate",
+            "--plugin",
+            "smtp",
+            "--account",
+            "first",
+            "--enroll",
+            "--forward-verify",
+        ],
+        [
+            "config",
+            "activate",
+            "--plugin",
+            "smtp",
+            "--account",
+            "first",
+            "--unenroll",
+            "--forward-verify",
+        ],
+        [
+            "config",
+            "activate",
+            "--plugin",
+            "smtp",
+            "--account",
+            "first",
+            "--unenroll",
+            "--token-stdin",
+        ],
+    ],
+)
+def test_credential_admin_rejects_ambiguous_or_wrong_action_before_edits(
+    tmp_path, args
+):
+    config_dir = tmp_path / "conf"
+    assert main(["--config-dir", str(config_dir), *args]) == 2
+    assert not config_dir.exists()
+
+
+def test_optional_account_administration_keeps_existing_plugins_valid(tmp_path):
+    from arbiter_server.services import (
+        administer_service_account,
+        ServiceRuntimeContext,
+    )
+    from arbiter_server.errors import OperationError
+
+    with pytest.raises(OperationError) as error:
+        administer_service_account(
+            SMTPServicePlugin(),
+            action="enroll",
+            account="first",
+            resolved_accounts={"first": SMTPConfig()},
+            resolved_policies={},
+            runtime_context=ServiceRuntimeContext(),
+            secret_input=lambda: pytest.fail("secret input for unsupported hook"),
+            challenge_output=lambda _: pytest.fail("challenge for unsupported hook"),
+        )
+    assert error.value.domain_code == "administration_unsupported"
+
+
+def test_account_admin_explains_a_configuration_error(tmp_path, monkeypatch, capsys):
+    from arbiter_server import main as cli
+
+    class Plugin(SMTPServicePlugin):
+        def administer_account(self, **kwargs):
+            pytest.fail("administration with invalid configuration")
+
+    def compose(**kwargs):
+        raise ValueError("env file not found: .arbiter.env")
+
+    monkeypatch.setattr(cli, "discover_service_plugins", lambda names: [Plugin()])
+    monkeypatch.setattr(cli, "compose_config", compose)
+    code = main(
+        ["--config-dir", str(tmp_path), "config", "activate"]
+        + ["--plugin", "smtp", "--account", "primary", "--unenroll"]
+    )
+    assert code == 1
+    assert "env file not found: .arbiter.env" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+@pytest.mark.parametrize("action", ["unenroll", "forward", "failed"])
+def test_account_admin_dispatches_operator_actions(
+    tmp_path, monkeypatch, capsys, action, terminal
+):
+    import io
+    from arbiter_server import main as cli
+    from arbiter_server.errors import OperationError
+
+    calls: list[dict] = []
+    output = io.StringIO()
+
+    class Plugin(SMTPServicePlugin):
+        def administer_account(self, **kwargs):
+            if kwargs["action"] != "unenroll":
+                assert kwargs["secret_input"]() == "token-canary"
+            calls.append(kwargs)
+            if action == "failed":
+                raise OperationError(
+                    "conflict",
+                    "secret-canary",
+                    plugin="smtp",
+                    domain_code="account_busy",
+                )
+            if kwargs["action"] == "unenroll":
+                return {"status": "unbound"}
+            kwargs["challenge_output"]("send one message")
+            return {"status": "ready"}
+
+    def open_terminal():
+        if not terminal:
+            raise OSError("no terminal")
+        return output
+
+    edits: list[object] = []
+    monkeypatch.setattr(cli, "discover_service_plugins", lambda names: [Plugin()])
+    composed: list[dict] = []
+
+    def compose(**kwargs):
+        composed.append(kwargs)
+        return _app_config_with_smtp()
+
+    monkeypatch.setattr(cli, "compose_config", compose)
+    monkeypatch.setattr(cli, "_service_runtime_context", lambda *args: None)
+    monkeypatch.setattr(
+        cli, "_run_config_activate_account", lambda **kwargs: edits.append(kwargs) or 0
+    )
+    monkeypatch.setattr(cli, "_open_operator_terminal", open_terminal)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("token-canary\n"))
+    flags = (
+        ["--unenroll"]
+        if action == "unenroll"
+        else ["--replace-credential", "--token-stdin"]
+        + (["--forward-verify"] if action == "forward" else [])
+    )
+    code = main(
+        ["--config-dir", str(tmp_path), "config", "activate"]
+        + ["--plugin", "smtp", "--account", "primary", *flags]
+        + ["arbiter.storage.plugin_data_dir=/data/plugins"]
+    )
+    assert composed[0]["overrides"] == ["arbiter.storage.plugin_data_dir=/data/plugins"]
+    captured = capsys.readouterr()
+    assert "canary" not in captured.out + captured.err
+    if action == "unenroll":
+        assert code == 0 and not edits
+        assert "account unbound: smtp/primary" in captured.out
+        assert calls[0]["forward_verify_requested"] is False
+    elif action == "failed":
+        assert code == 1 and "account_busy" in captured.err
+    elif terminal:
+        assert code == 0 and len(edits) == 1
+        assert calls[0]["forward_verify_requested"] is True
+    else:
+        # The missing terminal is found before the plugin can contact a provider.
+        assert code == 1 and not calls
+        assert "no_operator_terminal" in captured.err
+
+
+@pytest.mark.parametrize(
+    "value", ["", "one\ntwo", "one\rtwo", "one\x00two", "x" * 8193]
+)
+def test_account_admin_rejects_invalid_bounded_stdin(monkeypatch, value):
+    import io
+    from arbiter_server.main import _read_account_secret
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(value))
+    with pytest.raises(ValueError):
+        _read_account_secret(token_stdin=True)
+
+
+@pytest.mark.parametrize("ending", ["", "\n", "\r\n"])
+def test_account_admin_reads_one_bounded_token_without_echo(
+    monkeypatch, capsys, ending
+):
+    import io
+    from arbiter_server.main import _read_account_secret
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("synthetic-secret" + ending))
+    assert _read_account_secret(token_stdin=True) == "synthetic-secret"
+    captured = capsys.readouterr()
+    assert not captured.out and not captured.err
+
+
+def test_account_admin_never_reads_a_token_through_echo_fallback(monkeypatch, capsys):
+    import getpass
+    import io
+    from arbiter_server.main import _read_account_secret
+
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+        def readline(self, *args):
+            pytest.fail("credential consumed after echo control failed")
+
+    monkeypatch.setattr(sys, "stdin", Terminal("synthetic-secret\n"))
+    monkeypatch.setattr(getpass, "getpass", getattr(getpass, "fallback_getpass"))
+    with pytest.raises(getpass.GetPassWarning):
+        _read_account_secret(token_stdin=False)
+    captured = capsys.readouterr()
+    assert not captured.out and not captured.err
+
+
 def _app_config_with_smtp() -> AppConfig:
     return AppConfig(
         arbiter=ArbiterConfig(

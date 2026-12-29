@@ -238,9 +238,16 @@ def test_reploy_blueprints_expose_canonical_config_activate_command() -> None:
         "--plugins",
         "--account",
         "--accounts",
+        "--enroll",
+        "--replace-credential",
+        "--forward-verify",
+        "--unenroll",
+        "--token-stdin",
     ]
     assert activate["argv"] == ["config", "activate"]
-    assert activate["order"] == ["binary", "prefix", "command", "forwarded"]
+    # The suffix holds the data paths. Without it, account administration would
+    # store credentials where the deployed server never reads them.
+    assert activate["order"] == ["binary", "prefix", "command", "forwarded", "suffix"]
 
 
 def test_reploy_blueprint_declares_install_hooks_and_success_message() -> None:

@@ -156,6 +156,9 @@ jobs:
           GOCACHE: ${{ runner.temp }}/go-build
         run: nox -s ${{ matrix.nox_session }}
 
+      - name: Verify installed WhatsApp integration
+        run: nox -s whatsapp-installed
+
       - name: Verify fresh Python-Go credential interoperability
         if: ${{ matrix.go_tests == true }}
         env:

@@ -1,0 +1,453 @@
+{
+  "schema_version": 2,
+  "slices": [
+    {
+      "id": "whatsapp-account-plugin/1",
+      "parent": null,
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[whatsapp-account-plugin/1] Enroll, replace and unenroll credentials safely",
+        "responsibility": "An operator can create/reopen a configured account, prove its creator chat, activate one complete private binding, inspect readiness, replace the credential for the same provider identity, and unenroll it safely. Own plugin packaging/config/policy validation, protected root/store initialization, polling/binding locks, bounded read-only transport, optional local administration dispatch, empty-scan forward verification, pending-file cleanup and setup/recovery documentation. Do not expose administrative operations in the agent catalog or implement message/media operations here.",
+        "paths": [
+          "plugins/whatsapp/pyproject.toml",
+          "plugins/whatsapp/src/arbiter_whatsapp/__init__.py",
+          "plugins/whatsapp/src/arbiter_whatsapp/config.py",
+          "plugins/whatsapp/src/arbiter_whatsapp/credentials.py",
+          "plugins/whatsapp/src/arbiter_whatsapp/state.py",
+          "plugins/whatsapp/src/arbiter_whatsapp/transport.py",
+          "server/src/arbiter_server/main.py",
+          "server/src/arbiter_server/services.py",
+          "server/tests/unit/test_main.py",
+          "plugins/whatsapp/tests/unit/test_enrollment.py",
+          "plugins/whatsapp/tests/unit/test_credentials.py",
+          "plugins/whatsapp/tests/unit/test_transport.py",
+          "website/docs/plugins/whatsapp/configure.md",
+          ".github/workflows/ci.yml",
+          "server/src/arbiter_server/config.py"
+        ],
+        "dependencies": [],
+        "acceptance": [
+          "Real server CLI bootstrap/activation/enrollment/replacement/unenrollment with fake provider verifies same resolved root, wrong-chat/old-challenge rejection, blank chat, bounded empty-scan forward verification, cancel/reopen, concurrent aliases and uncertain publication.",
+          "Independent processes observe complete protected bindings; missing/inconsistent state and unsafe paths fail closed. Verify Linux/macOS/Windows permission, lock and publication behavior through the declared acceptance matrix.",
+          "An existing plugin without the optional hook retains activation behavior. Explicit deny/malformed policies make no provider call.",
+          "Fake monotonic clock proves no more than 15 administrative poll starts per rolling 60 seconds, scan-to-challenge and forward-verification pacing continuity, same-offset 429 backoff, bounded attempt/time exhaustion, no hidden retries, pending-file cleanup and unbound/unchanged failure recovery. An unsupported or malformed message in both the retained backlog and challenge page is skipped, never matches the challenge, and still allows enrollment and replacement to complete. An oversized administrative page exercises the same 100 -> 25 -> 1 reduction within the request/time budget and never matches the enrollment challenge. Omitted history_days resolves to 30; values from 1 through 3650 are accepted and booleans, strings, fractions and out-of-range values fail before readiness.",
+          "Unenrollment acquires poll -> send -> root locks, removes exact pending files, atomically publishes a tokenless unbound marker, preserves provider identity and keyed reply history, and returns unchanged/unbound for an already-unbound account.",
+          "Replacement accepts --forward-verify only when explicitly requested, polls the requested offset of the last validated empty 204 at limit 100 and timeout 15 for at most three requests or 60 seconds, and distinguishes passed, inconclusive-as-failed, identity mismatch and protocol failure. A missing operator terminal returns a safe local failure without provider I/O.",
+          "While another process holds the account's poll or send lock, enrollment, replacement and unenrollment return conflict/account_busy with stop-and-retry guidance, make no provider call and change nothing. An invalid token during enrollment, replacement and config check --live reports upstream_auth_failed/credential_rejected."
+        ]
+      },
+      "display": {
+        "summary": "Enroll, replace and unenroll credentials safely",
+        "production": [
+          850,
+          1250
+        ],
+        "tests": [
+          1100,
+          1600
+        ]
+      }
+    },
+    {
+      "id": "whatsapp-account-plugin/2",
+      "parent": null,
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[whatsapp-account-plugin/2] Receive updates with isolated replay",
+        "responsibility": "Expose receive_updates through the real catalog with exact signed-64-bit cursors, validated projected envelopes, policy-based media withholding and atomic source/cursor transactions. Own normal/replay polling behavior and replay examples; reuse enrollment transport/store and locks. Own unsupported placeholder projection, contact-record tolerance, the persisted per-account history cutoff with history_days deletion, and bounded oversized-page retry. The cutoff applies to normal and replay polling. Messages older than it stay readable but create no source.",
+        "paths": [
+          "plugins/whatsapp/src/arbiter_whatsapp/__init__.py",
+          "plugins/whatsapp/src/arbiter_whatsapp/updates.py",
+          "plugins/whatsapp/src/arbiter_whatsapp/state.py",
+          "plugins/whatsapp/tests/unit/test_updates.py",
+          "plugins/whatsapp/tests/integration/test_polling.py",
+          "website/docs/plugins/whatsapp/behavior.md"
+        ],
+        "dependencies": [
+          "whatsapp-account-plugin/1"
+        ],
+        "acceptance": [
+          "Catalog entry tests cover explicit first offset, zero, nonzero empty-page handling, saved continuation, mismatch, replay isolation, empty/status-only batches, unsupported message placeholders, smaller-limit retry, replaced polls, malformed envelopes and identity mismatch.",
+          "Kill a process before/after commit and drop the response; confirm transaction rollback or retained exact continuation and explicit replay recovery.",
+          "Denied ingress exposes no usable media handle, caption, digest or URL while preserving message identity.",
+          "Message-level projection failures return only the validated unsupported placeholder, while envelope failures fail closed. A placeholder never creates or changes a source row, and a later typed observation inserts a normal source. Negative, signed, leading-zero, over-long and millisecond-scale timestamps are message-level projection failures that neither block the cursor nor affect the history cutoff.",
+          "Exercise limit reduction 100 -> 25 -> 1 within three request starts/90 seconds, cursor_unverified on a nonzero initial 204, and storage_exhausted with unchanged cursor/state at the database ceiling. Verify that after history_days is shortened and the service restarts, the first receive_updates call trims every configured account before its provider request, including an unbound account and a removed account that is added back, and that polling then succeeds. Runtime construction and config check --live change no cutoff and delete no history.",
+          "Expired sources and their terminal replies are deleted in the poll transaction, including on an empty 204, while a pending reply is kept until it is terminal. A replayed expired message is returned with its normal projection and creates no source. Shortening, lengthening and restarting never lower the cutoff or re-admit a deleted message. With a correct local clock and history_days=1, one far-future message timestamp, returned once or replayed repeatedly, expires no message inside the window. One transaction deletes at most 5,000 expired sources, and an expired source waiting for a later batch cannot be answered with a new reply. No local clock error lowers the cutoff or re-admits a deleted message. More than 50,000 messages across several windows leave storage bounded and polling working.",
+          "A stored source returned again with a different participant, type or timestamp keeps its stored values, is projected as an unsupported placeholder and does not stop the page cursor."
+        ]
+      },
+      "display": {
+        "summary": "Receive updates with isolated replay",
+        "production": [
+          350,
+          500
+        ],
+        "tests": [
+          450,
+          650
+        ]
+      }
+    },
+    {
+      "id": "whatsapp-account-plugin/3",
+      "parent": null,
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[whatsapp-account-plugin/3] Send text replies without duplicate submission",
+        "responsibility": "Expose typed text sends and source-keyed reservation/result recovery; proactive sends remain available. Own recursive nested-dataclass catalog schemas and scalar/list regressions, payload canonicalization, send lock, accepted/refused/unknown results and truthful retry guidance. Document automation source keys and ambiguity; media sends arrive in slice 6.",
+        "paths": [
+          "plugins/whatsapp/src/arbiter_whatsapp/__init__.py",
+          "plugins/whatsapp/src/arbiter_whatsapp/messages.py",
+          "plugins/whatsapp/src/arbiter_whatsapp/state.py",
+          "server/src/arbiter_server/services.py",
+          "server/tests/unit/test_services.py",
+          "plugins/whatsapp/tests/unit/test_messages.py",
+          "plugins/whatsapp/tests/integration/test_reply_recovery.py",
+          "website/docs/plugins/whatsapp/reference.md",
+          "website/docs/plugins/whatsapp/behavior.md",
+          "plugins/whatsapp/src/arbiter_whatsapp/transport.py",
+          "plugins/whatsapp/tests/unit/test_transport.py"
+        ],
+        "dependencies": [
+          "whatsapp-account-plugin/2"
+        ],
+        "acceptance": [
+          "Through HTTP/catalog, identical concurrent source calls cause at most one provider submission, changed payload conflicts and unknown/mismatched sources never submit.",
+          "Kill before reservation commit, after commit, during transport and before result commit; retained pending becomes unknown only under send-lock ownership and never resubmits.",
+          "Acceptance plus recording failure returns partial_failure with known result and unsafe retry guidance; nested schemas reject unknown fields while existing scalar/list operations regress cleanly.",
+          "Replayed expired sources and messages seen only as unsupported fail before transport with validation_error/unknown_reply_source, while keyed replies remain replayable after unenroll and re-enroll. Repeating a keyed call after its record expired never submits. A new reservation is refused for a retained source below the cutoff, including after a pre-submission failure released its earlier reservation. A poll that advances the cutoff during an in-flight send keeps that pending reservation and records its terminal result. Storage exhaustion preserves prior state and never submits an unreserved keyed reply.",
+          "A keyed send answered with 429, 503 code 131016, 401 or 400 code 100 releases its reservation, and a later identical call submits once and can succeed. Other 4xx refusals are stored, replay without submission and carry transient no. A generic 5xx, connection loss or a kill before the release is durable never permits a second submission."
+        ]
+      },
+      "display": {
+        "summary": "Send text replies without duplicate submission",
+        "production": [
+          450,
+          650
+        ],
+        "tests": [
+          600,
+          850
+        ]
+      }
+    },
+    {
+      "id": "whatsapp-account-plugin/4",
+      "parent": null,
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[whatsapp-account-plugin/4] Apply independent read and typing policies",
+        "responsibility": "Expose mark_read and typing without requiring send_messages. Enforce combined typing/read permission, return unsupported cancellation before transport, bound acknowledgements/errors and document actual provider effects.",
+        "paths": [
+          "plugins/whatsapp/src/arbiter_whatsapp/__init__.py",
+          "plugins/whatsapp/src/arbiter_whatsapp/statuses.py",
+          "plugins/whatsapp/tests/unit/test_statuses.py",
+          "website/docs/plugins/whatsapp/reference.md",
+          "website/docs/plugins/whatsapp/behavior.md",
+          "plugins/whatsapp/src/arbiter_whatsapp/transport.py",
+          "plugins/whatsapp/tests/unit/test_transport.py"
+        ],
+        "dependencies": [
+          "whatsapp-account-plugin/2",
+          "whatsapp-account-plugin/3"
+        ],
+        "acceptance": [
+          "Exercise every typing/read permission combination through real operations, proving denied effects do not submit.",
+          "mark_read emits only read; active typing emits the combined documented request; false sends nothing and returns the selected nontransient unsupported error."
+        ]
+      },
+      "display": {
+        "summary": "Apply independent read and typing policies",
+        "production": [
+          100,
+          180
+        ],
+        "tests": [
+          160,
+          260
+        ]
+      }
+    },
+    {
+      "id": "whatsapp-account-plugin/8",
+      "parent": null,
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[whatsapp-account-plugin/8] Install Pillow in shared test environments",
+        "responsibility": "Add a Pillow range that installs on every supported Python before final WhatsApp integration acceptance. Use Pillow>=12,<14 so Python 3.10 can resolve 12.x and Python 3.11+ can resolve the tested 13.x line. Own this test-only dependency allocation, per-environment resolution evidence and current test session targets. Do not change provider behavior, artifact handling, CI permissions or runtime dependencies of other packages.",
+        "paths": [
+          "noxfile.py"
+        ],
+        "dependencies": [
+          "whatsapp-account-plugin/1",
+          "whatsapp-account-plugin/3"
+        ],
+        "acceptance": [
+          "Shared Nox test and compatibility environments install Pillow>=12,<14. The compat-3.10 session and at least one 3.11-or-later session pass, and evidence records the resolved Pillow version for each environment while preserving every existing dependency and session target.",
+          "The optional WhatsApp package keeps its own Pillow runtime requirement. Complete final WhatsApp test and installed-package acceptance only after this slice is qualified."
+        ]
+      },
+      "display": {
+        "summary": "Install Pillow in shared test environments",
+        "production": [
+          0,
+          0
+        ],
+        "tests": [
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "id": "whatsapp-account-plugin/5",
+      "parent": null,
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[whatsapp-account-plugin/5] Upload existing artifacts exactly once",
+        "responsibility": "Expose upload_media with a narrow same-store immutable-byte read adapter. Own exact capability URL parsing, pre-consumption type/size checks, shared root locking and consumption, bounded multipart upload and image/sticker validation. Reuse existing artifact ownership/capacity/expiry and preserve HTTP consumption behavior.",
+        "paths": [
+          "server/src/arbiter_server/artifacts.py",
+          "server/tests/unit/test_artifacts.py",
+          "plugins/whatsapp/src/arbiter_whatsapp/__init__.py",
+          "plugins/whatsapp/src/arbiter_whatsapp/media.py",
+          "plugins/whatsapp/tests/unit/test_upload.py",
+          "plugins/whatsapp/pyproject.toml",
+          "website/docs/plugins/whatsapp/reference.md",
+          "website/docs/plugins/whatsapp/behavior.md",
+          "plugins/whatsapp/src/arbiter_whatsapp/transport.py",
+          "plugins/whatsapp/tests/unit/test_transport.py"
+        ],
+        "dependencies": [
+          "whatsapp-account-plugin/1",
+          "whatsapp-account-plugin/3",
+          "whatsapp-account-plugin/8"
+        ],
+        "acceptance": [
+          "Race HTTP open_once, plugin read and cleanup in separate processes; exactly one consumer obtains bytes and no unsafe payload path escapes.",
+          "Reject bad nonce, foreign URL/ID, expiry, policy denial, metadata oversize and unsupported MIME before consumption/provider I/O. Validate container headers against the MIME allowlist without pixel decoding. Fault pre-claim and access-record publication; no bytes escape a failed claim.",
+          "After consumption, transport or payload-validation failure requires a fresh artifact. Probe maximum admitted bytes, MIME/container mismatch, multipart metadata isolation and image/WebP boundaries without unbounded decode."
+        ]
+      },
+      "display": {
+        "summary": "Upload existing artifacts exactly once",
+        "production": [
+          260,
+          400
+        ],
+        "tests": [
+          400,
+          600
+        ]
+      }
+    },
+    {
+      "id": "whatsapp-account-plugin/6",
+      "parent": null,
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[whatsapp-account-plugin/6] Download, send and delete media safely",
+        "responsibility": "Complete typed image/audio/video/document/sticker sends plus get_media, download_media and delete_media. Own exact destination/path validation, fresh signed URLs, metadata/digest/length checks, bounded artifact publication and confirmed deletion. Apply composed effect permissions without duplicating reservation or artifact-reader mechanisms.",
+        "paths": [
+          "plugins/whatsapp/src/arbiter_whatsapp/__init__.py",
+          "plugins/whatsapp/src/arbiter_whatsapp/media.py",
+          "plugins/whatsapp/src/arbiter_whatsapp/messages.py",
+          "plugins/whatsapp/tests/unit/test_media.py",
+          "plugins/whatsapp/tests/integration/test_media.py",
+          "website/docs/plugins/whatsapp/reference.md",
+          "website/docs/plugins/whatsapp/behavior.md",
+          "plugins/whatsapp/src/arbiter_whatsapp/transport.py",
+          "plugins/whatsapp/tests/unit/test_transport.py"
+        ],
+        "dependencies": [
+          "whatsapp-account-plugin/3",
+          "whatsapp-account-plugin/5"
+        ],
+        "acceptance": [
+          "Wrong host/port/userinfo/fragment/path, redirect, oversized/slow response, digest mismatch and identity/media mismatch never forward secrets or publish a valid artifact.",
+          "Metadata omits signed URLs; only provider-confirmed deletion returns deleted. Other-account/unknown/expired errors remain indistinguishable bounded failures.",
+          "All six message payload types and relevant captions/filenames are validated through the actual catalog; reactions stay receive-only.",
+          "Through the real catalog, exercise every combination of media_ingress, media_download, media_egress, media_delete and send_messages for metadata, download, media send and delete. Each denied combination makes no provider call, creates no artifact and reserves nothing. An invalid-token response on metadata, download and delete returns guidance that also names the credential."
+        ]
+      },
+      "display": {
+        "summary": "Download, send and delete media safely",
+        "production": [
+          350,
+          500
+        ],
+        "tests": [
+          450,
+          700
+        ]
+      }
+    },
+    {
+      "id": "whatsapp-account-plugin/7",
+      "parent": null,
+      "state": "replaced",
+      "role": "implementation",
+      "intent": {
+        "title": "[whatsapp-account-plugin/7] Verify installation and publish complete operator documentation",
+        "responsibility": "Exercise the complete configured workflow from installed packages with deterministic provider fixtures, existing plugins and the supported platform matrix. Own final optional-package/suite integration, package-specific news, cross-slice fault/redaction tests, complete documentation/navigation and release evidence. This slice verifies integrated behavior; it is not permission to deploy or operate a live account.",
+        "paths": [
+          "plugins/whatsapp/pyproject.toml",
+          "plugins/whatsapp/news/+initial-plugin.feature.md",
+          "server/news/+whatsapp-plugin-adapters.feature.md",
+          "meta/arbiter-suite/pyproject.toml",
+          "meta/arbiter-suite/news/+whatsapp-plugin.feature.md",
+          ".github/workflows/ci.yml",
+          "plugins/whatsapp/tests/integration/test_workflow.py",
+          "website/docs/plugins/whatsapp/index.md",
+          "website/docs/plugins/whatsapp/configure.md",
+          "website/docs/plugins/whatsapp/behavior.md",
+          "website/docs/plugins/whatsapp/reference.md",
+          "website/docs/plugins/index.md",
+          "website/docs/operate/security.md",
+          "website/docs/operate/credentials.md",
+          "website/sidebars.js",
+          "noxfile.py",
+          "tools/sl_precommit_lint",
+          "tools/release_packages.py",
+          "tools/upgrade_release_line",
+          "tools/extract_release_notes",
+          "tools/smoke_release_install",
+          "client/go-cli/internal/cli/version_generated.go",
+          "plugins/whatsapp/src/arbiter_whatsapp/__init__.py",
+          "server/pyproject.toml",
+          "skill/pyproject.toml"
+        ],
+        "dependencies": [
+          "whatsapp-account-plugin/1",
+          "whatsapp-account-plugin/2",
+          "whatsapp-account-plugin/3",
+          "whatsapp-account-plugin/4",
+          "whatsapp-account-plugin/5",
+          "whatsapp-account-plugin/6"
+        ],
+        "acceptance": [
+          "Installed package discovers all eight operations and completes enrollment -> poll -> source-keyed reply -> replay -> artifact upload/download/delete -> verified replacement without exposing secrets.",
+          "Docs follow the same installed CLI/catalog: complete setup, policy combinations/reset, readiness, recovery, unknown sends, media lifetime/consumption, local trust and migration; build the website and check links.",
+          "Run full server/plugin regression suites, platform acceptance and independent integrated security review before rollout; external live checks require their separate authorized account and disposable-data scope."
+        ]
+      },
+      "display": {
+        "summary": "Verify installation and publish complete operator documentation",
+        "production": [
+          300,
+          450
+        ],
+        "tests": [
+          400,
+          600
+        ]
+      }
+    },
+    {
+      "id": "whatsapp-account-plugin/7.1",
+      "parent": "whatsapp-account-plugin/7",
+      "state": "replaced",
+      "role": "implementation",
+      "intent": {
+        "title": "[whatsapp-account-plugin/7.1] Verify WhatsApp installation, release notes and operator recovery",
+        "responsibility": "Verify the WhatsApp package in an installed environment, add package-specific release notes and exercise operator recovery documentation. This replacement is retained as history because the current delivery record superseded it with slice 7.1.1.",
+        "paths": [
+          "plugins/whatsapp/pyproject.toml",
+          "plugins/whatsapp/news/+initial-plugin.feature.md",
+          "server/news/+whatsapp-plugin-adapters.feature.md",
+          "meta/arbiter-suite/news/+whatsapp-plugin.feature.md",
+          "plugins/whatsapp/tests/integration/test_workflow.py",
+          "website/docs/plugins/whatsapp/index.md",
+          "website/docs/plugins/whatsapp/configure.md",
+          "website/docs/plugins/whatsapp/behavior.md",
+          "website/docs/plugins/whatsapp/reference.md",
+          "noxfile.py",
+          ".github/workflows/ci.yml"
+        ],
+        "dependencies": [
+          "whatsapp-account-plugin/1",
+          "whatsapp-account-plugin/2",
+          "whatsapp-account-plugin/3",
+          "whatsapp-account-plugin/4",
+          "whatsapp-account-plugin/5",
+          "whatsapp-account-plugin/6",
+          "whatsapp-account-plugin/8"
+        ],
+        "acceptance": [
+          "Installed package discovers the WhatsApp operations and exercises enrollment, polling, keyed reply, replay, media and replacement with synthetic fixtures.",
+          "Release-note fragments, operator recovery and website navigation agree with the installed package and pass link/build checks.",
+          "Retain platform, fault, redaction and independent security evidence before any rollout decision."
+        ]
+      },
+      "display": {
+        "summary": "Verify WhatsApp installation, release notes and operator recovery",
+        "production": [
+          315,
+          450
+        ],
+        "tests": [
+          390,
+          530
+        ]
+      }
+    },
+    {
+      "id": "whatsapp-account-plugin/7.1.1",
+      "parent": "whatsapp-account-plugin/7.1",
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[whatsapp-account-plugin/7.1.1] Verify installed plugins together, release tooling and operator recovery",
+        "responsibility": "Replace per-plugin test selection with one shared installed-plugin run. Own the installed plugin-list check, CI and release-tool checks, final operator recovery evidence and the complete documentation/security gate. This is the current successor integration slice and has not started. It cannot be admitted until slices 1, 2, 3, 5, 6 and 8 are qualified against their successor acceptance, even though predecessor delivery records remain retained history.",
+        "paths": [
+          "plugins/whatsapp/tests/integration/test_workflow.py",
+          "server/tests/unit/test_plugin_selection.py",
+          "plugins/whatsapp/pyproject.toml",
+          "plugins/whatsapp/news/+initial-plugin.feature.md",
+          "server/news/+whatsapp-plugin-adapters.feature.md",
+          "meta/arbiter-suite/news/+whatsapp-plugin.feature.md",
+          ".github/workflows/ci.yml",
+          "noxfile.py",
+          "website/docs/plugins/whatsapp/index.md",
+          "website/docs/plugins/whatsapp/configure.md",
+          "website/docs/plugins/whatsapp/behavior.md",
+          "website/docs/plugins/whatsapp/reference.md",
+          "tools/release_packages.py",
+          "tools/smoke_release_install"
+        ],
+        "dependencies": [
+          "whatsapp-account-plugin/1",
+          "whatsapp-account-plugin/2",
+          "whatsapp-account-plugin/3",
+          "whatsapp-account-plugin/4",
+          "whatsapp-account-plugin/5",
+          "whatsapp-account-plugin/6",
+          "whatsapp-account-plugin/8"
+        ],
+        "acceptance": [
+          "Admission is gated on current successor qualification of slices 1, 2, 3, 5, 6 and 8. After that gate, one installed test run discovers all configured plugins and the WhatsApp operations, then covers enrollment -> poll -> keyed reply -> replay -> media upload/send/download/delete -> replacement -> restart without secret exposure, and the complete eight-field policy matrix with reset to defaults.",
+          "CI and release tooling checks run the shared installed-plugin selection, package/news maps and website link/build validation.",
+          "Operator recovery, migration, capacity, history_days behavior, cause-specific storage_exhausted guidance, cursor_unverified, unenrollment and forward-verification documentation match the reviewed plan. Full platform regression and independent Mythos security review are required before rollout; no live account or publication is implied."
+        ]
+      },
+      "display": {
+        "summary": "Verify installed plugins together, release tooling and operator recovery",
+        "production": [
+          395,
+          568
+        ],
+        "tests": [
+          420,
+          530
+        ]
+      }
+    }
+  ]
+}
