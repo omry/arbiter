@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -12,8 +13,9 @@ from arbiter_server.errors import OperationError
 from arbiter_whatsapp.transport import ProviderClient, decode_json, token_text
 
 
-@pytest.fixture
-def endpoint():
+@contextmanager
+def _endpoint():
+    hosts = []
     observed = []
     responses = []
 
@@ -46,6 +48,21 @@ def endpoint():
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
+        def do_DELETE(self):
+            observed.append(
+                (
+                    "DELETE",
+                    self.path,
+                    self.headers.get("Authorization"),
+                    self.headers.get("Content-Length"),
+                )
+            )
+            status, body, headers = responses.pop(0)
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def log_message(self, format: str, *args):
             pass
 
@@ -54,16 +71,32 @@ def endpoint():
     thread.start()
 
     def factory(host, port, *, timeout, context):
-        assert (host, port) == ("api.whatsapp.com", 443)
+        assert port == 443 and host in {"api.whatsapp.com", "lookaside.fbsbx.com"}
+        hosts.append(host)
         assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
         return http.client.HTTPConnection(
             "127.0.0.1", server.server_port, timeout=timeout
         )
 
-    yield ProviderClient(connection_factory=factory), observed, responses
-    server.shutdown()
-    thread.join(timeout=5)
-    server.server_close()
+    try:
+        yield ProviderClient(connection_factory=factory), observed, responses, hosts
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+@pytest.fixture
+def wire_endpoint():
+    with _endpoint() as wire:
+        yield wire
+
+
+@pytest.fixture
+def endpoint():
+    with _endpoint() as (client, observed, responses, hosts):
+        yield client, observed, responses
+        assert all(host == "api.whatsapp.com" for host in hosts)
 
 
 def test_fixed_origin_serialization_and_no_redirect(endpoint):
@@ -194,12 +227,15 @@ def test_invalid_token_is_rejected_without_diagnostics(value):
 
 @pytest.mark.parametrize("phase", ["connect", "request", "response", "read"])
 @pytest.mark.parametrize("timeout", [False, True])
-@pytest.mark.parametrize("path", ["/agent/v1/messages", "/agent/v1/statuses"])
+@pytest.mark.parametrize(
+    "path", ["/agent/v1/messages", "/agent/v1/statuses", "/agent/v1/media/id"]
+)
 def test_write_transport_phase_proves_non_submission_only_before_request(
     phase, timeout, path
 ):
     from arbiter_whatsapp.transport import WriteNotSubmitted
 
+    method = "DELETE" if path.endswith("/id") else "POST"
     calls = []
 
     class Response:
@@ -224,13 +260,18 @@ def test_write_transport_phase_proves_non_submission_only_before_request(
 
         def request(self, *args, **kwargs):
             calls.append("request")
-            assert args == ("POST", path)
-            assert kwargs["headers"]["Content-Type"] == "application/json"
-            assert kwargs["headers"]["Content-Length"] == str(len(b'{"type":"text"}'))
+            assert args == (method, path)
+            if method == "DELETE":
+                assert kwargs["body"] is None
+                assert "Content-Type" not in kwargs["headers"]
+            else:
+                assert kwargs["headers"]["Content-Type"] == "application/json"
+                assert kwargs["headers"]["Content-Length"] == str(
+                    len(b'{"type":"text"}')
+                )
+                assert json.loads(b"".join(kwargs["body"])) == {"type": "text"}
             if phase == "request":
                 raise TimeoutError("secret") if timeout else OSError("secret")
-
-            assert json.loads(b"".join(kwargs["body"])) == {"type": "text"}
 
         def getresponse(self):
             calls.append("response")
@@ -243,11 +284,11 @@ def test_write_transport_phase_proves_non_submission_only_before_request(
 
     with pytest.raises(OperationError) as error:
         ProviderClient(connection_factory=lambda *a, **k: Connection()).request(
-            "POST",
+            method,
             path,
             "credential-canary",
             query={},
-            json_body={"type": "text"},
+            json_body={"type": "text"} if method == "POST" else None,
         )
     assert isinstance(error.value, WriteNotSubmitted) == (phase == "connect")
     assert error.value.replay == ("safe" if phase == "connect" else "unsafe")
@@ -451,3 +492,62 @@ def test_upload_transport_rejects_untyped_payload_before_connection(multipart):
         ProviderClient(connection_factory=forbidden).request(
             "POST", "/agent/v1/media", "synthetic", query={}, multipart=multipart
         )
+
+
+@pytest.mark.parametrize(
+    "method,path,kwargs",
+    [
+        ("DELETE", "/agent/v1/media/id/content", {}),
+        ("DELETE", "/agent/v1/media/id", {"json_body": {}}),
+        ("GET", "/agent/v1/media/id", {"query": {"s": "value"}}),
+        ("GET", "/agent/v1/media/id/content", {"query": {"s": "value"}}),
+        ("GET", "/agent/v1/media/id/content?s=x#y", {}),
+        ("GET", "/agent/v1/media/id/content?\r\nHeader:x", {}),
+        ("GET", "/agent/v1/media/id/../other/content", {}),
+        ("POST", "/agent/v1/media/id", {"json_body": {}}),
+    ],
+)
+def test_media_request_shapes_are_closed(method, path, kwargs):
+    factory = Mock()
+    with pytest.raises(OperationError) as error:
+        ProviderClient(connection_factory=factory).request(
+            method,
+            path,
+            "synthetic",
+            query=kwargs.get("query", {}),
+            json_body=kwargs.get("json_body"),
+        )
+    assert error.value.domain_code == "unsupported_request"
+    factory.assert_not_called()
+
+
+def test_download_stops_at_original_deadline_during_body_read():
+    now = [28]
+    connection = Mock()
+    connection.sock.fileno.return_value = 1
+    response = connection.getresponse.return_value
+    response.status = 200
+
+    def read(size):
+        assert size == 4
+        connection.sock.settimeout.assert_called_with(2)
+        now[0] = 30
+        return b"a"
+
+    response.read1.side_effect = read
+    factory = Mock(return_value=connection)
+    with pytest.raises(OperationError) as exc:
+        ProviderClient(clock=lambda: now[0], connection_factory=factory).request(
+            "GET",
+            "/agent/v1/media/id/content?token=canary",
+            "synthetic",
+            query={},
+            deadline=30,
+            response_limit=3,
+        )
+    assert factory.call_args.kwargs["timeout"] == 2
+    assert (exc.value.code, exc.value.replay) == ("upstream_timeout", "safe")
+    response.read1.assert_called_once()
+    response.close.assert_called_once()
+    connection.close.assert_called_once()
+    assert "canary" not in str(exc.value.to_dict())
