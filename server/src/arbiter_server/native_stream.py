@@ -17,42 +17,165 @@ CHUNK = 16384
 
 
 class CarrierCredits:
-    """One cumulative ledger for the existing bounded fixed-control consumer."""
+    """One locked ledger for fixed-control carrier and TLS byte ownership.
+
+    Tracks cumulative TLS input, decoded TLS pending bytes, queued and
+    fragmented WebSocket payloads, adapter input, and worker-held chunks so
+    both carrier admission checks and TLS input reservation enforce one
+    inclusive ``max_buffered_bytes`` ceiling.
+    """
 
     def __init__(self, maximum: int, lock: Any) -> None:
         self.maximum = maximum
         self.lock = lock
         self.fed = self.pending = self.queued = 0
-        self.adapter = 0
+        self.fragment = self.adapter = self.worker = 0
 
-    def check(self, extra: int = 0) -> None:
+    def _non_frame_bytes(
+        self, *, pending: int | None = None, worker: int | None = None
+    ) -> int:
+        return (
+            self.fed
+            + (self.pending if pending is None else pending)
+            + self.adapter
+            + (self.worker if worker is None else worker)
+        )
+
+    def _check(self, extra: int = 0) -> None:
         if (
             extra < 0
-            or self.fed + self.pending + 2 * self.queued + self.adapter + extra
+            or self._non_frame_bytes() + 2 * self.queued + self.fragment + extra
             > self.maximum
         ):
             raise ValueError("Control TLS pending data exceeded limit")
 
-    def reserve_input(self, size: int) -> None:
+    def check(self, extra: int = 0) -> None:
         with self.lock:
-            if size < 0 or self.fed + size > max(1, self.maximum // 2):
+            self._check(extra)
+
+    def _can_accept_frame(
+        self, frame_size: int, *, queued: int | None = None, outbound: int = 0
+    ) -> bool:
+        pending_queued = self.queued if queued is None else queued
+        if frame_size < 0 or pending_queued < 0 or outbound < 0:
+            return False
+        return (
+            self._non_frame_bytes() + 2 * pending_queued + 3 * frame_size + outbound
+            <= self.maximum
+        )
+
+    def can_accept_frame(
+        self, frame_size: int, *, queued: int | None = None, outbound: int = 0
+    ) -> bool:
+        """Reserve-before-copy check shared by fragment extension and coalescing."""
+        with self.lock:
+            return self._can_accept_frame(frame_size, queued=queued, outbound=outbound)
+
+    def extend_fragment(
+        self, buffer: bytearray, data: bytes | bytearray, *, outbound: int = 0
+    ) -> bool:
+        """Admit, copy and charge one fragment under a single lock hold."""
+        with self.lock:
+            if not self._can_accept_frame(len(buffer) + len(data), outbound=outbound):
+                return False
+            buffer.extend(data)
+            self.fragment = len(buffer)
+            return True
+
+    def coalesce_frame(
+        self, pending: bytes, buffer: bytearray, *, outbound: int = 0
+    ) -> bytes | None:
+        """Admit, copy and charge one coalesced frame under a single lock hold."""
+        with self.lock:
+            if not self._can_accept_frame(
+                len(buffer), queued=len(pending), outbound=outbound
+            ):
+                return None
+            combined = pending + bytes(buffer)
+            self.queued = len(combined)
+            self.fragment = 0
+            return combined
+
+    def set_fragment(self, size: int) -> None:
+        with self.lock:
+            self.fragment = max(0, size)
+
+    def commit_queued(self, size: int) -> None:
+        with self.lock:
+            self.queued = max(0, size)
+            self.fragment = 0
+
+    def release_queued(self, size: int) -> None:
+        with self.lock:
+            self.queued = max(0, self.queued - max(0, size))
+
+    def clear_carrier_buffers(self) -> None:
+        """Release only event-loop carrier buffers; keep worker/TLS owners."""
+        with self.lock:
+            self.queued = 0
+            self.fragment = 0
+
+    def set_adapter(self, size: int) -> None:
+        with self.lock:
+            self.adapter = max(0, size)
+
+    def set_worker(self, size: int) -> None:
+        with self.lock:
+            self.worker = max(0, size)
+
+    def reserve_worker(self, size: int, *, outbound: int = 0) -> None:
+        with self.lock:
+            if (
+                size < 0
+                or outbound < 0
+                or self._non_frame_bytes(worker=size)
+                + 2 * self.queued
+                + self.fragment
+                + outbound
+                > self.maximum
+            ):
+                raise ValueError("Control TLS worker buffer exceeded limit")
+            self.worker = size
+
+    def reserve_input(self, size: int, *, outbound: int = 0) -> None:
+        with self.lock:
+            if size < 0 or outbound < 0 or self.fed + size > max(1, self.maximum // 2):
                 raise ValueError("Control TLS input exceeded limit")
-            self.check(size)
+            self._check(size + outbound)
             self.fed += size
 
-    def update_pending(self, size: int) -> None:
+    def update_pending(
+        self, size: int, *, worker: int | None = None, outbound: int = 0
+    ) -> None:
+        """Replace TLS pending and worker owners after checking the full ledger.
+
+        ``outbound`` is the transport write-buffer size, sampled by the caller
+        on the event-loop thread. Nothing changes when validation fails.
+        """
         with self.lock:
-            if size < 0 or self.fed + size > self.maximum:
+            next_worker = self.worker if worker is None else worker
+            if (
+                size < 0
+                or next_worker < 0
+                or outbound < 0
+                or self._non_frame_bytes(pending=size, worker=next_worker)
+                + 2 * self.queued
+                + self.fragment
+                + outbound
+                > self.maximum
+            ):
                 raise ValueError("Control TLS pending data exceeded limit")
+            self.worker = next_worker
             self.pending = size
 
 
 class TLSStream:
     """One in-flight operation, on the carrier's existing bounded crypto pool.
 
-    Credits are not cleared by cancellation: the actual worker still owns its
-    inputs and lease. The closed carrier is discarded only after that owner
-    ends. Outgoing BIO data drains before any new input or application write.
+    Waiter cancellation or disconnect closes the carrier while the running
+    worker retains its lease, capacity slot, adapter input, and worker chunk
+    credits until the worker thread actually exits. Outgoing BIO data drains
+    before any new input or application write.
     """
 
     def __init__(self, carrier: PairingProtocol, connection: SSL.Connection) -> None:
@@ -88,6 +211,9 @@ class TLSStream:
             # Leave headroom for the encrypted WebSocket frame and the
             # transport's own write-buffer copy.
             limit = max(1, carrier.frame_limit // 2)
+            # The transport is event-loop only; sample it before the worker runs.
+            outbound = carrier._control_outbound_bytes()
+            carrier.credits.reserve_worker(limit, outbound=outbound)
 
             def step() -> tuple[Any, str | None, bytes | None]:
                 value: Any = None
@@ -103,10 +229,16 @@ class TLSStream:
                     chunk = connection.bio_read(limit)
                 except SSL.WantReadError:
                     chunk = None
-                carrier.update_control_tls_pending(connection.pending())
+                carrier.update_control_tls_pending(
+                    connection.pending(),
+                    worker=len(chunk) if chunk is not None else 0,
+                    outbound=outbound,
+                )
                 return value, need, chunk
 
             value, need, chunk = await carrier.responder._run(carrier.lease, step)
+            # Event-loop side: catches outbound growth (a Pong) during step().
+            carrier.credits.check(carrier._control_outbound_bytes())
             if first:
                 result, wants = value, need
                 first = False
@@ -114,6 +246,7 @@ class TLSStream:
                 drained = True
                 await carrier.send(chunk)
                 del chunk
+                carrier.credits.set_worker(0)
                 continue
             if wants is None:
                 return result
@@ -131,17 +264,19 @@ class TLSStream:
         if not self._input:
             self._input = await carrier.receive()
             self._offset = 0
-            carrier.credits.adapter = len(self._input)
+            carrier.credits.set_adapter(len(self._input))
             # Charge the whole delivery before any of it reaches TLS.
             carrier.reserve_control_tls_input(len(self._input))
         # A view, not a slice: the ledger has no owner for another copy.
-        part = memoryview(self._input)[self._offset : self._offset + CHUNK]
+        limit = min(CHUNK, len(self._input) - self._offset)
+        part = memoryview(self._input)[self._offset : self._offset + limit]
         written = await carrier.responder._run(
             carrier.lease, lambda: self.connection.bio_write(part)
         )
-        if not isinstance(written, int) or not 0 < written <= len(part):
+        del part
+        if not isinstance(written, int) or not 0 < written <= limit:
             raise ValueError("TLS input made no progress")
         self._offset += written
         if self._offset == len(self._input):
             self._input = b""  # Drop the adapter owner before another read.
-            carrier.credits.adapter = 0
+            carrier.credits.set_adapter(0)

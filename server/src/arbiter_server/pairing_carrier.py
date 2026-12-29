@@ -23,6 +23,17 @@ CONTROL_PATH = "/api/v1/native/control"
 _TARGET = re.compile(re.escape(PAIRING_PATH) + r"([A-Za-z0-9_-]{22})/pair\Z")
 
 
+def _projected_wire_size(event: events.Event) -> int:
+    """Server-side (unmasked) wsproto frame size, before building the frame."""
+    if isinstance(event, events.BytesMessage):
+        size = len(event.data)
+    elif isinstance(event, events.Pong):
+        size = len(event.payload)
+    else:
+        return 0
+    return size + (2 if size < 126 else 4 if size < 65536 else 10)
+
+
 class PairingChannel:
     def __init__(self, carrier: PairingProtocol, session: PairingSession) -> None:
         self._carrier = carrier
@@ -156,6 +167,7 @@ class PairingProtocol(asyncio.Protocol):
         self.buffer.clear()
         if not self.queue.empty():
             self.queue.get_nowait()
+        self.credits.clear_carrier_buffers()
         self.writable.set()
         if self.transport is not None:
             self.transport.abort()
@@ -220,35 +232,33 @@ class PairingProtocol(asyncio.Protocol):
             ) > self.frame_limit:
                 self.abort()
                 return
-            frame_size = len(self.buffer) + len(event.data)
             if self.control:
-                if (
-                    self.credits.fed
-                    + self.credits.pending
-                    + 2 * self.credits.queued
-                    + 3 * frame_size
-                    > self.limits.max_buffered_bytes
+                if not self.credits.extend_fragment(
+                    self.buffer, event.data, outbound=self._control_outbound_bytes()
                 ):
                     self.abort()
                     return
-            self.buffer.extend(event.data)
+            else:
+                self.buffer.extend(event.data)
             if event.message_finished:
                 pending = self.queue.get_nowait() if not self.queue.empty() else b""
-                pending_size = len(pending)
-                frame_size = len(self.buffer)
-                projected_live = 2 * pending_size + 3 * frame_size
-                if (
-                    projected_live + self.credits.fed + self.credits.pending
-                    > self.limits.max_buffered_bytes
+                # pending + buffer + bytes(buffer) + pending+buffer remain
+                # live during coalescing alongside TLS, adapter, worker, and
+                # outbound write-buffer bytes; reserve before copying.
+                combined: bytes | None
+                if self.control:
+                    combined = self.credits.coalesce_frame(
+                        pending, self.buffer, outbound=self._control_outbound_bytes()
+                    )
+                elif self.credits.can_accept_frame(
+                    len(self.buffer), queued=len(pending)
                 ):
-                    # pending + buffer + bytes(buffer) + pending+buffer remain
-                    # live during coalescing. TLS-owned input is charged
-                    # separately before allocating the concatenation.
+                    combined = pending + bytes(self.buffer)
+                else:
+                    combined = None
+                if combined is None:
                     self.abort()
                     return
-                combined = pending + bytes(self.buffer)
-                if self.control:
-                    self.credits.queued = len(combined)
                 self.queue.put_nowait(combined)
                 self.buffer.clear()
                 assert self.transport is not None
@@ -272,6 +282,11 @@ class PairingProtocol(asyncio.Protocol):
     def _write(self, event: events.Event) -> None:
         if self.closed or self.transport is None:
             raise ValueError("Pairing carrier is closed")
+        if self.control:
+            # Reserve the wire object and the transport's copy before building it.
+            self.credits.check(
+                self._control_outbound_bytes() + 2 * _projected_wire_size(event)
+            )
         wire = self.conn.send(event)
         if (
             self.sent + len(wire) > self.limits.max_handshake_bytes
@@ -279,8 +294,13 @@ class PairingProtocol(asyncio.Protocol):
             > self.limits.max_buffered_bytes
         ):
             raise ValueError("Pairing carrier byte limit exceeded")
+        if self.control:
+            self.credits.check(self._control_outbound_bytes() + 2 * len(wire))
         self.sent += len(wire)
         self.transport.write(wire)
+        del wire
+        if self.control:
+            self.credits.check(self._control_outbound_bytes())
 
     async def receive(self) -> bytes:
         if self.closed or self.transport is None:
@@ -305,7 +325,7 @@ class PairingProtocol(asyncio.Protocol):
         else:
             result = await self.queue.get()
         if self.control:
-            self.credits.queued -= len(result)
+            self.credits.release_queued(len(result))
         if not self.control:
             self.transport.resume_reading()
         return result
@@ -336,13 +356,20 @@ class PairingProtocol(asyncio.Protocol):
     def _control_tls_budget(self) -> int:
         return max(1, self.limits.max_buffered_bytes // 2)
 
+    def _control_outbound_bytes(self) -> int:
+        if not self.control or self.transport is None:
+            return 0
+        return max(0, self.transport.get_write_buffer_size())
+
     def reserve_control_tls_input(self, size: int) -> None:
         if not self.control:
             raise ValueError("Control TLS input exceeded limit")
-        self.credits.reserve_input(size)
+        self.credits.reserve_input(size, outbound=self._control_outbound_bytes())
 
-    def update_control_tls_pending(self, size: int) -> None:
-        self.credits.update_pending(size)
+    def update_control_tls_pending(
+        self, size: int, *, worker: int | None = None, outbound: int = 0
+    ) -> None:
+        self.credits.update_pending(size, worker=worker, outbound=outbound)
 
     async def _exchange(self, selector: str | None) -> None:
         assert self.lease is not None
