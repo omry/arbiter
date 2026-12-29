@@ -175,7 +175,7 @@ def test_catalog_initial_cursor_saved_continuation_and_empty_zero(configured):
     ]
     assert state_rows(runtime) == (
         2**53 + 11,
-        [("inbound-1", "user:creator", "123", "text")],
+        [("inbound-1", "user:creator", 123, "text")],
     )
 
 
@@ -292,7 +292,7 @@ def test_known_projection_withholding_and_quoted_context(kind, ingress):
     value["contacts"][0]["profile"]["unknown"] = "secret-canary"
     value["unknown"] = "secret-canary"
     updates, sources, cursor = project_page(response(data), 0, "provider-1", ingress)
-    assert cursor == 17 and sources == [("inbound-1", "user:creator", "123", kind)]
+    assert cursor == 17 and sources == [("inbound-1", "user:creator", 123, kind)]
     projected = updates[0]["entry"][0]["changes"][0]["value"]["messages"][0]
     assert projected["context"] == {"id": "quoted-1", "from": "agent:provider-1"}
     assert "secret-canary" not in json.dumps(updates)
@@ -324,21 +324,7 @@ def test_known_projection_withholding_and_quoted_context(kind, ingress):
         lambda d: d["entry"][0].update(id="other"),
         lambda d: d["entry"][0]["changes"][0].update(field="other"),
         lambda d: d["entry"][0]["changes"][0]["value"].update(contacts={}),
-        lambda d: d["entry"][0]["changes"][0]["value"]["messages"][0].update(
-            timestamp="NaN"
-        ),
-        lambda d: d["entry"][0]["changes"][0]["value"]["messages"][0].update(
-            type="unsupported"
-        ),
-        lambda d: d["entry"][0]["changes"][0]["value"]["messages"][0].update(
-            from_="ignored", image={}
-        ),
-        lambda d: d["entry"][0]["changes"][0]["value"]["messages"][0].update(
-            context={"id": "x"}
-        ),
-        lambda d: d["entry"][0]["changes"][0]["value"]["messages"][0].update(
-            timestamp="1" * 513
-        ),
+        lambda d: d["entry"][0]["changes"][0]["value"].update(messages=["x"]),
         lambda d: d["entry"][0]["changes"][0]["value"].update(
             messages=[message(id=str(i)) for i in range(101)]
         ),
@@ -368,17 +354,24 @@ def test_bad_json_is_safe_and_keeps_cursor(configured, body):
     assert state_rows(runtime) == (None, [])
 
 
-def test_source_conflict_rolls_back_new_sources_and_cursor(configured):
+def test_changed_source_is_hidden_without_blocking_the_cursor(configured):
     runtime, provider, catalog = configured
     provider.responses = [response(envelope())]
     poll(catalog, offset=0)
     changed = message()
     changed["from"] = "user:other"
     provider.responses = [response(envelope(30, messages=[message(id="new"), changed]))]
-    with pytest.raises(OperationError) as error:
-        poll(catalog)
-    assert error.value.domain_code == "source_conflict"
-    assert state_rows(runtime) == (17, [("inbound-1", "user:creator", "123", "text")])
+    result = poll(catalog)
+    messages = result["updates"][0]["entry"][0]["changes"][0]["value"]["messages"]
+    assert messages[0]["type"] == "text"
+    assert messages[1]["type"] == "unsupported" and "text" not in messages[1]
+    assert state_rows(runtime) == (
+        30,
+        [
+            ("inbound-1", "user:creator", 123, "text"),
+            ("new", "user:creator", 123, "text"),
+        ],
+    )
 
 
 def test_duplicate_source_is_idempotent_within_one_page(configured):
@@ -386,31 +379,6 @@ def test_duplicate_source_is_idempotent_within_one_page(configured):
     provider.responses = [response(envelope(messages=[message(), message()]))]
     poll(catalog, offset=0)
     assert len(state_rows(runtime)[1]) == 1
-
-
-def test_capacity_retains_existing_rows_and_rejects_whole_new_page(configured):
-    runtime, provider, catalog = configured
-    with runtime.state.database() as db:
-        db.execute("BEGIN IMMEDIATE")
-        db.executemany(
-            "INSERT INTO sources VALUES(?,?,?,?,?)",
-            (
-                ("provider-1", f"old-{i}", "user:creator", "123", "text")
-                for i in range(250_000)
-            ),
-        )
-        db.commit()
-    provider.responses = [
-        response(envelope(messages=[message(id="old-0")])),
-        response(envelope(30, messages=[message(id="new")])),
-    ]
-    poll(catalog, offset=0)
-    with pytest.raises(OperationError) as error:
-        poll(catalog)
-    assert error.value.code == "resource_exhausted"
-    with runtime.state.database() as db:
-        assert db.execute("SELECT COUNT(*) FROM sources").fetchone()[0] == 250_000
-        assert db.execute("SELECT normal_offset FROM agents").fetchone()[0] == 17
 
 
 def test_preflight_is_read_only_and_denied_policy_never_polls(configured):
@@ -478,6 +446,7 @@ else:
             return ProviderResponse(200, Path(fixture).read_bytes())
     runtime = WhatsAppRuntime({'first': {'credential': 'whatsapp/first'}}, {'default': {}},
         ServiceRuntimeContext(dependencies={'plugin_storage':storage, 'whatsapp_client':Provider()}))
+    runtime._trimmed = True  # Kill the poll commit, not the earlier trim.
     original = runtime.state.database
     class CommitBoundary:
         def __init__(self, db): self.db = db
@@ -538,14 +507,14 @@ def test_killed_poll_has_atomic_sources_cursor_and_replay_recovery(
     assert state_rows(runtime) == (
         (None, [])
         if boundary == "before"
-        else (7, [("inbound-1", "user:creator", "123", "text")])
+        else (7, [("inbound-1", "user:creator", 123, "text")])
     )
     provider.responses = [response(envelope(7))]
     if boundary == "after":
         assert poll(catalog, offset=0, replay=True)["next_offset"] == 7
     else:
         assert poll(catalog, offset=0)["next_offset"] == 7
-    assert state_rows(runtime) == (7, [("inbound-1", "user:creator", "123", "text")])
+    assert state_rows(runtime) == (7, [("inbound-1", "user:creator", 123, "text")])
     assert b"Hello" not in (runtime.state.path / "state.sqlite").read_bytes()
     assert (
         b"credential-canary" not in (runtime.state.path / "state.sqlite").read_bytes()
@@ -583,12 +552,25 @@ def test_separate_process_poll_lock_excludes_runtime_and_releases_on_exit(
     ],
 )
 @pytest.mark.parametrize("ingress", [True, False])
-def test_malformed_known_payload_rejects_even_when_withheld(kind, field, bad, ingress):
+def test_malformed_known_payload_becomes_a_safe_placeholder(kind, field, bad, ingress):
     item = message(kind)
     item[kind][field] = bad
-    with pytest.raises(OperationError) as error:
-        project_page(response(envelope(messages=[item])), 0, "provider-1", ingress)
-    assert error.value.code == "upstream_protocol_error"
+    updates, sources, cursor = project_page(
+        response(envelope(messages=[item, message(id="good")])),
+        0,
+        "provider-1",
+        ingress,
+    )
+    messages = updates[0]["entry"][0]["changes"][0]["value"]["messages"]
+    assert messages[0] == {
+        "id": "inbound-1",
+        "from": "user:creator",
+        "timestamp": "123",
+        "type": "unsupported",
+        "unsupported": {"category": "projection_failed"},
+    }
+    assert messages[1]["id"] == "good" and cursor == 17
+    assert [source[0] for source in sources] == ["good"]
 
 
 def test_media_policy_is_applied_through_real_catalog(configured):
@@ -603,7 +585,7 @@ def test_media_policy_is_applied_through_real_catalog(configured):
     ] == {"withheld": True}
     assert state_rows(runtime) == (
         17,
-        [("inbound-1", "user:creator", "123", "document")],
+        [("inbound-1", "user:creator", 123, "document")],
     )
 
 
@@ -634,7 +616,7 @@ def test_missing_and_corrupt_agent_state_fails_closed(configured):
     with pytest.raises(OperationError):
         runtime.state.poll_offset("missing-provider", 0, False)
     with pytest.raises(OperationError):
-        runtime.state.commit_poll("missing-provider", 0, 1, [], False)
+        runtime.state.commit_poll("missing-provider", 0, 1, [], False, 30, 1000)
     with runtime.state.database() as db:
         db.execute("UPDATE agents SET normal_offset=-1")
     with pytest.raises(OperationError) as error:

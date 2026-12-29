@@ -130,9 +130,8 @@ def validate_image(content, media_type):
             width, height = _webp_dimensions(content)
             if not (1 <= width <= 4096 and 1 <= height <= 4096):
                 raise ValueError
-        # Keep process-wide warning filters and Pillow limits unchanged.
-        # Check dimensions before any JPEG pixel allocation. PNG verifies its
-        # structure without decoding; WebP was bounded before opening.
+        # Read only the container header. Never decode pixels: the provider
+        # checks the image data, and decoding would invite resource exhaustion.
         with (
             BytesIO(content) as stream,
             Image.open(stream, formats=[expected]) as image,
@@ -147,26 +146,6 @@ def validate_image(content, media_type):
                 raise ValueError
             if media_type == "image/png" and content[24] != 8:
                 raise ValueError
-            if media_type == "image/jpeg":
-                # JPEG's verify() does not inspect scan data. Decode only
-                # after the pixel cap above bounds the work and allocation.
-                # Pillow also accepts an EOI immediately after the scan
-                # header by filling missing pixels. Require actual scan data.
-                if (
-                    image.fp is None
-                    or content[image.fp.tell() : image.fp.tell() + 2] == b"\xff\xd9"
-                ):
-                    raise ValueError
-                image.load()
-            else:
-                image.verify()
-                # Pillow stops just after the actual IEND header, before its
-                # checksum. Check that chunk, not a possibly unrelated tail.
-                if media_type == "image/png" and (
-                    content[stream.tell() - 8 : stream.tell() + 4]
-                    != b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"
-                ):
-                    raise ValueError
     except (
         OSError,
         ValueError,

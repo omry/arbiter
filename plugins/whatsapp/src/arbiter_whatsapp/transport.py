@@ -13,12 +13,51 @@ from urllib.parse import unquote_to_bytes, urlencode
 from arbiter_server.errors import OperationError, Replay, Transient
 
 
+# Fixed public guidance. Never include provider text or identities.
+_GUIDANCE = {
+    "unknown_reply_source": (
+        "This message cannot be answered. It was never received, had an "
+        "unsupported type, is older than history_days, or came from a "
+        "different participant."
+    ),
+    "cursor_unverified": (
+        "The first poll at this offset was empty, so the offset is unverified. "
+        "Retry the same offset, or start from offset 0."
+    ),
+    "storage_exhausted": (
+        "WhatsApp history storage is full. Shorten history_days for the "
+        "accounts with the most history, restart and poll again. If the disk "
+        "is full, free space first."
+    ),
+    "account_busy": (
+        "The running server or another command is using this account. Stop the "
+        "server or pause polling, then retry."
+    ),
+    "credential_rejected": (
+        "WhatsApp rejected this account's credential. The operator must replace it."
+    ),
+    "media_unavailable": (
+        "WhatsApp has no such media for this account, or it rejected the "
+        "credential. Run config check --live to tell them apart."
+    ),
+    "account_not_enrolled": (
+        "This WhatsApp account is not enrolled. The operator must enroll it."
+    ),
+    "private_state_busy": "Private WhatsApp state is busy. Retry shortly.",
+    "page_too_large": "One WhatsApp update is too large to receive safely.",
+    "recovery_required": (
+        "Private WhatsApp state needs operator recovery. It is missing, "
+        "inconsistent or from an unsupported version."
+    ),
+}
+
+
 def failure(
     code: str, domain: str, *, transient: Transient = "no", replay: Replay = "safe"
 ) -> OperationError:
     return OperationError(
         code,
-        "WhatsApp operation could not complete safely.",
+        _GUIDANCE.get(domain, "WhatsApp operation could not complete safely."),
         plugin="whatsapp",
         domain_code=domain,
         transient=transient,
@@ -99,7 +138,7 @@ class MediaUpload:
         prefix = (
             f'--{boundary}\r\nContent-Disposition: form-data; name="messaging_product"\r\n\r\nwhatsapp\r\n'
             f'--{boundary}\r\nContent-Disposition: form-data; name="type"\r\n\r\n{self.content_type}\r\n'
-            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="upload"\r\n'
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="upload.bin"\r\n'
             f"Content-Type: {self.content_type}\r\n\r\n"
         ).encode("ascii")
         return (

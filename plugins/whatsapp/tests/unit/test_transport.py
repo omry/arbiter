@@ -458,7 +458,7 @@ def test_upload_transport_failure_keeps_submission_boundary_and_closes(stage):
             assert headers["Content-Type"].startswith("multipart/form-data; boundary=")
             data = b"".join(body)
             assert len(data) == int(headers["Content-Length"])
-            assert b'filename="upload"' in data and b"payload" in data
+            assert b'filename="upload.bin"' in data and b"payload" in data
             if stage == "request":
                 raise OSError("private-canary")
 

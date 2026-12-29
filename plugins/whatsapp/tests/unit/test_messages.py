@@ -27,7 +27,13 @@ def success(participant="user:creator", message_id="wamid.sent"):
 
 def observe(runtime):
     runtime.state.commit_poll(
-        "provider-1", 0, 1, [("inbound-1", "user:creator", "123", "text")], False
+        "provider-1",
+        0,
+        1,
+        [("inbound-1", "user:creator", 123, "text")],
+        False,
+        30,
+        1000,
     )
 
 
@@ -180,16 +186,6 @@ def test_uncertain_response_is_durable_and_never_resent(configured, response):
     [
         pytest.param(
             ProviderResponse(
-                400,
-                b'{"error":{"code":100,"message":"credential-canary"}}',
-            ),
-            "upstream_auth_failed",
-            "credential_rejected",
-            "no",
-            id="invalid-token",
-        ),
-        pytest.param(
-            ProviderResponse(
                 403,
                 b'{"error":{"code":131005,"message":"creator-canary"}}',
             ),
@@ -209,16 +205,6 @@ def test_uncertain_response_is_durable_and_never_resent(configured, response):
             id="ordinary-invalid-message",
         ),
         pytest.param(
-            ProviderResponse(
-                401,
-                b'{"error":{"code":190,"message":"authorization-canary"}}',
-            ),
-            "upstream_auth_failed",
-            "credential_rejected",
-            "no",
-            id="malformed-authorization",
-        ),
-        pytest.param(
             ProviderResponse(400, b'{"error":'),
             "upstream_rejected",
             "message_refused",
@@ -234,23 +220,6 @@ def test_uncertain_response_is_durable_and_never_resent(configured, response):
             "message_refused",
             "no",
             id="non-integer-code",
-        ),
-        pytest.param(
-            ProviderResponse(429, b'{"error":{"message":"rate-canary"}}'),
-            "rate_limited",
-            "provider_rate_limited",
-            "no",
-            id="rate-limited",
-        ),
-        pytest.param(
-            ProviderResponse(
-                503,
-                b'{"error":{"code":131016,"message":"maintenance-canary"}}',
-            ),
-            "upstream_unavailable",
-            "message_refused",
-            "yes",
-            id="documented-temporary-refusal",
         ),
     ],
 )
@@ -268,11 +237,90 @@ def test_definitive_refusal_is_classified_and_replayed_without_submission(
     assert first.value.code == expected_code
     assert first.value.domain_code == expected_domain
     assert first.value.transient == expected_transient
-    assert first.value.message == "WhatsApp operation could not complete safely."
     assert "canary" not in json.dumps(first.value.to_dict())
     assert len(provider.calls) == 1
     with runtime.state.database() as db:
         assert db.execute("SELECT state FROM replies").fetchone() == ("refused",)
+
+
+@pytest.mark.parametrize(
+    "response,expected_code,expected_domain,expected_transient",
+    [
+        pytest.param(
+            ProviderResponse(
+                400,
+                b'{"error":{"code":100,"message":"credential-canary"}}',
+            ),
+            "upstream_auth_failed",
+            "credential_rejected",
+            "no",
+            id="invalid-token",
+        ),
+        pytest.param(
+            ProviderResponse(
+                401,
+                b'{"error":{"code":190,"message":"authorization-canary"}}',
+            ),
+            "upstream_auth_failed",
+            "credential_rejected",
+            "no",
+            id="malformed-authorization",
+        ),
+        pytest.param(
+            ProviderResponse(429, b'{"error":{"message":"rate-canary"}}'),
+            "rate_limited",
+            "provider_rate_limited",
+            "yes",
+            id="rate-limited",
+        ),
+        pytest.param(
+            ProviderResponse(
+                503,
+                b'{"error":{"code":131016,"message":"maintenance-canary"}}',
+            ),
+            "upstream_unavailable",
+            "message_refused",
+            "yes",
+            id="documented-temporary-refusal",
+        ),
+    ],
+)
+def test_documented_not_sent_response_can_be_answered_later(
+    configured, response, expected_code, expected_domain, expected_transient
+):
+    runtime, provider, catalog = configured
+    observe(runtime)
+    provider.responses = [response, success()]
+    with pytest.raises(OperationError) as error:
+        invoke(catalog)
+    assert error.value.code == expected_code
+    assert error.value.domain_code == expected_domain
+    assert error.value.transient == expected_transient
+    assert error.value.replay == "safe"
+    assert "canary" not in json.dumps(error.value.to_dict())
+    with runtime.state.database() as db:
+        assert db.execute("SELECT COUNT(*) FROM replies").fetchone() == (0,)
+    assert invoke(catalog)["delivery"] == "accepted"
+    assert invoke(catalog)["idempotency_replayed"] is True
+    assert len(provider.calls) == 2
+
+
+def test_failed_release_keeps_the_reservation_protective(configured, monkeypatch):
+    runtime, provider, catalog = configured
+    observe(runtime)
+    provider.responses = [ProviderResponse(429)]
+
+    def broken(*args):
+        raise OperationError("plugin_error", "synthetic")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.state, "finish_reply", broken)
+        with pytest.raises(OperationError) as error:
+            invoke(catalog)
+    assert error.value.domain_code == "reply_result_not_recorded"
+    assert error.value.replay == "unsafe"
+    assert invoke(catalog)["delivery"] == "unknown"
+    assert len(provider.calls) == 1
 
 
 def test_non_submission_releases_new_reservation(configured, monkeypatch):
