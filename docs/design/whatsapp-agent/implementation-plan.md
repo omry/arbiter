@@ -1,7 +1,7 @@
 ---
 plan_key: whatsapp-account-plugin
 slice_convention: hierarchical-v1
-slice_inventory: {"executable": false, "path": "slices.json", "sha256": "8b5985ad5c0b94250cfd4a69e97cd930c6f01410bab4db28e64f69d93ef03fd7"}
+slice_inventory: {"executable": false, "path": "slices.json", "sha256": "05a4700bfede8c577f956077da66981dda7d34f271a756e8301dcc3608cdcb7f"}
 ---
 
 # WhatsApp plugin engineering and delivery plan
@@ -177,7 +177,7 @@ The owner-approved deferrals remain only extra rate/burst control and extra hist
 
 ## Estimates and implementation admission
 
-Incremental final-delivered content totals: **2,660–3,930 production lines** and **3,560–5,260 test lines**. Units are nonblank physical lines, excluding comment-only lines and counting docstrings/multiline statements physically. Production includes shipped runtime configuration, Markdown instructions and packaging; tests include test-only fixtures/helpers/configuration and integration drivers. Exclude these development design documents, static fixture data, images, generated output, lockfiles, dependencies and disposable probes. These are not fixed-base added-plus-removed churn and are not time estimates.
+Incremental final-delivered content totals: **2,660–3,930 production lines** and **3,561–5,261 test lines**. Units are nonblank physical lines, excluding comment-only lines and counting docstrings/multiline statements physically. Production includes shipped runtime configuration, Markdown instructions and packaging; tests include test-only fixtures/helpers/configuration and integration drivers. Exclude these development design documents, static fixture data, images, generated output, lockfiles, dependencies and disposable probes. These are not fixed-base added-plus-removed churn and are not time estimates.
 
 The inventory carries each slice's separate ranges. Source inspection, concrete adapters, platform protection/fault work and complete documentation informed them. The main uncertainties are provider-source validation, platform-specific protection tests and independent detailed review; adjust affected estimates with actual evidence without erasing parent acceptance or counting shared code twice. No project line cap or automatic split mechanism is invented.
 

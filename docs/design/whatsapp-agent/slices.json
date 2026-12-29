@@ -23,7 +23,8 @@
           "plugins/whatsapp/tests/unit/test_credentials.py",
           "plugins/whatsapp/tests/unit/test_transport.py",
           "website/docs/plugins/whatsapp/configure.md",
-          ".github/workflows/ci.yml"
+          ".github/workflows/ci.yml",
+          "server/src/arbiter_server/config.py"
         ],
         "dependencies": [],
         "acceptance": [
@@ -184,7 +185,8 @@
         ],
         "dependencies": [
           "whatsapp-account-plugin/1",
-          "whatsapp-account-plugin/3"
+          "whatsapp-account-plugin/3",
+          "whatsapp-account-plugin/8"
         ],
         "acceptance": [
           "Race HTTP open_once, plugin read and cleanup in separate processes; exactly one consumer obtains bytes and no unsafe payload path escapes.",
@@ -201,6 +203,38 @@
         "tests": [
           400,
           600
+        ]
+      }
+    },
+    {
+      "id": "whatsapp-account-plugin/8",
+      "parent": null,
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[whatsapp-account-plugin/8] Install Pillow in shared test environments",
+        "responsibility": "Add the existing Pillow version requirement to the shared Nox test environments before final WhatsApp integration acceptance. Own this test-only dependency allocation; retain the optional WhatsApp package runtime dependency and all current test session targets. Do not change provider behavior, artifact handling, CI permissions or runtime dependencies of other packages.",
+        "paths": [
+          "noxfile.py"
+        ],
+        "dependencies": [
+          "whatsapp-account-plugin/1",
+          "whatsapp-account-plugin/3"
+        ],
+        "acceptance": [
+          "Shared Nox test and compatibility environments install Pillow>=12,<14; preserve every existing dependency and session target.",
+          "The optional WhatsApp package keeps its own Pillow runtime requirement. Complete final WhatsApp test and installed-package acceptance only after this slice is qualified."
+        ]
+      },
+      "display": {
+        "summary": "Install Pillow in shared test environments",
+        "production": [
+          0,
+          0
+        ],
+        "tests": [
+          1,
+          1
         ]
       }
     },
