@@ -1,4 +1,4 @@
-# Receive updates and replay
+# WhatsApp behavior and recovery
 
 Use `whatsapp:receive_updates` to poll and `whatsapp:send_message` to reply
 with text or uploaded media. See [configuration](configure.md) for enrollment,
@@ -46,17 +46,33 @@ hidden cursor reset or guaranteed initial new-traffic-only mode.
 ## Empty responses and failures
 
 A provider `204` produces an empty `updates` list and retains the requested
-offset, including initial zero. Status-only pages are valid. Status receipts do
+offset, including initial zero. If the first poll uses a nonzero offset and the
+response is empty, the call returns `validation_error/cursor_unverified` and saves
+no cursor. Retry the same offset or start from zero. Status-only pages are valid. Status receipts do
 not create replyable inbound sources.
 
-A provider `409` returns `conflict` with `poll_replaced`. The plugin does not
-retry that poll inside the operation. Malformed JSON, invalid typed payloads,
-unsupported message types, inconsistent source identities or a different provider
-account fail without advancing continuation. A concurrent process that holds
-the account poll lock causes a bounded conflict. Polling, enrollment and
+A provider `409` returns `conflict` with `poll_replaced`. Stop competing
+pollers, confirm that only one owner remains and resume from the saved cursor.
+The plugin does not retry that poll inside the operation. Malformed JSON, a
+malformed envelope or a different provider account fails without advancing
+continuation.
+
+One unreadable record does not block the page. An unsupported or malformed
+message is returned as a placeholder with `"type": "unsupported"` and only the
+ID, sender and timestamp that are valid. A malformed status uses
+`"status": "unsupported"`. A malformed contact is omitted. A stored message that
+the provider returns again with a different sender, timestamp or type is also
+hidden this way, and its first version is kept. A message seen only as a
+placeholder cannot receive a keyed reply.
+
+If a page exceeds 4 MiB, the plugin requests the same offset with 25 entries and
+then with 1. One call makes at most three requests within 90 seconds. If one
+entry is still too large, the call returns `upstream_unavailable/page_too_large`
+and keeps the cursor. A concurrent process that holds the account poll lock
+causes `conflict/account_busy`. Polling, enrollment and
 credential replacement share that lock.
 
-Provider calls use bounded response reads and a checked 30-second request budget.
+Each provider request uses bounded response reads and a checked 30-second budget.
 OS DNS resolution can exceed the socket timeout; this API does not promise a
 hard resolver deadline. Errors use fixed safe messages and omit credentials,
 raw provider bodies and signed media URLs.
@@ -94,8 +110,8 @@ When `updates: true` and `media_ingress: false`, media messages remain visible
 with their identity, sender, timestamp and type. The typed media object becomes
 `{"withheld": true}`. It contains no usable media ID, caption, filename, MIME
 type, digest or URL. Text, contacts, receipts, reactions and quoted message
-context retain their documented projected fields. Malformed media remains an
-error even when ingress is denied.
+context retain their documented projected fields. Malformed media becomes an
+unsupported placeholder even when ingress is denied.
 
 Policies default to allow for omitted known fields. Removing an explicit deny
 restores that default on normal configuration activation or restart. Runtime
@@ -104,25 +120,31 @@ operation arguments cannot override policy.
 ## Durable state and capacity
 
 Only supported processes sharing the same private state root coordinate polling.
-Do not run independent active roots for one provider account. Sources are retained
-across restart and policy changes. Duplicate sources must keep the same account,
-message ID, participant, timestamp and type. A mismatch rolls back the whole page.
+Do not run independent active roots for one provider account. Received messages
+and replies are kept across restarts and policy changes for the account's
+[`history_days`](configure.md#choose-how-long-to-keep-history).
 
-The root admits at most 250,000 source rows and has a 256 MiB database page
-ceiling. These limits exclude rollback-journal and temporary-file headroom. At
-source capacity, already-observed sources can still be checked. A page needing a
-new source returns `resource_exhausted` without publishing its cursor. Storage
-failure preserves prior safety records. Never delete source history or reset the
-database while retaining an active binding; follow offline recovery and migration
-instructions in [configuration](configure.md).
+Each poll deletes up to 5,000 expired records. The first poll after a restart
+applies `history_days` to every configured account and can take longer. The
+plugin measures age from the newest provider timestamp it has received, limited
+to the current local time. The cutoff never moves back.
+
+All accounts share one database of at most 256 MiB. This excludes rollback-journal
+and temporary-file headroom. When it is full, a poll that must store a new message
+returns `resource_exhausted/storage_exhausted` and keeps its cursor. Shorten
+`history_days` for the accounts with the most history, restart the server and
+poll any account. If the disk is full, free space first. Never delete history or
+reset the database while retaining an active binding; follow offline recovery and
+migration instructions in [configuration](configure.md).
 
 
 ## Reply without duplicate submission
 
 Automation must pass the observed inbound message ID as `reply_to_message_id`
 and its exact sender as `participant_id`. The plugin records sources while
-polling, including explicit replay. An unknown source, another participant or
-an unobserved status receipt fails before submission. The optional quote
+polling, including explicit replay. A source that is unknown, unsupported, older
+than `history_days` or from another participant returns
+`validation_error/unknown_reply_source` before submission. The optional quote
 context does not establish a source.
 
 A keyed reply binds that source to the complete normalized outbound payload,
@@ -141,8 +163,14 @@ uses elapsed time or PID liveness as permission to resend.
 If transport proves that no HTTP request submission began, the plugin can
 remove the new reservation and return a safe-to-retry error. After possible
 submission, a connection loss, malformed success or ambiguous provider failure
-returns unknown and remains unknown on identical calls. A documented definitive
-refusal is retained and replayed as the same bounded error. Neither a timeout
+returns unknown and remains unknown on identical calls.
+
+Some provider errors prove that the message was not sent: a rate limit
+(`rate_limited`), a temporary refusal (`upstream_unavailable/message_refused`) and
+a rejected credential (`upstream_auth_failed`). The plugin removes the reservation
+for these. Repeat the identical call later, or after the operator replaces the
+credential. A refusal of the content or recipient (`upstream_rejected`) is
+retained and replayed as the same error. Neither a timeout
 nor replaying the inbound page clears a reply reservation.
 
 Acceptance followed by a storage failure returns `partial_failure` with known
@@ -201,9 +229,9 @@ upload automatically. A malformed or lost success response can leave an
 unreported provider media object. Upload does not change polling or keyed reply
 state. Artifact URLs, filenames and payloads are excluded from diagnostics.
 
-Local image checks bound the format, dimensions and decoded allocation.
-The provider still decides codec suitability, including JPEG entropy details
-that Pillow may tolerate. Local validation does not certify full codec conformance.
+Local image checks read only the header. They verify the format, color mode and
+dimensions and never decode pixels. The provider decides whether the image data
+is valid, so it can still reject a damaged image.
 
 ## Media download and deletion
 
@@ -211,7 +239,8 @@ Provider media expires 30 days after storage. Keep the media ID while you need
 it. The provider can give the same `upstream_rejected/media_unavailable` error
 for an unknown, expired, deleted or inaccessible ID. This error proves neither
 ownership nor deletion. Request a fresh copy from the sender or upload again
-when appropriate. Back off on `rate_limited`.
+when appropriate. The provider also uses this response for a rejected credential.
+Run `config check --live` to tell them apart. Back off on `rate_limited`.
 
 Metadata omits the provider URL. Its SHA-256 is hexadecimal. Incoming messages
 encode the same digest in Base64. Decode both before comparing them.
