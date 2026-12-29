@@ -27,10 +27,12 @@ or authorization tiers.
 
 ## Credentials
 
-Agents should never receive service credentials in this model. Credentials live
-in operator-owned account configuration and environment values. Service plugins
-use those credentials inside the server process after applying policy checks,
-then talk to the upstream service using its native protocol.
+Agents should never receive service credentials in this model. Operators manage
+credentials using each plugin's supported storage. For example, the
+[WhatsApp plugin](../plugins/whatsapp/configure.md) keeps tokens in private
+account bindings. Every reachable caller shares its account policies, cursor
+and reply history. Restrict server access and protect one-time artifact URLs
+as carefully as the data they retrieve.
 
 Account and policy discovery never exports raw deployment configuration.
 The server returns public account metadata and only the config fields selected
