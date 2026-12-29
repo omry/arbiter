@@ -342,7 +342,7 @@ class AccountAdministrator:
             0, timeout=0, end=self.clock() + 1500, maximum=300
         )
         if provider_id is None and forward_verify:
-            output("send one fresh creator-chat update before this replacement")
+            output("Send any new message to your agent in WhatsApp now.")
             poller.starts = 0
             end = self.clock() + 60
             while provider_id is None:
@@ -372,6 +372,7 @@ class AccountAdministrator:
                 break
             candidate = self._check_candidate(provider_id, candidate, previous)
         challenge = "Arbiter enrollment " + self.challenge_factory()
+        output("Send the next line to your agent in WhatsApp within 3 minutes:")
         output(challenge)
         poller.starts = 0
         end = self.clock() + 180

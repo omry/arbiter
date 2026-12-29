@@ -4634,6 +4634,26 @@ def test_optional_account_administration_keeps_existing_plugins_valid(tmp_path):
     assert error.value.domain_code == "administration_unsupported"
 
 
+def test_account_admin_explains_a_configuration_error(tmp_path, monkeypatch, capsys):
+    from arbiter_server import main as cli
+
+    class Plugin(SMTPServicePlugin):
+        def administer_account(self, **kwargs):
+            pytest.fail("administration with invalid configuration")
+
+    def compose(**kwargs):
+        raise ValueError("env file not found: .arbiter.env")
+
+    monkeypatch.setattr(cli, "discover_service_plugins", lambda names: [Plugin()])
+    monkeypatch.setattr(cli, "compose_config", compose)
+    code = main(
+        ["--config-dir", str(tmp_path), "config", "activate"]
+        + ["--plugin", "smtp", "--account", "primary", "--unenroll"]
+    )
+    assert code == 1
+    assert "env file not found: .arbiter.env" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("terminal", [True, False])
 @pytest.mark.parametrize("action", ["unenroll", "forward", "failed"])
 def test_account_admin_dispatches_operator_actions(
@@ -4670,7 +4690,13 @@ def test_account_admin_dispatches_operator_actions(
 
     edits: list[object] = []
     monkeypatch.setattr(cli, "discover_service_plugins", lambda names: [Plugin()])
-    monkeypatch.setattr(cli, "compose_config", lambda **kwargs: _app_config_with_smtp())
+    composed: list[dict] = []
+
+    def compose(**kwargs):
+        composed.append(kwargs)
+        return _app_config_with_smtp()
+
+    monkeypatch.setattr(cli, "compose_config", compose)
     monkeypatch.setattr(cli, "_service_runtime_context", lambda *args: None)
     monkeypatch.setattr(
         cli, "_run_config_activate_account", lambda **kwargs: edits.append(kwargs) or 0
@@ -4686,7 +4712,9 @@ def test_account_admin_dispatches_operator_actions(
     code = main(
         ["--config-dir", str(tmp_path), "config", "activate"]
         + ["--plugin", "smtp", "--account", "primary", *flags]
+        + ["arbiter.storage.plugin_data_dir=/data/plugins"]
     )
+    assert composed[0]["overrides"] == ["arbiter.storage.plugin_data_dir=/data/plugins"]
     captured = capsys.readouterr()
     assert "canary" not in captured.out + captured.err
     if action == "unenroll":

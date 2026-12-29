@@ -95,6 +95,7 @@ Choose the Arbiter service plugins for this deployment:
 ```bash
 reploy bundle options                    # show component-qualified options
 reploy bundle add application/imap,smtp  # IMAP receive + SMTP send support
+reploy bundle add application/whatsapp   # WhatsApp messages and media
 reploy bundle remove application/smtp    # remove SMTP if it is not needed
 reploy bundle list                       # show the current request overlay
 ```

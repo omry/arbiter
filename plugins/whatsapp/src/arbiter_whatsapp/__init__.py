@@ -100,7 +100,8 @@ class WhatsAppRuntime:
                 progress(name)
             try:
                 # Readiness never initializes an absent cursor or creates a challenge.
-                self.authorize("receive_updates", name)
+                # Policy limits agents, not this check: a failure here stops startup.
+                self.bindings.bound(account.credential)
                 with self.state.lock(reference_key(account.credential) + ".poll"):
                     with self.state.lock("root-binding"):
                         self.bindings.bound_identities()
