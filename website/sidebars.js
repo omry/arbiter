@@ -60,6 +60,17 @@ const sidebars = {
             'plugins/imap/reference',
           ],
         },
+        {
+          type: 'category',
+          label: 'WhatsApp',
+          link: {type: 'doc', id: 'plugins/whatsapp/index'},
+          items: [
+            'plugins/whatsapp/configure',
+            'plugins/whatsapp/integration',
+            'plugins/whatsapp/behavior',
+            'plugins/whatsapp/reference',
+          ],
+        },
       ],
     },
     {
