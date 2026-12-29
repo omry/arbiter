@@ -96,15 +96,6 @@ class CarrierCredits:
             self.fragment = 0
             return combined
 
-    def set_fragment(self, size: int) -> None:
-        with self.lock:
-            self.fragment = max(0, size)
-
-    def commit_queued(self, size: int) -> None:
-        with self.lock:
-            self.queued = max(0, size)
-            self.fragment = 0
-
     def release_queued(self, size: int) -> None:
         with self.lock:
             self.queued = max(0, self.queued - max(0, size))

@@ -13,14 +13,20 @@ from typing import Any, cast
 
 import pytest
 from starlette.applications import Starlette
+from starlette.responses import PlainTextResponse
+from starlette.routing import Route
 from wsproto import ConnectionType, WSConnection, events
 
 from arbiter_server.authority import initialize_authority
+from arbiter_server.enrollment import EnrollmentRequests
 from arbiter_server.limits import NativeTransportLimitsConfig as Limits
 from arbiter_server.pairing import PairingResponder, first_payload
 from arbiter_server.pairing_carrier import (
+    CONTROL_PATH,
+    NATIVE_PREFIX,
     PAIRING_PATH,
     PairingProtocol,
+    http_protocol_factory,
     protocol_factory,
 )
 from server.tests.unit.test_artifact_http_admission import live_server, wire_request
@@ -651,7 +657,7 @@ def test_initial_incomplete_and_complete_oversized_headers_never_reach_h11(
                     assert b"101" not in peer.recv(4096)
                 except OSError:
                     pass
-        assert max(calls) < 1024
+        assert max(calls, default=0) < 1024
         deadline = time.monotonic() + 1
         while app.state.pairing_responder._leases:
             assert time.monotonic() < deadline
@@ -676,3 +682,624 @@ def test_ordinary_http_body_outlives_native_decision_deadline(server):
             assert b"ready" in response.read()
         finally:
             connection.close()
+
+
+UPGRADE = (
+    b"Host: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+)
+CONTROL_REQUEST = f"GET {CONTROL_PATH} HTTP/1.1\r\n".encode() + UPGRADE
+
+
+class GuardTransport(Transport):
+    """In-memory transport that Uvicorn's own HTTP protocol accepts."""
+
+    def __init__(self, *, reads=True):
+        super().__init__()
+        self.reads, self.aborted, self.protocol = reads, False, cast(Any, None)
+
+    def write(self, data):
+        if self.closed:
+            return  # A real transport drops output after close or abort.
+        super().write(data)
+        self.buffered += 0 if self.reads else len(data)
+
+    def abort(self):
+        self.aborted = self.closed = True
+
+    def is_closing(self):
+        return self.closed
+
+    def get_extra_info(self, name, default=None):
+        return default
+
+    def set_protocol(self, protocol):
+        self.protocol = protocol
+
+    def get_protocol(self):
+        return self.protocol
+
+
+async def _hold(carrier):
+    await asyncio.Event().wait()
+
+
+@contextmanager
+def guard(*, handler=_hold, reads=True, **kwargs):
+    """The deployed guard and carrier classes on an in-memory transport."""
+    import uvicorn
+    from uvicorn.server import ServerState
+
+    calls: list[str] = []
+
+    async def app(scope, receive, send):
+        calls.append(scope["path"])
+
+    limits = Limits(**kwargs)
+    responder = PairingResponder(EnrollmentRequests(), limits)
+    config = uvicorn.Config(
+        app,
+        http=http_protocol_factory(responder, limits),
+        ws=protocol_factory(responder, limits, continue_control=handler),
+        log_config=None,
+    )
+    config.load()
+    state, transport = ServerState(), GuardTransport(reads=reads)
+    protocol = cast(Any, config.http_protocol_class)(
+        config=config,
+        server_state=state,
+        app_state={},
+        _loop=asyncio.get_running_loop(),
+    )
+    transport.set_protocol(protocol)
+    protocol.connection_made(transport)
+    try:
+        yield SimpleNamespace(
+            protocol=protocol, transport=transport, responder=responder, calls=calls
+        )
+    finally:
+        transport.protocol.connection_lost(None)
+        responder.close()
+
+
+async def _settle():
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+def test_every_header_split_hands_over_the_remainder_once_without_a_copy(monkeypatch):
+    original = PairingProtocol.take_delivery
+    handed = []
+
+    def spy(self, data, start):
+        handed.append((data, start))
+        original(self, data, start)
+
+    monkeypatch.setattr(PairingProtocol, "take_delivery", spy)
+    frames = binary_frame(b"first") + binary_frame(b"second")
+    wire = CONTROL_REQUEST + frames
+
+    async def run(split):
+        received = []
+
+        async def consume(carrier):
+            while True:
+                received.append(await carrier.receive())
+
+        handed.clear()
+        with guard(handler=consume) as peer:
+            parts = [wire[:split], wire[split:]] if split else [wire]
+            for part in parts:
+                peer.transport.get_protocol().data_received(part)
+            await _settle()
+            assert not peer.transport.closed and not peer.calls
+            assert b"".join(received) == b"firstsecond"
+            assert bytes(peer.transport.output).count(b"HTTP/1.1") == 1
+            # The first call replays the header; the rest is the original object.
+            (data, start), *_ = handed[1:]
+            assert data is parts[0 if split > len(CONTROL_REQUEST) or not split else 1]
+            assert data[start:] == wire[max(split, len(CONTROL_REQUEST)) :] or (
+                split > len(CONTROL_REQUEST)
+                and data[start:] == wire[len(CONTROL_REQUEST) : split]
+            )
+        await _settle()
+
+    async def every():
+        for split in range(len(wire)):
+            await run(split)
+
+    asyncio.run(every())
+
+
+def test_single_byte_headers_are_bounded_and_accepted():
+    async def run():
+        with guard() as peer:
+            for value in CONTROL_REQUEST:
+                peer.protocol.data_received(bytes([value]))
+            assert peer.transport.get_protocol() is not peer.protocol
+            assert bytes(peer.transport.output).startswith(b"HTTP/1.1 101 ")
+        with guard(max_headers_bytes=200) as peer:
+            peer.protocol.data_received(b"GET " + CONTROL_PATH.encode() + b" HTTP/1.1")
+            peer.protocol.data_received(b"\r\nX: " + b"x" * 1_000_000)
+            assert len(peer.protocol.header) <= 204
+            assert bytes(peer.transport.output).startswith(b"HTTP/1.1 400 ")
+            assert peer.transport.closed and not peer.responder._leases
+            await _settle()
+            assert not peer.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("tail", [b"", binary_frame(b"early data")])
+@pytest.mark.parametrize(
+    "headers",
+    [
+        b"Host: localhost\r\n\r\n",
+        b"Host: localhost\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n",
+        b"Host: localhost\r\nUpgrade: websocket\r\n\r\n",
+        b"Host: localhost\r\nContent-Length: 5\r\n\r\n",
+        b"bad header line\r\n\r\n",
+        b"Host: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    ],
+    ids=["none", "h2c", "no-connection", "body", "malformed", "no-key"],
+)
+def test_invalid_native_upgrades_never_reach_asgi_and_answer_once(headers, tail):
+    async def run():
+        with guard() as peer:
+            request = f"GET {CONTROL_PATH} HTTP/1.1\r\n".encode() + headers
+            peer.protocol.data_received(request + tail)
+            # A late delivery after refusal must not restart classification.
+            peer.transport.get_protocol().data_received(b"GET / HTTP/1.1\r\n\r\n")
+            await _settle()
+            assert peer.transport.closed
+            assert not peer.calls
+            assert bytes(peer.transport.output).count(b"HTTP/1.1") <= 1
+            assert b" 101 " not in peer.transport.output
+            assert peer.transport.get_protocol() is peer.protocol
+            assert bytes(peer.transport.output).startswith(b"HTTP/1.1 400 ")
+            assert not peer.responder._leases
+
+    asyncio.run(run())
+
+
+def _add(line: bytes):
+    return lambda request: request.replace(b"\r\n\r\n", b"\r\n" + line + b"\r\n", 1)
+
+
+def _swap(old: bytes, new: bytes):
+    return lambda request: request.replace(old, new, 1)
+
+
+KEY_LINE = b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+VERSION_LINE = b"Sec-WebSocket-Version: 13\r\n"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _add(b"Content-Length: 5\r\n"),
+        _add(b"Content-Length: 0\r\n"),
+        _add(b"Content-Length: 0\r\nContent-Length: 5\r\n"),
+        _add(b"Content-Length: 5\r\nContent-Length: 0\r\n"),
+        _add(b"Transfer-Encoding: chunked\r\n"),
+        _swap(b"GET ", b"POST "),
+        _swap(b"HTTP/1.1\r\n", b"HTTP/1.0\r\n"),
+        _swap(KEY_LINE, b""),
+        _swap(b"dGhlIHNhbXBsZSBub25jZQ==", b"bad"),
+        _swap(b"dGhlIHNhbXBsZSBub25jZQ==", b"dGhlIHNhbXBsZQ=="),
+        _swap(b"dGhlIHNhbXBsZSBub25jZQ==", b"dGhlIHNhbXBsZSBub25jZR=="),
+        _add(KEY_LINE),
+        _swap(VERSION_LINE, b""),
+        _swap(b"Version: 13", b"Version: 12"),
+        _add(VERSION_LINE),
+        _add(b"Upgrade: websocket\r\n"),
+        _add(b"Connection: Upgrade\r\n"),
+        _swap(b"Host: localhost\r\n", b"Host: localhost\r\n folded\r\n"),
+        _swap(b"Host: localhost\r\n", b"Host: localhost\nX-Bare: lf\r\n"),
+        _add(b"Sec-WebSocket-Extensions: permessage-deflate\r\n"),
+        _add(b"Sec-WebSocket-Protocol: chat\r\n"),
+        _swap(f"{CONTROL_PATH} ".encode(), f"{CONTROL_PATH}/ ".encode()),
+        _swap(f"{CONTROL_PATH} ".encode(), f"{PAIRING_PATH}short/pair ".encode()),
+    ],
+    ids=[
+        "body",
+        "empty-body",
+        "body-after-zero",
+        "body-before-zero",
+        "chunked",
+        "post",
+        "http-1.0",
+        "key-missing",
+        "key-bad",
+        "key-short",
+        "key-non-canonical",
+        "key-duplicate",
+        "version-missing",
+        "version-wrong",
+        "version-duplicate",
+        "upgrade-duplicate",
+        "connection-duplicate",
+        "folded-line",
+        "bare-lf-line",
+        "extension-offer",
+        "subprotocol-offer",
+        "trailing-slash",
+        "pairing-bad-selector",
+    ],
+)
+def test_native_upgrade_with_any_deviation_from_the_strict_form_is_refused(change):
+    async def run():
+        with guard() as peer:
+            peer.protocol.data_received(
+                change(CONTROL_REQUEST) + binary_frame(b"hello")
+            )
+            await _settle()
+            assert peer.transport.get_protocol() is peer.protocol
+            assert bytes(peer.transport.output) == (
+                b"HTTP/1.1 400 Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            )
+            assert peer.transport.closed and not peer.calls
+            assert not peer.responder._leases
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _swap(b"Upgrade: websocket", b"upgrade: websocket"),
+        _swap(b"Connection: Upgrade", b"connection: upgrade"),
+        _swap(b"Sec-WebSocket-Version", b"sec-websocket-version"),
+        _swap(b"Sec-WebSocket-Key", b"SEC-WEBSOCKET-KEY"),
+        _swap(b"Upgrade: websocket", b"UPGRADE: WebSocket"),
+        _swap(b"Connection: Upgrade", b"Connection: keep-alive, Upgrade"),
+        _swap(b"Connection: Upgrade", b"Connection: UPGRADE , keep-alive"),
+        _add(
+            b"X-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Proto: https\r\n"
+            b"Via: 1.1 proxy\r\n"
+        ),
+        _swap(f"{CONTROL_PATH} ".encode(), f"{PAIRING_PATH}{'A' * 22}/pair ".encode()),
+    ],
+    ids=[
+        "lower-upgrade",
+        "lower-connection",
+        "lower-version",
+        "upper-key",
+        "mixed-upgrade",
+        "keep-alive-first",
+        "upgrade-first",
+        "proxy-headers",
+        "pairing-target",
+    ],
+)
+def test_native_upgrade_variants_within_the_strict_form_are_accepted(change):
+    async def run():
+        with guard() as peer:
+            peer.protocol.data_received(change(CONTROL_REQUEST))
+            assert peer.transport.get_protocol() is not peer.protocol
+            assert bytes(peer.transport.output).startswith(b"HTTP/1.1 101 ")
+            assert not peer.calls
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reads", [True, False])
+def test_capacity_refusal_never_waits_for_a_nonreading_peer(reads):
+    async def run():
+        with guard(reads=reads, max_connections=1) as peer:
+            held = peer.responder.reserve()
+            peer.protocol.data_received(CONTROL_REQUEST[:60])
+            assert bytes(peer.transport.output).startswith(b"HTTP/1.1 503 ")
+            assert peer.transport.closed
+            # Drained output closes normally; undrained output aborts at once.
+            assert peer.transport.aborted is not reads
+            held.close()
+            await _settle()
+            assert not peer.calls and not peer.responder._leases
+
+    asyncio.run(run())
+
+
+def test_refusal_with_pending_output_aborts_without_a_second_reply():
+    async def run():
+        with guard() as peer:
+            peer.transport.buffered = 10
+            peer.protocol.data_received(CONTROL_REQUEST.replace(b"websocket", b"h2c"))
+            assert peer.transport.aborted and not peer.transport.output
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ending", ["eof", "reset"])
+def test_disconnect_during_headers_releases_the_reserved_lease(ending):
+    async def run():
+        with guard() as peer:
+            peer.protocol.data_received(CONTROL_REQUEST[:80])
+            assert len(peer.responder._leases) == 1
+            if ending == "eof":
+                assert not peer.protocol.eof_received()
+            peer.protocol.connection_lost(
+                None if ending == "eof" else ConnectionResetError()
+            )
+            assert not peer.responder._leases
+            assert peer.protocol.decision_timer.cancelled()
+            await _settle()
+            assert not peer.calls and not peer.transport.output
+
+    asyncio.run(run())
+
+
+@pytest.fixture(params=["plain", "outer-tls"])
+def deployed(request, tmp_path):
+    """The deployed Uvicorn path with an ordinary route that counts its calls."""
+    import datetime
+    import ssl
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    options: dict[str, Any] = {}
+    if request.param == "outer-tls":
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "localhost")])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        certificate = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(minutes=5))
+            .not_valid_after(now + datetime.timedelta(hours=1))
+            .sign(key, hashes.SHA256())
+        )
+        pem = serialization.Encoding.PEM
+        (tmp_path / "outer.crt").write_bytes(certificate.public_bytes(pem))
+        (tmp_path / "outer.key").write_bytes(
+            key.private_bytes(
+                pem,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        options = {
+            "ssl_certfile": str(tmp_path / "outer.crt"),
+            "ssl_keyfile": str(tmp_path / "outer.key"),
+        }
+
+    @contextmanager
+    def run(*, handler=_hold, **kwargs):
+        calls: list[str] = []
+
+        async def ordinary(request):
+            calls.append(request.url.path)
+            return PlainTextResponse("ordinary")
+
+        limits = Limits(**kwargs)
+        responder = PairingResponder(EnrollmentRequests(), limits)
+
+        def connect():
+            peer = socket.create_connection(("127.0.0.1", port), timeout=5)
+            if not options:
+                return peer
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+            return context.wrap_socket(peer)
+
+        try:
+            with live_server(
+                Starlette(routes=[Route("/{path:path}", ordinary)]),
+                http=http_protocol_factory(responder, limits),
+                ws=protocol_factory(responder, limits, continue_control=handler),
+                h11_max_incomplete_event_size=32768,
+                **options,
+            ) as port:
+                yield SimpleNamespace(connect=connect, calls=calls, responder=responder)
+        finally:
+            responder.close()
+
+    return run
+
+
+def _until_closed(peer):
+    result = bytearray()
+    try:
+        while data := peer.recv(65536):
+            result += data
+    except OSError:
+        pass
+    return bytes(result)
+
+
+def test_slow_consumer_gets_coalesced_frames_in_order_with_reading_paused(
+    deployed, monkeypatch
+):
+    payload = os.urandom(96 * 1024)
+    received = bytearray()
+    paused, original = [], PairingProtocol.take_delivery
+
+    def spy(self, data, start):
+        # The carrier paused reading, so nothing arrives over a queued message.
+        paused.append(self.control and not self.queue.empty())
+        original(self, data, start)
+
+    monkeypatch.setattr(PairingProtocol, "take_delivery", spy)
+
+    async def slow(carrier):
+        while len(received) < len(payload):
+            received.extend(await carrier.receive())
+            await asyncio.sleep(0.01)
+        await carrier.send(b"complete")
+
+    client = WSConnection(ConnectionType.CLIENT)
+    request = client.send(events.Request(host="localhost", target=CONTROL_PATH))
+    frames = b"".join(
+        client_frame
+        for offset in range(0, len(payload), 1000)
+        for client_frame in [_masked(payload[offset : offset + 1000])]
+    )
+    with deployed(handler=slow) as server_side, server_side.connect() as peer:
+        # Split inside the header, then join its end with the first frames.
+        peer.sendall(request[:50])
+        time.sleep(0.05)
+        peer.sendall(request[50:] + frames[:5000])
+        for offset in range(5000, len(frames), 9000):
+            peer.sendall(frames[offset : offset + 9000])
+        assert b"complete" in _until_closed(peer)
+        assert bytes(received) == payload
+        assert not any(paused)
+        assert not server_side.calls
+
+
+def _masked(payload):
+    return (
+        b"\x82\xfe" + len(payload).to_bytes(2, "big") + b"\0" * 4 + payload
+        if len(payload) > 125
+        else binary_frame(payload)
+    )
+
+
+@pytest.mark.parametrize("reason", ["invalid", "capacity"])
+def test_refusal_ends_without_an_answer_from_the_peer(deployed, reason):
+    with deployed(max_connections=1) as server_side:
+        held = server_side.responder.reserve() if reason == "capacity" else None
+        peer = server_side.connect()
+        request = CONTROL_REQUEST
+        if reason == "invalid":
+            request = request.replace(b"websocket", b"h2c")
+        peer.sendall(request)
+        # Drop outer TLS without its close notification: only the server can end
+        # the connection now. asyncio would otherwise wait 30 seconds.
+        with socket.socket(fileno=peer.detach()) as raw:
+            raw.settimeout(5)
+            _until_closed_or_fail(raw)
+        if held is not None:
+            held.close()
+        assert not server_side.calls
+
+
+def _until_closed_or_fail(peer):
+    try:
+        while peer.recv(65536):
+            pass
+    except TimeoutError:
+        pytest.fail("the server waited for the peer")
+    except OSError:
+        pass
+
+
+@pytest.mark.parametrize(
+    "request_line",
+    [
+        f"GET {CONTROL_PATH}?x=1 HTTP/1.1\r\n",
+        f"GET {CONTROL_PATH.replace('control', '%63ontrol')} HTTP/1.1\r\n",
+        f"GET {CONTROL_PATH} HTTP/1.1\n",
+        f"GET {PAIRING_PATH.replace('requests', 'reque%73ts')}x/pair HTTP/1.1\r\n",
+        f"POST {CONTROL_PATH}?x=1 HTTP/1.1\r\n",
+        f"GET http://localhost{CONTROL_PATH} HTTP/1.1\r\n",
+        f"GET http://localhost{PAIRING_PATH}{'A' * 22}/pair HTTP/1.1\r\n",
+        "GET http://localhost/ordinary HTTP/1.1\r\n",
+        "OPTIONS * HTTP/1.1\r\n",
+        f"GET {CONTROL_PATH}/ HTTP/1.1\r\n",
+        f"GET {CONTROL_PATH}x HTTP/1.1\r\n",
+        f"GET {CONTROL_PATH}%2F HTTP/1.1\r\n",
+        f"GET {NATIVE_PREFIX}other HTTP/1.1\r\n",
+    ],
+    ids=[
+        "query",
+        "percent",
+        "bare-lf",
+        "pairing-percent",
+        "post",
+        "absolute-control",
+        "absolute-pairing",
+        "absolute-ordinary",
+        "asterisk",
+        "control-slash",
+        "control-suffix",
+        "control-encoded-slash",
+        "native-other",
+    ],
+)
+@pytest.mark.parametrize("position", ["first", "keep-alive"])
+def test_native_path_variants_never_reach_the_application(
+    deployed, request_line, position
+):
+    request = request_line.encode() + b"Host: localhost\r\nContent-Length: 0\r\n\r\n"
+    ordinary = b"GET /ordinary HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    with deployed() as server_side, server_side.connect() as peer:
+        if position == "keep-alive":
+            peer.sendall(ordinary)
+            reply = b""
+            while not reply.endswith(b"ordinary"):
+                reply += peer.recv(4096)
+        peer.sendall(request)
+        assert peer.recv(4096).startswith(b"HTTP/1.1 400 ")
+        assert server_side.calls == ["/ordinary"] * (position == "keep-alive")
+        assert not server_side.responder._leases
+
+
+def test_paths_outside_the_native_prefixes_reach_the_application(deployed):
+    with deployed() as server_side, server_side.connect() as peer:
+        peer.sendall(
+            b"GET /api/v1/nativex HTTP/1.1\r\nHost: localhost\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        assert _until_closed(peer).endswith(b"ordinary")
+        assert server_side.calls == ["/api/v1/nativex"]
+
+
+@pytest.mark.parametrize("first", [b" ", b"\r", b"\x16\x03\x01"])
+def test_a_refused_first_delivery_is_not_followed_by_the_rest_of_the_delivery(first):
+    async def run():
+        with guard() as peer:
+            peer.protocol.data_received(first)
+            peer.protocol.data_received(b"GET /ordinary HTTP/1.1\r\n\r\n")
+            await _settle()
+            assert bytes(peer.transport.output).count(b"HTTP/1.1 400 ") == 1
+            assert peer.transport.closed and not peer.calls
+            assert not peer.responder._leases
+
+    asyncio.run(run())
+
+
+def test_bare_line_feed_clients_keep_ordinary_http(deployed):
+    with deployed() as server_side, server_side.connect() as peer:
+        peer.sendall(b"GET /ordinary HTTP/1.1\nHost: localhost\nConnection: close\n\n")
+        assert _until_closed(peer).endswith(b"ordinary")
+        assert server_side.calls == ["/ordinary"]
+
+
+def test_deployed_refusals_and_header_deadline_keep_ordinary_http(deployed):
+    with deployed(handshake_timeout_seconds=0.4) as server_side:
+        with server_side.connect() as peer:
+            peer.sendall(
+                f"GET {CONTROL_PATH} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode()
+            )
+            assert _until_closed(peer).count(b"HTTP/1.1") <= 1
+        for partial in (b"GET / HTTP/1.1\r\nHost: local", CONTROL_REQUEST[:70]):
+            with server_side.connect() as peer:
+                started = time.monotonic()
+                peer.sendall(partial)
+                assert _until_closed(peer) == b""
+                assert time.monotonic() - started < 4
+        assert not server_side.calls
+        # The peer can see the close just before the server's own callback.
+        until = time.monotonic() + 5
+        while server_side.responder._leases:
+            assert time.monotonic() < until, "native lease leaked"
+            time.sleep(0.001)
+
+        # Keep-alive must outlive the native header deadline.
+        with server_side.connect() as peer:
+            for _ in range(2):
+                peer.sendall(b"GET /ordinary HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                reply = b""
+                while not reply.endswith(b"ordinary"):
+                    part = peer.recv(4096)
+                    assert part, "ordinary keep-alive connection closed"
+                    reply += part
+                assert b"connection: close" not in reply.lower()
+                time.sleep(0.6)
+        assert server_side.calls == ["/ordinary"] * 2
