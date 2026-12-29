@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
 import threading
@@ -27,6 +28,7 @@ class BlockingOperationPool:
         self._slots = threading.BoundedSemaphore(maximum)
         self._state_lock = threading.Lock()
         self._pending: set[Future[Any]] = set()
+        self._waiting: deque[Future[None]] = deque()
         self._closed = False
 
     async def run(
@@ -34,17 +36,19 @@ class BlockingOperationPool:
         operation: Callable[[], Result],
         *,
         on_finished: Callable[[], None] | None = None,
+        wait: bool = False,
     ) -> Result:
-        if not self._slots.acquire(blocking=False):
+        """Run ``operation`` on a worker, or refuse it when every worker is busy.
+
+        ``wait`` is for a later step of work that was already admitted. The
+        step then takes a worker in arrival order instead of being refused.
+        """
+        try:
+            await self._acquire(wait)
+        except BaseException:
             if on_finished is not None:
                 on_finished()
-            raise OperationError(
-                "resource_exhausted",
-                "Server operation capacity is full; try again later.",
-                details={"max_blocking_workers": self._maximum},
-                transient="yes",
-                replay="safe",
-            )
+            raise
         future: Future[Result] = Future()
         future.add_done_callback(self._finished)
         if on_finished is not None:
@@ -73,12 +77,49 @@ class BlockingOperationPool:
         # queued future is cancelled before it starts).
         return await asyncio.wrap_future(future)
 
+    async def _acquire(self, wait: bool) -> None:
+        with self._state_lock:
+            # A free slot never coexists with a waiter: _release hands it over.
+            if self._slots.acquire(blocking=False):
+                return
+            if not wait or self._closed:
+                raise OperationError(
+                    "resource_exhausted",
+                    "Server operation capacity is full; try again later.",
+                    details={"max_blocking_workers": self._maximum},
+                    transient="yes",
+                    replay="safe",
+                )
+            turn: Future[None] = Future()
+            self._waiting.append(turn)
+        try:
+            await asyncio.wrap_future(turn)
+        except BaseException:
+            with self._state_lock:
+                if turn in self._waiting:
+                    self._waiting.remove(turn)
+                    raise
+            # A slot can arrive just as the waiter leaves. Pass it on.
+            if not turn.cancelled() and turn.exception() is None:
+                self._release()
+            raise
+
+    def _release(self) -> None:
+        """Give the slot to the longest waiter, or free it."""
+        with self._state_lock:
+            while self._waiting:
+                turn = self._waiting.popleft()
+                if turn.set_running_or_notify_cancel():
+                    turn.set_result(None)
+                    return
+            self._slots.release()
+
     def _finished(self, future: Future[Any]) -> None:
         with self._state_lock:
             if future not in self._pending:
                 return
             self._pending.remove(future)
-        self._slots.release()
+        self._release()
 
     def _execute(self, future: Future[Result], operation: Callable[[], Result]) -> None:
         if not future.set_running_or_notify_cancel():
@@ -98,5 +139,9 @@ class BlockingOperationPool:
         with self._state_lock:
             self._closed = True
             pending = tuple(self._pending)
+            while self._waiting:
+                turn = self._waiting.popleft()
+                if turn.set_running_or_notify_cancel():
+                    turn.set_exception(RuntimeError("Operation pool is shut down"))
         for future in pending:
             future.cancel()
