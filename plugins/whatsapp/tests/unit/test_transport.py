@@ -1,8 +1,10 @@
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import ssl
 import threading
+from unittest.mock import Mock
 
 import pytest
 
@@ -18,7 +20,11 @@ def endpoint():
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
-            observed.append((self.path, self.headers.get("Authorization"), body))
+            request = (self.path, self.headers.get("Authorization"), body)
+            if self.path == "/agent/v1/media":
+                observed.append((*request, self.headers["Content-Type"]))
+            else:
+                observed.append(request)
             status, data, headers = responses.pop(0)
             self.send_response(status)
             for key, value in headers.items():
@@ -220,9 +226,11 @@ def test_write_transport_phase_proves_non_submission_only_before_request(
             calls.append("request")
             assert args == ("POST", path)
             assert kwargs["headers"]["Content-Type"] == "application/json"
-            assert json.loads(kwargs["body"]) == {"type": "text"}
+            assert kwargs["headers"]["Content-Length"] == str(len(b'{"type":"text"}'))
             if phase == "request":
                 raise TimeoutError("secret") if timeout else OSError("secret")
+
+            assert json.loads(b"".join(kwargs["body"])) == {"type": "text"}
 
         def getresponse(self):
             calls.append("response")
@@ -250,3 +258,196 @@ def test_write_transport_phase_proves_non_submission_only_before_request(
     assert calls[-1] == "close"
     assert "secret" not in json.dumps(error.value.to_dict())
     assert "credential-canary" not in str(error.value)
+
+
+@pytest.mark.parametrize("send_seconds,timeout", [(1, 20), (15, 11), (26, None)])
+def test_upload_response_headers_use_remaining_budget(send_seconds, timeout):
+    from arbiter_whatsapp.transport import MediaUpload
+
+    connection = Mock()
+    connection.sock.fileno.return_value = 1
+    connection.getresponse.side_effect = TimeoutError
+
+    def clock():
+        if connection.request.called:
+            return 4 + send_seconds
+        return 4 if connection.connect.called else 0
+
+    client = ProviderClient(clock=clock, connection_factory=lambda *a, **k: connection)
+    with pytest.raises(OperationError) as caught:
+        client.request(
+            "POST",
+            "/agent/v1/media",
+            "synthetic",
+            query={},
+            multipart=MediaUpload(b"payload", "text/plain"),
+        )
+    assert (caught.value.code, caught.value.replay) == ("upstream_timeout", "unsafe")
+    if timeout is None:
+        connection.getresponse.assert_not_called()
+    else:
+        connection.getresponse.assert_called_once()
+        connection.sock.settimeout.assert_called_with(timeout)
+    connection.close.assert_called_once()
+
+
+def scripted_upload(chunks, clock, *, on_send=None):
+    from arbiter_whatsapp.transport import MediaUpload
+
+    class Wire(io.RawIOBase):
+        def readable(self):
+            return True
+
+        def readinto(self, buffer):
+            if not chunks:
+                return 0
+            data = chunks.pop(0)
+            buffer[: len(data)] = data
+            clock[0] += 1
+            return len(data)
+
+    connection = http.client.HTTPConnection("example.invalid")
+    sock = Mock()
+    sock.fileno.return_value = 1
+    if on_send is not None:
+        sock.sendall.side_effect = lambda data: on_send(sock, data)
+    sock.makefile.return_value = io.BufferedReader(Wire())
+    connection.connect = Mock()
+    connection.sock = sock
+    client = ProviderClient(
+        clock=lambda: clock[0], connection_factory=lambda *a, **k: connection
+    )
+    return client.request(
+        "POST",
+        "/agent/v1/media",
+        "synthetic",
+        query={},
+        multipart=MediaUpload(b"example", "text/plain"),
+        deadline=4,
+    )
+
+
+def test_upload_checks_deadline_between_header_reads():
+    chunks = [
+        b"HTTP/1.1 200 OK\r\n",
+        b"X-Test: a\r\n",
+        b"X-Test: b\r\n",
+        b"X-Test: c\r\n",
+        b"\r\n",
+    ]
+    with pytest.raises(OperationError) as caught:
+        scripted_upload(chunks, [0])
+    assert (caught.value.code, caught.value.replay) == ("upstream_timeout", "unsafe")
+    assert chunks == [b"\r\n"]
+
+
+@pytest.mark.parametrize("header_seconds", [3, 4])
+def test_upload_refreshes_budget_before_body(header_seconds):
+    clock = [0]
+    timeouts = []
+
+    def sent(sock, data):
+        timeouts.append(sock.settimeout.call_args.args[0])
+        if len(timeouts) == 1:
+            assert b"Content-Length:" in data
+            clock[0] += header_seconds
+        else:
+            assert b"example" in data
+            raise TimeoutError
+
+    with pytest.raises(OperationError) as caught:
+        scripted_upload([], clock, on_send=sent)
+    assert (caught.value.code, caught.value.replay) == ("upstream_timeout", "unsafe")
+    assert timeouts == ([4, 1] if header_seconds == 3 else [4])
+
+
+@pytest.mark.parametrize(
+    "trailer", [b"", b"X-Test: ok\r\n", b"\r\n", b"X-Test: ok\r\n\r\n"]
+)
+def test_upload_requires_complete_chunked_acknowledgement(trailer):
+    body = b'{"id":"m"}'
+    chunks = [
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        b"A\r\n" + body + b"\r\n0\r\n" + trailer,
+    ]
+    if trailer in (b"", b"X-Test: ok\r\n"):
+        with pytest.raises(OperationError) as caught:
+            scripted_upload(chunks, [0])
+        assert (caught.value.code, caught.value.replay) == (
+            "upstream_protocol_error",
+            "unsafe",
+        )
+    else:
+        assert scripted_upload(chunks, [0]).body == body
+
+
+@pytest.mark.parametrize("length", [None, 10, 11])
+def test_upload_requires_complete_acknowledgement(length):
+    header = b"" if length is None else f"Content-Length: {length}\r\n".encode()
+    body = b'{"id":"m"}'
+    chunks = [b"HTTP/1.1 200 OK\r\n" + header + b"\r\n", body]
+    if length == 11:
+        with pytest.raises(OperationError) as caught:
+            scripted_upload(chunks, [0])
+        assert (caught.value.code, caught.value.replay) == (
+            "upstream_protocol_error",
+            "unsafe",
+        )
+    else:
+        assert scripted_upload(chunks, [0]).body == body
+
+
+@pytest.mark.parametrize("stage", ["connect", "request", "response"])
+def test_upload_transport_failure_keeps_submission_boundary_and_closes(stage):
+    from arbiter_whatsapp.transport import MediaUpload, WriteNotSubmitted
+
+    calls = []
+
+    class Connection:
+        sock = None
+
+        def connect(self):
+            calls.append("connect")
+            if stage == "connect":
+                raise TimeoutError("private-canary")
+
+        def request(self, method, path, *, body, headers):
+            calls.append("request")
+            assert (method, path) == ("POST", "/agent/v1/media")
+            assert headers["Content-Type"].startswith("multipart/form-data; boundary=")
+            data = b"".join(body)
+            assert len(data) == int(headers["Content-Length"])
+            assert b'filename="upload"' in data and b"payload" in data
+            if stage == "request":
+                raise OSError("private-canary")
+
+        def getresponse(self):
+            calls.append("response")
+            raise OSError("private-canary")
+
+        def close(self):
+            calls.append("close")
+
+    with pytest.raises(OperationError) as caught:
+        ProviderClient(connection_factory=lambda *a, **k: Connection()).request(
+            "POST",
+            "/agent/v1/media",
+            "synthetic",
+            query={},
+            multipart=MediaUpload(b"payload", "application/octet-stream"),
+        )
+    assert isinstance(caught.value, WriteNotSubmitted) == (stage == "connect")
+    assert caught.value.replay == ("safe" if stage == "connect" else "unsafe")
+    assert calls.count("connect") == 1 and calls[-1] == "close"
+    assert "private-canary" not in json.dumps(caught.value.to_dict())
+
+
+@pytest.mark.parametrize("multipart", [b"raw", {"content": b"raw"}, None])
+def test_upload_transport_rejects_untyped_payload_before_connection(multipart):
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected connection")
+
+    with pytest.raises(OperationError):
+        ProviderClient(connection_factory=forbidden).request(
+            "POST", "/agent/v1/media", "synthetic", query={}, multipart=multipart
+        )

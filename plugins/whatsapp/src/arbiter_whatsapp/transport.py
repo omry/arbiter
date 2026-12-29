@@ -2,8 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import http.client
+import io
 import json
 import ssl
+import secrets
+import re
 from time import monotonic
 from urllib.parse import urlencode
 
@@ -76,6 +79,59 @@ class ProviderResponse:
     body: bytes = field(default=b"", repr=False)
 
 
+@dataclass(frozen=True)
+class MediaUpload:
+    content: bytes = field(repr=False)
+    content_type: str
+
+    def encode(self) -> tuple[bytes, str]:
+        if (
+            not isinstance(self.content, bytes)
+            or len(self.content) > 16_000_000
+            or not isinstance(self.content_type, str)
+            or re.fullmatch(r"[a-z0-9.+-]+/[a-z0-9.+-]+", self.content_type) is None
+            or len(self.content_type) > 128
+        ):
+            raise failure("validation_error", "invalid_media")
+        boundary = "arbiter-" + secrets.token_hex(24)
+        while boundary.encode() in self.content:
+            boundary = "arbiter-" + secrets.token_hex(24)
+        prefix = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="messaging_product"\r\n\r\nwhatsapp\r\n'
+            f'--{boundary}\r\nContent-Disposition: form-data; name="type"\r\n\r\n{self.content_type}\r\n'
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="upload"\r\n'
+            f"Content-Type: {self.content_type}\r\n\r\n"
+        ).encode("ascii")
+        return (
+            prefix + self.content + f"\r\n--{boundary}--\r\n".encode("ascii"),
+            "multipart/form-data; boundary=" + boundary,
+        )
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Recheck the budget even during header and chunk framing reads."""
+
+    def __init__(self, raw, before_read):
+        self.raw = raw
+        self.before_read = before_read
+        self.eof = False
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer):
+        self.before_read()
+        count = self.raw.readinto(buffer)
+        self.eof = count == 0
+        return count
+
+    def close(self) -> None:
+        try:
+            self.raw.close()
+        finally:
+            super().close()
+
+
 class ProviderClient:
     """Fixed HTTPS origin; no proxy, redirect handling or hidden retries."""
 
@@ -95,20 +151,38 @@ class ProviderClient:
         deadline: float | None = None,
         response_limit: int = 4 * 1024 * 1024,
     ) -> ProviderResponse:
-        write = method == "POST" and path in {
-            "/agent/v1/messages",
-            "/agent/v1/statuses",
-        }
+        upload = method == "POST" and path == "/agent/v1/media"
+        write = upload or (
+            method == "POST"
+            and path
+            in {
+                "/agent/v1/messages",
+                "/agent/v1/statuses",
+            }
+        )
         if (
             not (write or (method == "GET" and path == "/agent/v1/updates"))
             or (not write and json_body is not None)
-            or (write and (query or not isinstance(json_body, dict)))
-            or multipart is not None
+            or (write and query)
+            or (
+                write
+                and not upload
+                and (not isinstance(json_body, dict) or multipart is not None)
+            )
+            or (
+                upload
+                and (json_body is not None or not isinstance(multipart, MediaUpload))
+            )
+            or (not write and multipart is not None)
         ):
             raise failure("validation_error", "unsupported_request")
         token_text(credential)
         body = None
-        if write:
+        content_type = "application/json"
+        if upload:
+            assert isinstance(multipart, MediaUpload)
+            body, content_type = multipart.encode()
+        elif write:
             try:
                 body = json.dumps(
                     json_body, sort_keys=True, separators=(",", ":"), allow_nan=False
@@ -136,26 +210,52 @@ class ProviderClient:
                 context=ssl.create_default_context(),
             )
             connection.connect()
-            # DNS may exceed socket timeout. Never submit after its budget overrun.
-            left = remaining()
             sock = connection.sock
-            if sock is not None:
-                sock.settimeout(min(20.0, left))
+
+            def set_io_timeout() -> None:
+                left = remaining()
+                if sock is not None and sock.fileno() >= 0:
+                    sock.settimeout(min(20.0, left))
+
+            def timed_body(data: bytes):
+                # http.client consumes the iterable after sending the headers.
+                set_io_timeout()
+                yield data
+
             headers = {
                 "Authorization": "Bearer " + credential,
                 "Accept": "application/json",
             }
-            if write:
-                headers["Content-Type"] = "application/json"
+            if body is not None:
+                headers["Content-Type"] = content_type
+                headers["Content-Length"] = str(len(body))
+            # DNS may exceed the socket timeout. Check again before submission.
+            set_io_timeout()
             # request() may partially send before raising. Mark before entering it.
             submitted = True
             connection.request(
                 method,
                 path + ("?" + urlencode(query) if query else ""),
-                body=body,
+                body=timed_body(body) if body is not None else None,
                 headers=headers,
             )
-            remaining()
+
+            class TimedResponse(http.client.HTTPResponse):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    # Install the guard before http.client parses the status line.
+                    self.reader = _DeadlineReader(self.fp.detach(), set_io_timeout)
+                    self.fp = io.BufferedReader(self.reader)
+
+                def read1(self, n=-1):
+                    data = super().read1(n)
+                    # http.client tolerates EOF in place of the final trailer CRLF.
+                    if not data and (self.length or (self.chunked and self.reader.eof)):
+                        raise failure("upstream_protocol_error", "incomplete_response")
+                    return data
+
+            connection.response_class = TimedResponse
+            set_io_timeout()
             response = connection.getresponse()
             limit = (
                 response_limit if response.status < 400 else min(response_limit, 16384)
@@ -163,9 +263,7 @@ class ProviderClient:
             chunks: list[bytes] = []
             size = 0
             while True:
-                left = remaining()
-                if sock is not None and sock.fileno() >= 0:
-                    sock.settimeout(min(20.0, left))
+                set_io_timeout()
                 chunk = response.read1(min(65536, limit + 1 - size))
                 if not chunk:
                     break
