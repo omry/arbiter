@@ -18,6 +18,8 @@ BLACK_TARGETS = [
     "plugins/smtp/tests",
     "plugins/imap/src",
     "plugins/imap/tests",
+    "plugins/whatsapp/src",
+    "plugins/whatsapp/tests",
     "examples/plugins/echo/src",
     "examples/plugins/echo/tests",
     "noxfile.py",
@@ -41,13 +43,15 @@ UNIT_TEST_TARGETS = [
     "server/tests/unit",
     "plugins/smtp/tests/unit",
     "plugins/imap/tests/unit",
+    "plugins/whatsapp/tests/unit",
     "examples/plugins/echo/tests",
 ]
 SERVER_INTEGRATION_TEST_TARGETS = ["server/tests/integration"]
+WHATSAPP_TESTS = Path("plugins/whatsapp/tests")
 PLUGIN_INTEGRATION_TEST_TARGETS = [
     str(path)
     for path in sorted(Path("plugins").glob("*/tests/integration"))
-    if path.is_dir()
+    if path.is_dir() and path.parent != WHATSAPP_TESTS
 ]
 INTEGRATION_TEST_TARGETS = [
     *SERVER_INTEGRATION_TEST_TARGETS,
@@ -62,6 +66,8 @@ PYREFLY_TARGETS = [
     "plugins/smtp/tests",
     "plugins/imap/src",
     "plugins/imap/tests",
+    "plugins/whatsapp/src",
+    "plugins/whatsapp/tests",
     "examples/plugins/echo/src",
     "examples/plugins/echo/tests",
     "noxfile.py",
@@ -73,7 +79,7 @@ PYREFLY_TARGETS = [
 ]
 
 
-def install_project(session: nox.Session) -> None:
+def install_project(session: nox.Session, *, whatsapp: bool = True) -> None:
     session.install(
         "aiosmtpd>=1.4.6,<2.0",
         "black>=25.0,<26.0",
@@ -91,11 +97,43 @@ def install_project(session: nox.Session) -> None:
     session.install("-e", "server")
     session.install("-e", "plugins/smtp")
     session.install("-e", "plugins/imap")
+    if whatsapp:
+        session.install("-e", "plugins/whatsapp")
+
+
+@nox.session(name="whatsapp-installed")
+def whatsapp_installed(session: nox.Session) -> None:
+    """Run the real entry points without editable installs or pytest source paths."""
+    session.install(
+        "./server",
+        "./plugins/imap",
+        "./plugins/smtp",
+        "./plugins/whatsapp",
+        "pytest>=7.4,<9",
+    )
+    session.run("python", "-m", "pip", "check")
+    session.run(
+        "python",
+        "-m",
+        "pytest",
+        "-o",
+        "pythonpath=",
+        *(session.posargs or [str(WHATSAPP_TESTS / "integration")]),
+        env={"PYTHONPATH": ""},
+    )
 
 
 def install_reploy_if_supported(session: nox.Session) -> None:
     if platform.system() == "Linux":
         session.install("reploy==0.8.0.dev2")
+
+
+def selects_whatsapp(session: nox.Session) -> bool:
+    # The release matrix supplies a plugin test directory as a pytest argument.
+    return any(
+        Path(arg.split("::", 1)[0]).is_relative_to(WHATSAPP_TESTS)
+        for arg in session.posargs
+    )
 
 
 @nox.session
@@ -106,22 +144,33 @@ def unit(session: nox.Session) -> None:
 
 @nox.session
 def integration(session: nox.Session) -> None:
-    install_project(session)
+    if selects_whatsapp(session):
+        session.notify("whatsapp-installed", posargs=session.posargs)
+        return
+    # Server CLI integration asserts the exact two-plugin mail installation.
+    install_project(session, whatsapp=False)
     install_reploy_if_supported(session)
     session.run("pytest", *(session.posargs or INTEGRATION_TEST_TARGETS))
+    if not session.posargs:
+        session.notify("whatsapp-installed")
 
 
 @nox.session(name="server-integration")
 def server_integration(session: nox.Session) -> None:
-    install_project(session)
+    install_project(session, whatsapp=False)
     install_reploy_if_supported(session)
     session.run("pytest", *(session.posargs or SERVER_INTEGRATION_TEST_TARGETS))
 
 
 @nox.session
 def tests(session: nox.Session) -> None:
-    install_project(session)
+    if selects_whatsapp(session):
+        session.notify("whatsapp-installed", posargs=session.posargs)
+        return
+    install_project(session, whatsapp=False)
     session.run("pytest", *(session.posargs or TEST_TARGETS))
+    if not session.posargs:
+        session.notify("whatsapp-installed", posargs=[str(WHATSAPP_TESTS)])
 
 
 @nox.session(

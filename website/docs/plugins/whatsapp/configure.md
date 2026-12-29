@@ -4,18 +4,19 @@ sidebar_position: 2
 
 # Configure a WhatsApp account
 
-The optional `arbiter-whatsapp` package is under development. This page documents
-the enrollment slice in this source tree. Agent message and media operations are
-added by later slices. The package is not ready for production rollout. Its
-release requires a server version containing all of the plugin's adapters;
-older servers, including previously published development builds, do not qualify.
+[Install and verify the plugin](index.md) first. Replace `CONFIG` with the
+same private configuration directory in every command. Use a supported
+local filesystem and an operator account that owns the configuration and state.
+
+## Prepare the account
 
 Use a provider account eligible for the WhatsApp Agent Platform. Follow the
 provider's registration instructions and obtain its API token. Keep the token
 private. Each deployment and private state root must have one owner for each
 provider agent. Do not run another root or external poller for the same agent.
 
-Create the normal configuration files:
+For a new deployment, create the server configuration once. For an existing
+deployment, start with the plugin bootstrap command.
 
 ```sh
 arbiter-server --config-dir CONFIG bootstrap --server
@@ -37,6 +38,49 @@ invalid. Policies apply per WhatsApp account and are shared by all callers that
 can reach the trusted local Arbiter server. Account names do not isolate callers.
 Deleting an explicit policy field restores its allow default on the next normal
 activation/restart. Only the local operator can edit these settings.
+
+The generated files are `CONFIG/arbiter/account/whatsapp/creator.yaml` and
+`CONFIG/arbiter/policy/whatsapp/creator_policy.yaml`. Keep their package and
+defaults headers. For a text-only workflow, set these fields in the policy file
+and review the [full permission table](index.md#operations-and-policy).
+
+```yaml
+updates: true
+send_messages: true
+read_receipts: false
+typing: false
+media_ingress: false
+media_download: false
+media_egress: false
+media_delete: false
+```
+
+Disabling sends alone still permits uploads. Disabling downloads alone leaves
+metadata visible. Deletion is independent of both. Restart the server after
+editing an active policy and inspect the composed configuration.
+
+## Choose how long to keep history
+
+The account setting `history_days` controls how long the plugin remembers
+received messages and the replies sent to them. The default is 30, the
+provider's documented retention for updates. Use an integer from 1 to 3650.
+
+```yaml
+credential: whatsapp/creator
+policy: creator_policy
+history_days: 30
+```
+
+The plugin deletes older records automatically, so an account has no lifetime
+message limit. You can still read a message older than the window, but a keyed
+reply to it is refused. This prevents duplicate replies after its record is gone.
+The protection relies on the provider keeping each message's timestamp unchanged.
+
+A change takes effect after a restart, on the first `receive_updates` call for
+any account. A shorter window deletes more history. A longer window does not
+restore deleted history. Configuration checks never delete history.
+
+## Enroll and check readiness
 
 Enroll through an operator terminal:
 
@@ -65,34 +109,78 @@ before submission after resolution. No hard resolver deadline is promised.
 If setup is cancelled or fails before publication, configuration remains and the
 account stays unbound. Reopen the same enrollment command for a fresh scan and
 challenge. A valid committed binding makes repeated enrollment complete without
-another provider request or credential prompt. Never interpret a generic failure
-as proof that publication did not happen; inspect readiness first.
+another provider request or credential prompt. A generic failure can occur
+after the binding was written. Check readiness before trying again.
+
+```sh
+arbiter-server --config-dir CONFIG config show
+arbiter-server --config-dir CONFIG config check
+```
+
+The first command shows the active configuration. The second checks it locally.
+For an authorized live check, use `config check --live`. This can contact
+configured services. WhatsApp checks the binding and polls at the saved offset
+without advancing it. It requires `updates`. An empty response cannot establish
+ownership for a replacement. Stop any competing poller before testing.
+
+## Replace a credential
 
 To replace a token for an enrolled account, use:
 
 ```sh
 arbiter-server --config-dir CONFIG config activate --plugin whatsapp --account creator --replace-credential
-arbiter-server --config-dir CONFIG config check --live
 ```
 
 Replacement verifies the candidate token against the existing provider identity.
-An empty/inconclusive scan cannot prove identity. Failed proof preserves the
-committed local bytes. Provider token regeneration may already have invalidated
+One provider response from the same account is enough. If the chat has no retained
+messages, the scan is empty and cannot prove identity. In that case, add
+`--forward-verify`. The command asks you to send one new message from the creator
+chat and waits up to 60 seconds for it. If no message arrives, the result is
+`replacement_verification_inconclusive`. Failed proof preserves the committed
+local bytes. Provider token regeneration may already have invalidated
 the old token. Verification never changes normal cursors or observed sources.
-`--enroll` and `--replace-credential` are mutually exclusive and require one
-explicit plugin/account selection. Ordinary activation, previews and live
+`--enroll`, `--replace-credential` and `--unenroll` are mutually exclusive and
+require one explicit plugin/account selection. `--forward-verify` works only with
+`--replace-credential`. Ordinary activation, previews and live
 configuration checks never enroll or replace credentials.
 
-Use the same absolute configured plugin storage root for the server and CLI.
+## Remove a credential
+
+To remove an account's stored token, use:
+
+```sh
+arbiter-server --config-dir CONFIG config activate --plugin whatsapp --account creator --unenroll
+```
+
+This changes only the private binding. It needs no token and contacts no provider.
+The account keeps its provider identity, cursor, received messages and replies.
+Agents cannot use it until you enroll it again. Enrollment must then prove the
+same provider account under the same credential reference. Revoke the token with
+the provider as well if it may be exposed.
+
+A failure names its reason in parentheses. `account_busy` means that the running
+server or another command is using the account. Stop the server or pause polling,
+then retry. `recovery_required` means that the private state is missing,
+inconsistent or from an unsupported version. Follow the next section.
+
+## Recover or migrate offline
+
+Use the same absolute `arbiter.storage.plugin_data_dir` for the server and CLI.
 Bindings, SQLite state and persistent locks belong together on a local filesystem
 with working SQLite and process-lock semantics. On POSIX the private directories
 and files require owner-only permissions; Windows requires the documented
 operator/SYSTEM/Administrators ACL boundary. Unsafe existing objects are rejected
 and are not silently repaired. A missing/mismatched database with existing
-bindings is a failure, not a fresh installation.
+bindings is a failure, not a fresh installation. State written by an earlier
+development build uses an older version and is also refused. It is not converted.
 
 After an uncertain publication, retain state and temporary evidence for inspection.
 Do not delete a database, copy just a token, or reset cursors/reply history while
 retaining credentials. Recovery and migration must preserve the coherent binding,
 store UUID and all durable safety rows. Stop every old owner before an offline
-move; validate the complete protected destination before starting its owner.
+move. Take a consistent snapshot of the entire private plugin directory,
+including bindings, database and locks. Restore it under a protected parent,
+verify ownership, permissions and the matching store identity, then start only
+the destination. Check readiness and resume from the saved cursor. Retire the
+old root only after verification. If the destination fails, stop it before
+recovery. A stale backup can lose sent-message records and allow duplicates.

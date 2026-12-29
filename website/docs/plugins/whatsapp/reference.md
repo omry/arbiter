@@ -5,6 +5,21 @@ media references. Use the operations below to respond or manage media.
 See [configuration](configure.md) for enrollment and
 [behavior and recovery](behavior.md) for cursor and reply safety.
 
+## Receive updates
+
+Call `whatsapp:receive_updates` with a configured account and an initial
+integer offset. Polling and replay both require `updates`.
+
+```json
+{"account":"creator","offset":0}
+```
+
+An empty first poll returns `{"updates":[],"next_offset":0,"replay":false}`.
+For subsequent normal polls, omit `offset`. To reread retained messages
+without moving normal continuation, pass both `"replay":true` and the exact
+offset to revisit. See [polling and replay](behavior.md) for the update
+structure, withheld fields and recovery after a lost response.
+
 ## Send a text message
 
 Call `whatsapp:send_message` with these arguments:
@@ -128,7 +143,7 @@ Supported types and decimal byte ceilings are:
 
 The server's configured artifact byte cap also applies. JPEG/PNG images must
 use RGB/RGBA with 8-bit components and at most 25 megapixels. WebP dimensions
-cannot exceed 4096 by 4096. Pillow validates bounded headers and structure;
+cannot exceed 4096 by 4096. Pillow reads only the image header;
 the provider still decides codec suitability. The plugin adds no transcoder.
 See [consumption and retry guidance](behavior.md#media-upload-and-artifact-consumption).
 
@@ -158,3 +173,21 @@ metadata. `get_media` returns this MIME as `audio/ogg`, and `download_media`
 uses `audio/ogg` as the artifact content type. The 16,000,000-byte media limit
 and configured server artifact cap apply. This metadata normalization does not
 add the parameter form to `upload_media`'s `media_type` allowlist.
+
+## Interpreting errors
+
+Inspect `error.code`, `error.domain_code` and the retry guidance. A temporary
+problem can still make replay unsafe. Preserve a returned delivery outcome
+even if a later step failed.
+
+| Code | What to check |
+| --- | --- |
+| `validation_error` | Check the account, input schema, cursor, observed source or artifact capability. |
+| `policy_denied` | Review the [account policy](index.md#operations-and-policy) with the operator. |
+| `conflict` | Check the competing poller, cursor or stored reply. For `account_busy`, retry after the other call finishes. Keep the original reply key and payload. |
+| `upstream_auth_failed` | Have the operator check the credential and account binding. |
+| `upstream_rejected` | Inspect the bounded reason, such as unsupported typing reset or unavailable media. |
+| `rate_limited`, `upstream_timeout`, `upstream_unavailable` | Back off. Retry only when replay is safe. |
+| `upstream_protocol_error` | Stop using the invalid response. Check provider compatibility before continuing. |
+| `resource_exhausted`, `plugin_error` | Check private storage, permissions, binding consistency and capacity. Preserve all state. |
+| `partial_failure` | Preserve the known effect and follow [reply recovery](behavior.md#reply-without-duplicate-submission). |
