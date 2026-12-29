@@ -858,7 +858,11 @@ def _type_input_schema(
     args = get_args(annotation)
     if origin in (UnionType, Union):
         return {
-            "anyOf": [_type_input_schema(arg) for arg in args if arg is not type(None)]
+            "anyOf": [
+                _type_input_schema(arg, ancestors)
+                for arg in args
+                if arg is not type(None)
+            ]
         }
     if origin is list:
         item_type = args[0] if args else object
