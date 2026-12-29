@@ -8,6 +8,11 @@ owner/server IDs in the private SQLite database. Status returns public identity
 metadata, never private keys. Pairing can activate an enrollment; ordinary runtime
 caller authentication remains a later milestone. Keep trusted-local-only operation.
 
+Service credentials have a separate lifecycle. For WhatsApp, use the
+[local account enrollment, replacement and removal commands](../plugins/whatsapp/configure.md).
+Keep the provider token out of account YAML, environment variables, client
+pairing requests and logs. Pairing a client does not enroll a WhatsApp account.
+
 ## Certificate profiles, version 1
 
 All certificates use X.509 v3, P-256 keys and ECDSA/SHA-256 signatures. IDs are
