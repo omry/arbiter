@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from arbiter_server.errors import OperationError
 from arbiter_server.services import OperationDescriptor
 
-from .messages import bounded_string
+from .messages import _provider_error_code, bounded_string
 from .transport import check_response, decode_json, failure
 
 
@@ -65,6 +65,9 @@ def submit_status(runtime, operation, account, message_id, active=None):
         response_limit=16384,
     )
     try:
+        if response.status in {400, 403} and _provider_error_code(response) != 100:
+            # Code 100 is an invalid credential here. Others reject the message.
+            raise failure("upstream_rejected", "status_rejected")
         check_response(response)
         if (
             response.status != 200

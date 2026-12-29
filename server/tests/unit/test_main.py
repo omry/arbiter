@@ -4564,6 +4564,45 @@ def _test_service_plugins() -> list[ServicePlugin]:
             "first",
             "--replace-credential",
         ],
+        [
+            "config",
+            "activate",
+            "--plugin",
+            "smtp",
+            "--account",
+            "first",
+            "--forward-verify",
+        ],
+        [
+            "config",
+            "activate",
+            "--plugin",
+            "smtp",
+            "--account",
+            "first",
+            "--enroll",
+            "--forward-verify",
+        ],
+        [
+            "config",
+            "activate",
+            "--plugin",
+            "smtp",
+            "--account",
+            "first",
+            "--unenroll",
+            "--forward-verify",
+        ],
+        [
+            "config",
+            "activate",
+            "--plugin",
+            "smtp",
+            "--account",
+            "first",
+            "--unenroll",
+            "--token-stdin",
+        ],
     ],
 )
 def test_credential_admin_rejects_ambiguous_or_wrong_action_before_edits(
@@ -4593,6 +4632,76 @@ def test_optional_account_administration_keeps_existing_plugins_valid(tmp_path):
             challenge_output=lambda _: pytest.fail("challenge for unsupported hook"),
         )
     assert error.value.domain_code == "administration_unsupported"
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+@pytest.mark.parametrize("action", ["unenroll", "forward", "failed"])
+def test_account_admin_dispatches_operator_actions(
+    tmp_path, monkeypatch, capsys, action, terminal
+):
+    import io
+    from arbiter_server import main as cli
+    from arbiter_server.errors import OperationError
+
+    calls: list[dict] = []
+    output = io.StringIO()
+
+    class Plugin(SMTPServicePlugin):
+        def administer_account(self, **kwargs):
+            if kwargs["action"] != "unenroll":
+                assert kwargs["secret_input"]() == "token-canary"
+            calls.append(kwargs)
+            if action == "failed":
+                raise OperationError(
+                    "conflict",
+                    "secret-canary",
+                    plugin="smtp",
+                    domain_code="account_busy",
+                )
+            if kwargs["action"] == "unenroll":
+                return {"status": "unbound"}
+            kwargs["challenge_output"]("send one message")
+            return {"status": "ready"}
+
+    def open_terminal():
+        if not terminal:
+            raise OSError("no terminal")
+        return output
+
+    edits: list[object] = []
+    monkeypatch.setattr(cli, "discover_service_plugins", lambda names: [Plugin()])
+    monkeypatch.setattr(cli, "compose_config", lambda **kwargs: _app_config_with_smtp())
+    monkeypatch.setattr(cli, "_service_runtime_context", lambda *args: None)
+    monkeypatch.setattr(
+        cli, "_run_config_activate_account", lambda **kwargs: edits.append(kwargs) or 0
+    )
+    monkeypatch.setattr(cli, "_open_operator_terminal", open_terminal)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("token-canary\n"))
+    flags = (
+        ["--unenroll"]
+        if action == "unenroll"
+        else ["--replace-credential", "--token-stdin"]
+        + (["--forward-verify"] if action == "forward" else [])
+    )
+    code = main(
+        ["--config-dir", str(tmp_path), "config", "activate"]
+        + ["--plugin", "smtp", "--account", "primary", *flags]
+    )
+    captured = capsys.readouterr()
+    assert "canary" not in captured.out + captured.err
+    if action == "unenroll":
+        assert code == 0 and not edits
+        assert "account unbound: smtp/primary" in captured.out
+        assert calls[0]["forward_verify_requested"] is False
+    elif action == "failed":
+        assert code == 1 and "account_busy" in captured.err
+    elif terminal:
+        assert code == 0 and len(edits) == 1
+        assert calls[0]["forward_verify_requested"] is True
+    else:
+        # The missing terminal is found before the plugin can contact a provider.
+        assert code == 1 and not calls
+        assert "no_operator_terminal" in captured.err
 
 
 @pytest.mark.parametrize(

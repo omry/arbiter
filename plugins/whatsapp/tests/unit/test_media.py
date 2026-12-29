@@ -1,3 +1,4 @@
+from itertools import product
 import hashlib
 import json
 
@@ -6,7 +7,7 @@ import pytest
 from arbiter_server.artifacts import ArtifactConsumed, ArtifactStore
 from arbiter_server.errors import OperationError
 from arbiter_whatsapp.config import WhatsAppPolicy
-from arbiter_whatsapp.transport import ProviderResponse
+from arbiter_whatsapp.transport import ProviderResponse, failure
 from plugins.whatsapp.tests.unit.test_messages import (
     arguments,
     invoke,
@@ -126,6 +127,67 @@ def test_each_required_effect_precedes_io(upload_setup, operation, effect):
             op("whatsapp:" + operation, args)
         assert exc.value.code == "policy_denied"
     assert not provider.calls
+
+
+MEDIA_EFFECTS = {
+    "get_media": {"media_ingress"},
+    "download_media": {"media_ingress", "media_download"},
+    "delete_media": {"media_delete"},
+    "send_message": {"send_messages", "media_egress"},
+}
+
+
+@pytest.mark.parametrize("operation", MEDIA_EFFECTS)
+def test_every_media_policy_combination(upload_setup, operation, tmp_path):
+    runtime, provider, catalog, _ = upload_setup
+    observe(runtime)
+    names: list[str] = sorted({e for need in MEDIA_EFFECTS.values() for e in need})
+    args = (
+        arguments(message={"type": "audio", "audio": {"id": "a"}})
+        if operation == "send_message"
+        else ARGS
+    )
+
+    calls = []
+
+    def request(*args, **kwargs):
+        calls.append(args)
+        raise failure("upstream_unavailable", "synthetic")
+
+    provider.request = request
+
+    def artifacts():
+        # Locks and private state may change. A denied call creates no artifact.
+        return sorted(p for p in tmp_path.rglob("*") if "whatsapp" not in p.parts)
+
+    files = artifacts()
+    for values in product([True, False], repeat=len(names)):
+        policy = dict(zip(names, values))
+        runtime.policies["default"] = WhatsAppPolicy(**policy)
+        allowed = all(policy[effect] for effect in MEDIA_EFFECTS[operation])
+        calls.clear()
+        try:
+            catalog.invoke_operation("whatsapp:" + operation, args)
+        except OperationError as error:
+            assert (error.code == "policy_denied") is not allowed
+        else:
+            assert allowed
+        assert len(calls) == int(allowed)
+        with runtime.state.database() as db:
+            # Clear a permitted attempt. A denied one must have reserved nothing.
+            count = db.execute("DELETE FROM replies").rowcount
+        assert count == int(allowed and operation == "send_message")
+        assert artifacts() == files
+
+
+@pytest.mark.parametrize("operation", ["get_media", "download_media", "delete_media"])
+def test_ambiguous_media_rejection_also_names_the_credential(upload_setup, operation):
+    _, provider, catalog, _ = upload_setup
+    provider.responses = [ProviderResponse(400, b'{"error":{"code":100}}')]
+    with pytest.raises(OperationError) as error:
+        catalog.invoke_operation("whatsapp:" + operation, ARGS)
+    assert error.value.domain_code == "media_unavailable"
+    assert "credential" in error.value.message
 
 
 @pytest.mark.parametrize(

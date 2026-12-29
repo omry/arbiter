@@ -15,6 +15,16 @@ from arbiter_server.services import ConfigCheckError, ConfigCheckIssue
 class WhatsAppAccount:
     credential: Any = "whatsapp/default"
     policy: Any = "default"
+    # Days of source and reply history to keep. The default matches the
+    # provider's documented update retention.
+    history_days: Any = 30
+
+
+@dataclass(frozen=True)
+class ResolvedAccount:
+    credential: str
+    policy: str
+    history_days: int
 
 
 @dataclass
@@ -78,7 +88,7 @@ def reference(value: object) -> str:
 
 def validate_config(
     accounts: Mapping[str, object], policies: Mapping[str, object]
-) -> tuple[dict[str, WhatsAppAccount], dict[str, WhatsAppPolicy]]:
+) -> tuple[dict[str, ResolvedAccount], dict[str, WhatsAppPolicy]]:
     try:
         typed_policies: dict[str, WhatsAppPolicy] = {}
         known = {f.name for f in fields(WhatsAppPolicy)}
@@ -87,11 +97,11 @@ def validate_config(
             if set(values) - known or any(type(v) is not bool for v in values.values()):
                 raise ValueError("policy fields must be known exact booleans")
             typed_policies[name] = WhatsAppPolicy(**values)
-        typed_accounts: dict[str, WhatsAppAccount] = {}
+        typed_accounts: dict[str, ResolvedAccount] = {}
         seen: set[str] = set()
         for name, raw in accounts.items():
             values = plain(raw)
-            if set(values) - {"credential", "policy"}:
+            if set(values) - {"credential", "policy", "history_days"}:
                 raise ValueError("unknown WhatsApp account fields")
             account = WhatsAppAccount(**values)
             ref = reference(account.credential)
@@ -101,8 +111,15 @@ def validate_config(
                 or ref in seen
             ):
                 raise ValueError("missing policy or duplicate credential reference")
+            if (
+                type(account.history_days) is not int
+                or not 1 <= account.history_days <= 3650
+            ):
+                raise ValueError("history_days must be an integer from 1 to 3650")
             seen.add(ref)
-            typed_accounts[name] = account
+            typed_accounts[name] = ResolvedAccount(
+                ref, account.policy, account.history_days
+            )
         return typed_accounts, typed_policies
     except (ValueError, TypeError):
         raise ConfigCheckError(

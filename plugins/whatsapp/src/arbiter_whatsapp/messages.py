@@ -200,27 +200,26 @@ def _provider_error_code(response):
     return None
 
 
+def not_sent_error(response) -> OperationError | None:
+    """Classify responses that prove the message was not sent but may be later.
+
+    The provider documents every 4xx, and 503 with code 131016, as not sent. The
+    caller releases the reservation for these, so an identical call can succeed.
+    """
+    provider_code = _provider_error_code(response)
+    if response.status == 429:
+        return failure("rate_limited", "provider_rate_limited", transient="yes")
+    if response.status == 503 and provider_code == 131016:
+        return failure("upstream_unavailable", "message_refused", transient="yes")
+    if response.status == 401 or (response.status == 400 and provider_code == 100):
+        return failure("upstream_auth_failed", "credential_rejected")
+    return None
+
+
 def refused_result(response):
+    """Return a stored refusal of the content or recipient."""
     if 400 <= response.status < 500:
-        if response.status == 401:
-            return failure("upstream_auth_failed", "credential_rejected").to_dict()[
-                "error"
-            ]
-        provider_code = _provider_error_code(response)
-        if response.status == 400 and provider_code == 100:
-            return failure("upstream_auth_failed", "credential_rejected").to_dict()[
-                "error"
-            ]
-        if response.status == 403 and provider_code == 131005:
-            return failure("upstream_rejected", "message_refused").to_dict()["error"]
-        if response.status == 429:
-            return failure("rate_limited", "provider_rate_limited").to_dict()["error"]
         return failure("upstream_rejected", "message_refused").to_dict()["error"]
-    if response.status == 503:
-        if _provider_error_code(response) == 131016:
-            return failure(
-                "upstream_unavailable", "message_refused", transient="yes"
-            ).to_dict()["error"]
     return None
 
 
@@ -289,6 +288,20 @@ def send_message(runtime, account, participant_id, message, reply_to_message_id=
                 # Any transport failure without proof of non-submission is uncertain.
                 pass
             else:
+                not_sent = not_sent_error(response)
+                if not_sent is not None:
+                    if keyed:
+                        try:
+                            runtime.state.finish_reply(
+                                binding.provider_id, reply_to_message_id, None, None
+                            )
+                        except OperationError:
+                            raise failure(
+                                "plugin_error",
+                                "reply_result_not_recorded",
+                                replay="unsafe",
+                            ) from None
+                    raise not_sent
                 if 200 <= response.status < 300:
                     accepted = accepted_result(response, participant_id)
                     if accepted is not None:
@@ -323,6 +336,6 @@ def send_message(runtime, account, participant_id, message, reply_to_message_id=
                 return replay_result("refused", refused)
             return {**outcome, "idempotency_replayed": False}
     except OperationError as error:
-        if error.domain_code == "enrollment_in_progress":
+        if error.domain_code == "account_busy":
             raise failure("conflict", "reply_in_progress", transient="yes") from None
         raise

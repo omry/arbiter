@@ -4442,12 +4442,15 @@ def _run_config_account_activation(
     enroll: bool = False,
     replace_credential: bool = False,
     token_stdin: bool = False,
+    forward_verify: bool = False,
+    unenroll: bool = False,
 ) -> int:
-    administration = enroll or replace_credential
-    if (administration or token_stdin) and (
+    administration = enroll or replace_credential or unenroll
+    if (administration or token_stdin or forward_verify) and (
         action != "activate"
-        or not administration
-        or (enroll and replace_credential)
+        or enroll + replace_credential + unenroll != 1
+        or (unenroll and token_stdin)
+        or (forward_verify and not replace_credential)
         or option_plugin is None
         or option_account is None
         or len(option_plugin.split(",")) != 1
@@ -4465,8 +4468,13 @@ def _run_config_account_activation(
             config_name=config_name,
             plugin_name=option_plugin,
             account_name=option_account,
-            action="replace" if replace_credential else "enroll",
+            action=(
+                "replace"
+                if replace_credential
+                else "unenroll" if unenroll else "enroll"
+            ),
             token_stdin=token_stdin,
+            forward_verify=forward_verify,
         )
     if option_plugin is None and option_account is None:
         return _run_config_activation_summary(
@@ -4538,6 +4546,7 @@ def _run_plugin_account_administration(
     account_name: str,
     action: str,
     token_stdin: bool,
+    forward_verify: bool = False,
 ) -> int:
     try:
         if not _validate_bootstrap_object_args(plugin_name, account_name):
@@ -4551,14 +4560,16 @@ def _run_plugin_account_administration(
             return 2
         with ExitStack() as stack:
             terminal: TextIO | None = None
-            status = _run_config_activate_account(
-                config_dir=config_dir,
-                config_name=config_name,
-                plugins=[plugin_name],
-                name=account_name,
-            )
-            if status:
-                return status
+            # Unenrollment changes only the private binding, not configuration.
+            if action != "unenroll":
+                status = _run_config_activate_account(
+                    config_dir=config_dir,
+                    config_name=config_name,
+                    plugins=[plugin_name],
+                    name=account_name,
+                )
+                if status:
+                    return status
             cfg = compose_config(
                 config_dir=config_dir,
                 config_name=config_name,
@@ -4570,9 +4581,20 @@ def _run_plugin_account_administration(
             def read_secret() -> str:
                 nonlocal terminal
                 # The plugin first checks for an already committed binding.
-                # New enrollment proves terminal availability before provider I/O.
-                if action == "enroll":
-                    terminal = stack.enter_context(_open_operator_terminal())
+                # Prove terminal availability before provider I/O when the plugin
+                # must show the operator a challenge or an instruction.
+                if action == "enroll" or forward_verify:
+                    try:
+                        terminal = stack.enter_context(_open_operator_terminal())
+                    except OSError:
+                        raise OperationError(
+                            "plugin_error",
+                            "No operator terminal is available.",
+                            plugin=plugin_name,
+                            domain_code="no_operator_terminal",
+                            transient="no",
+                            replay="safe",
+                        ) from None
                 return _read_account_secret(token_stdin=token_stdin)
 
             def show_challenge(value: str) -> None:
@@ -4590,10 +4612,12 @@ def _run_plugin_account_administration(
                 runtime_context=_service_runtime_context(cfg, service_plugin),
                 secret_input=read_secret,
                 challenge_output=show_challenge,
+                forward_verify_requested=forward_verify,
             )
-            if not isinstance(result, Mapping) or result.get("status") != "ready":
+            expected = "unbound" if action == "unenroll" else "ready"
+            if not isinstance(result, Mapping) or result.get("status") != expected:
                 raise ValueError("administration did not report readiness")
-        print(f"account ready: {plugin_name}/{account_name}")
+        print(f"account {expected}: {plugin_name}/{account_name}")
         return 0
     except (KeyboardInterrupt, EOFError):
         print_cli_error(
@@ -4601,10 +4625,14 @@ def _run_plugin_account_administration(
             area="config",
         )
         return 1
-    except Exception:
+    except Exception as error:
         # Provider bodies, exception diagnostics and secrets never reach CLI output.
+        # A plugin's domain code is a fixed public name, so it is safe to show.
+        reason = error.domain_code if isinstance(error, OperationError) else None
         print_cli_error(
-            "account administration failed; configuration is preserved; inspect account readiness before retrying",
+            "account administration failed"
+            + (f" ({reason})" if reason else "")
+            + "; configuration is preserved; inspect account readiness before retrying",
             area="config",
         )
         return 1
@@ -5046,6 +5074,16 @@ def _build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help="verify a replacement credential for one enrolled account",
         )
+        administration_group.add_argument(
+            "--unenroll",
+            action="store_true",
+            help="remove one account's stored credential and keep its history",
+        )
+        activation.add_argument(
+            "--forward-verify",
+            action="store_true",
+            help="with --replace-credential, verify an empty chat using one new message",
+        )
         activation.add_argument(
             "--token-stdin",
             action="store_true",
@@ -5247,6 +5285,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             enroll=namespace.enroll,
             replace_credential=namespace.replace_credential,
             token_stdin=namespace.token_stdin,
+            forward_verify=namespace.forward_verify,
+            unenroll=namespace.unenroll,
         )
     if namespace.command == "env" and namespace.env_command == "check":
         return _run_env_check(

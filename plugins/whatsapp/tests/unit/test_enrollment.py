@@ -605,6 +605,7 @@ def test_plugin_config_projection_and_missing_dependencies(tmp_path):
     assert plugin.public_account_config(WhatsAppAccount()) == {
         "credential": "whatsapp/default",
         "policy": "default",
+        "history_days": 30,
     }
     assert plugin.public_policy_config(WhatsAppPolicyConfig())["updates"] is True
     assert (
@@ -643,7 +644,7 @@ def test_unknown_action_and_replacement_without_binding(tmp_path):
 
 @pytest.mark.parametrize(
     "malformed",
-    ["object", "entry", "changes", "product", "contacts", "timestamp", "text"],
+    ["object", "entry", "changes", "product", "contacts"],
 )
 def test_malformed_enrollment_page_never_issues_a_challenge(tmp_path, malformed):
     response = page(text="untrusted")
@@ -657,12 +658,8 @@ def test_malformed_enrollment_page_never_issues_a_challenge(tmp_path, malformed)
         value["entry"][0]["changes"] = []
     elif malformed == "product":
         message_value["messaging_product"] = "other"
-    elif malformed == "contacts":
-        message_value["contacts"] = "invalid"
-    elif malformed == "timestamp":
-        message_value["messages"][0]["timestamp"] = 123
     else:
-        message_value["messages"][0]["text"]["body"] = []
+        message_value["contacts"] = "invalid"
     admin, store, provider, _ = administrator(
         tmp_path, [ProviderResponse(200, json.dumps(value).encode())]
     )
@@ -735,14 +732,10 @@ def test_identity_cannot_change_during_challenge(tmp_path):
         "status-kind",
     ],
 )
-def test_malformed_known_fields_cannot_authorize_replacement(tmp_path, damage):
+def test_malformed_records_are_skipped_without_blocking_administration(
+    tmp_path, damage
+):
     challenge = []
-    admin, store, provider, _ = administrator(
-        tmp_path, [ProviderResponse(204), lambda: page(text=challenge[-1])]
-    )
-    admin.run("enroll", "whatsapp/first", lambda: "old-token", challenge.append)
-    path = store.state.path / "bindings" / (reference_key("whatsapp/first") + ".json")
-    before = path.read_bytes()
     data = json.loads(page(text="irrelevant").body)
     value = data["entry"][0]["changes"][0]["value"]
     message = value["messages"][0]
@@ -813,20 +806,32 @@ def test_malformed_known_fields_cannot_authorize_replacement(tmp_path, damage):
                 "status-kind": "status",
             }[damage]
         ] = None
-    provider.responses = [
-        ProviderResponse(200, json.dumps(data).encode()),
-        ProviderResponse(204),
-    ]
-    with pytest.raises(OperationError) as error:
-        admin.run(
-            "replace",
-            "whatsapp/first",
-            lambda: "candidate-token",
-            lambda _: pytest.fail("replacement challenge"),
-        )
-    assert error.value.code == "upstream_protocol_error"
-    assert path.read_bytes() == before
-    assert store.snapshot("whatsapp/first").token == "old-token"
+
+    def damaged(offset):
+        # Keep the challenge text in the damaged record. It must never match.
+        if "text" in message and isinstance(message["text"], dict) and challenge:
+            message["text"]["body"] = challenge[-1]
+        data["next_offset"] = offset
+        return ProviderResponse(200, json.dumps(data).encode())
+
+    message_is_valid = damage in {"contact", "profile"} or damage.startswith("status")
+    responses = [lambda: damaged(1), ProviderResponse(204)]
+    if not message_is_valid:
+        responses.append(lambda: damaged(2))
+    responses.append(lambda: page(3, text=challenge[-1]))
+    admin, store, provider, _ = administrator(tmp_path, responses)
+    result = admin.run(
+        "enroll", "whatsapp/first", lambda: "old-token", challenge.append
+    )
+    assert result["status"] == "ready" and not provider.responses
+    provider.responses = [lambda: damaged(1)]
+    admin.run(
+        "replace",
+        "whatsapp/first",
+        lambda: "candidate-token",
+        lambda _: pytest.fail("replacement challenge"),
+    )
+    assert store.snapshot("whatsapp/first").token == "candidate-token"
     with store.state.database() as db:
         assert db.execute("SELECT normal_offset FROM agents").fetchone() == (None,)
 
