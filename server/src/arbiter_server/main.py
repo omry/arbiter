@@ -4444,6 +4444,7 @@ def _run_config_account_activation(
     token_stdin: bool = False,
     forward_verify: bool = False,
     unenroll: bool = False,
+    overrides: Sequence[str] = (),
 ) -> int:
     administration = enroll or replace_credential or unenroll
     if (administration or token_stdin or forward_verify) and (
@@ -4475,6 +4476,7 @@ def _run_config_account_activation(
             ),
             token_stdin=token_stdin,
             forward_verify=forward_verify,
+            overrides=overrides,
         )
     if option_plugin is None and option_account is None:
         return _run_config_activation_summary(
@@ -4547,6 +4549,7 @@ def _run_plugin_account_administration(
     action: str,
     token_stdin: bool,
     forward_verify: bool = False,
+    overrides: Sequence[str] = (),
 ) -> int:
     try:
         if not _validate_bootstrap_object_args(plugin_name, account_name):
@@ -4570,11 +4573,19 @@ def _run_plugin_account_administration(
                 )
                 if status:
                     return status
-            cfg = compose_config(
-                config_dir=config_dir,
-                config_name=config_name,
-                enforce_runtime_permissions=True,
-            )
+            try:
+                # Use the server's own overrides. They can move the private data
+                # directory, for example in a container deployment.
+                cfg = compose_config(
+                    config_dir=config_dir,
+                    config_name=config_name,
+                    overrides=overrides,
+                    enforce_runtime_permissions=True,
+                )
+            except (CompactHydraException, ValueError) as error:
+                # No credential has been read yet. Show the configuration problem.
+                print_cli_error(str(error), area="config")
+                return 1
             accounts = service_accounts_for(cfg, plugin_name) or {}
             policies = service_policies_for(cfg, plugin_name)
 
@@ -4839,6 +4850,13 @@ def _plugin_bootstrap_files(
     return files
 
 
+def _config_override(value: str) -> str:
+    # Accounts are selected with options. Reject a positional account or plugin.
+    if "=" not in value:
+        raise argparse.ArgumentTypeError(f"unrecognized arguments: {value}")
+    return value
+
+
 def _add_override_arguments(parser: argparse.ArgumentParser, *, help_text: str) -> None:
     parser.add_argument(
         "overrides",
@@ -5089,6 +5107,14 @@ def _build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help="read the provider token from bounded standard input",
         )
+        if activation_action == "activate":
+            activation.add_argument(
+                "overrides",
+                nargs="*",
+                type=_config_override,
+                metavar="KEY=VALUE",
+                help="server config overrides used by account administration",
+            )
 
     bootstrap = subcommands.add_parser(
         "bootstrap",
@@ -5287,6 +5313,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             token_stdin=namespace.token_stdin,
             forward_verify=namespace.forward_verify,
             unenroll=namespace.unenroll,
+            overrides=getattr(namespace, "overrides", ()),
         )
     if namespace.command == "env" and namespace.env_command == "check":
         return _run_env_check(
