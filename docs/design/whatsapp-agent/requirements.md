@@ -22,6 +22,10 @@ The [interview summary](supporting/requirements/approval-summary.md), [public-co
 - Keep media ingress, download, egress and deletion independently configurable. Download cannot bypass denied ingress; sending media requires both sending and egress permission.
 - Verify an operator-supplied replacement credential against the enrolled provider identity before activation. Failed verification preserves the committed local credential.
 - Establish the first binding through a fresh creator-chat challenge within local account registration. Unfinished setup preserves configuration and can restart with a fresh challenge.
+- Do not initialize a normal cursor from a nonzero initial offset after an empty `204`. Only offset zero or a validated forward `200` response may establish the first normal cursor. Replay keeps its explicit continuation separate.
+- Keep envelope failures fail-closed, but represent bounded message-level projection failures as explicit unsupported updates so a trustworthy page cursor can advance. Retry an oversized page with a smaller bounded limit before declaring the page unavailable.
+- Allow an operator-only credential unenrollment that removes the live token, leaves the account unbound, and retains provider identity plus source/reply history. Re-enrollment is required before agent operations resume.
+- Keep source and reply history for a configurable window per account, `history_days`. The default is 30 days, which matches the provider's documented update retention. Delete history older than the window. A message older than the account's history cutoff can never authorize a keyed reply, so deleting its records cannot cause a duplicate reply. This relies on the provider keeping a message's timestamp unchanged; a changed timestamp on an already deleted message cannot be detected. The cutoff never moves backwards, including when the operator lengthens the window. An account has no lifetime message limit.
 
 ## Administration and trust
 
@@ -35,13 +39,15 @@ Reject unknown or unmapped operations and malformed policy before provider work.
 
 ### Updates and replies
 
-The caller selects an explicit initial offset. Empty polls retain a known request offset. Normal continuation persists the provider's exact cursor. Replay returns a separate continuation without advancing normal polling. Fetch, decoding or storage failures must not lose the committed continuation.
+The caller selects an explicit initial offset. An empty initial poll at offset zero is valid. An empty initial poll at a nonzero offset does not initialize normal continuation until a validated forward page proves that offset. Normal continuation persists the provider's exact cursor. Replay returns a separate continuation without advancing normal polling. Fetch, decoding or storage failures must not lose the committed continuation.
+
+Envelope validation remains fail-closed. A bounded message-level projection failure returns an explicit unsupported update that preserves any trustworthy identity, participant and timestamp, then commits the page cursor. An oversized page is retried with a smaller limit within the operation budget. A page without a trustworthy cursor or provider identity still fails without advancing.
 
 Observing a message does not mark it replied to. Retained replay can return it again. Reply admission binds an observed source to its account, participant and outbound payload. Identical repeated calls return the stored outcome; a different payload for the same source conflicts.
 
 Reserve durably before submission. An interrupted or uncertain submission must remain uncertain and must not cause an automatic resend. Report accepted delivery separately from unknown delivery. Provider acceptance followed by local recording failure must report partial failure with unsafe retry guidance. A failure proven to precede submission may release its reservation.
 
-Retain source and reply state for every provider-supported replay of that source. Define crash recovery, multi-process exclusion, cleanup and storage-exhaustion behavior in the detailed design. Retained provider replay supplies recovery only while the provider retains the messages; this is not exactly-once update delivery.
+Retain source and reply state for the account's configured history window. Once a message is older than the persisted history cutoff, delete its records and never admit a keyed reply to it, even if the provider returns it again. Polling and replay still return such a message for reading. Define crash recovery, multi-process exclusion, cleanup and storage-exhaustion behavior in the detailed design. Retained provider replay supplies recovery only while the provider retains the messages; this is not exactly-once update delivery.
 
 ### Media and statuses
 
@@ -53,16 +59,17 @@ Only a confirmed provider deletion returns success. An indistinguishable unavail
 
 ### Enrollment and replacement
 
-An unbound account is unavailable to agent operations. Registration uses a bounded read-only scan followed by a new unpredictable creator-chat challenge. Verification leaves normal polling state unchanged. Publish the verified identity and credential together. Reject conflicting local bindings and preserve cursor and reply state.
+An unbound account is unavailable to agent operations. Registration uses a bounded read-only scan followed by a new unpredictable creator-chat challenge. Replacement succeeds after one validated identity-bearing response. If the zero-offset scan is empty or inconclusive, the operator may explicitly request one bounded forward verification while causing a fresh creator-chat update. This remains read-only and does not change normal polling state. Publish the verified identity and credential together. Reject conflicting local bindings and preserve cursor and reply state.
 
-Cancellation, timeout and interruption before publication preserve account configuration and leave the account unbound. A new attempt requires a fresh challenge. After uncertain publication, inspect committed state before retrying; never overwrite an existing valid binding during recovery. Requests use one complete committed identity/credential snapshot.
+Cancellation, timeout and interruption before publication preserve account configuration and leave the account unbound. A new attempt requires a fresh challenge. After uncertain publication, inspect committed state before retrying; never overwrite an existing valid binding during recovery. Requests use one complete committed identity/credential snapshot. Operator unenrollment removes the token and marks the account unbound without erasing provider identity or source/reply history.
 
 ## Acceptance and evidence
 
 - Exercise policy decisions through the real operation entry points, including multi-effect denial and malformed configuration.
-- Verify explicit initial offsets, empty/status-only pages, replay isolation, exact provider identities and safe decoding failures.
+- Verify explicit initial offsets, nonzero empty-page handling, empty/status-only pages, replay isolation, exact provider identities, unsupported-message cursor advancement and safe decoding failures.
 - Verify reply conflicts, repeated calls, process crashes on both sides of submission and recovery after uncertain outcomes without resending.
-- Verify fresh enrollment, wrong-chat rejection, cancel/reopen behavior, concurrent aliases, interrupted publication and same-agent replacement.
+- Verify that expired history is deleted, that a replayed expired message is readable but cannot be answered, that shortening or lengthening `history_days` never re-admits an expired message, that a wrong future timestamp does not expire messages still inside the window, and that an account continues past any number of messages.
+- Verify fresh enrollment, wrong-chat rejection, cancel/reopen behavior, concurrent aliases, interrupted publication, empty-scan forward verification, unenrollment and same-agent replacement.
 - Verify artifact capability checks, concurrent HTTP/plugin consumption, provider origin checks, bounded reads, digest failures and deletion outcomes.
 - Verify credential and diagnostic redaction, local permissions and durable publication on each supported platform.
 - Review the complete design independently for security before implementation admission. Run integrated implementation and security acceptance before rollout.

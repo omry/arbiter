@@ -1,0 +1,248 @@
+--- accepted/implementation-plan.md
++++ current/implementation-plan.md
+@@ -1,14 +1,14 @@
+ ---
+ plan_key: whatsapp-account-plugin
+ slice_convention: hierarchical-v1
+-slice_inventory: {"executable": false, "path": "slices.json", "sha256": "2dc057085e46b4315a80112f7c71f7ecf6dc2182fb8a475185c60d9ca1c486fe"}
++slice_inventory: {"executable": false, "path": "slices.json", "sha256": "550b5713d6a6f4eee98630b97874a1dd3ed78ab15db95cd7eb31d1bfe92b8c9b"}
+ ---
+ 
+ # WhatsApp plugin engineering and delivery plan
+ 
+-This is the successor engineering specification for the retained [requirements](requirements.md) and [architecture](high-level-design.md). The owner-approved predecessor preimages and seven-slice scope remain recorded in [supporting/high-level-design/architecture-approval.md](supporting/high-level-design/architecture-approval.md) and [supporting/implementation-plan/approval-record.md](supporting/implementation-plan/approval-record.md). This document adds the reviewed successor corrections and therefore requires current owner acceptance before implementation admission. The one ordered planning inventory is [slices.json](slices.json); [overview.md](overview.md) renders delivery status from the retained campaign separately from each slice's planning `state`. Estimates and evidence limitations appear below and in [fresh engineering evidence](supporting/implementation-plan/evidence-notes.md).
+-
+-The linked approval record accepts only the predecessor bytes and seven-slice scope. The exact provider source version and tested-account eligibility in [supporting/implementation-plan/provider-source-notes.md](supporting/implementation-plan/provider-source-notes.md) remain inputs, not current approval of this successor. Historical agent-authored live-result claims supply no approval. Formal design readiness requires current review closure and current owner acceptance of this successor scope. The current checkout may contain predecessor implementation, but this plan does not claim those bytes satisfy the successor or authorize product implementation or deployment. Linux primitive probes passed; complete runtime, real-endpoint and platform acceptance belongs to implementation before rollout.
++This is the successor engineering specification for the retained [requirements](requirements.md) and [architecture](high-level-design.md). The owner-approved predecessor preimages and seven-slice scope remain recorded in [supporting/high-level-design/architecture-approval.md](supporting/high-level-design/architecture-approval.md) and [supporting/implementation-plan/approval-record.md](supporting/implementation-plan/approval-record.md). This document adds the reviewed successor corrections, which the owner [accepted on 2026-12-29](supporting/implementation-plan/successor-approval-record.md). The one ordered planning inventory is [slices.json](slices.json); [overview.md](overview.md) renders delivery status from the retained campaign separately from each slice's planning `state`. Estimates and evidence limitations appear below and in [fresh engineering evidence](supporting/implementation-plan/evidence-notes.md).
++
++The predecessor approval record accepts only the predecessor bytes and seven-slice scope. The successor record accepts this design. The exact provider source version and tested-account eligibility in [supporting/implementation-plan/provider-source-notes.md](supporting/implementation-plan/provider-source-notes.md) remain inputs, not current approval of this successor. Historical agent-authored live-result claims supply no approval. Formal design readiness also requires current review closure. The current checkout may contain predecessor implementation, but this plan does not claim those bytes satisfy the successor. The owner acceptance permits preparing the code updates; it does not authorize merging, release or deployment. Linux primitive probes passed; complete runtime, real-endpoint and platform acceptance belongs to implementation before rollout.
+ 
+ ## Ownership and compatibility
+ 
+@@ -18,7 +18,7 @@
+ 
+ The plugin depends on a server release that contains its actual optional administration dispatch, nested schema generator and bounded artifact reader; set that exact minimum at implementation, retaining the current compatibility upper bound. A package must not claim compatibility with older servers missing these interfaces. Existing plugins need no hook and retain scalar/list validation and activation behavior. Until integration acceptance, this optional package is under development; intermediate slices register only implemented operations and do not ship successful placeholder handlers.
+ 
+-The final slice (`whatsapp-account-plugin/7.1.1`) includes package discovery, test/lint lists, explicit release-package/notes/install maps and the zero-code suite dependency. It is a successor integration slice, not a substitute for the changed implementation slices. It cannot be admitted until slices 1, 2, 3, 5 and 8 are qualified against their successor acceptance, even though the retained delivery table records predecessor work as done. `meta:all` continues to select only that dependency bundle. A new plugin release does not implicitly publish server or suite packages. Affected published packages receive their own towncrier fragments; this design-only change itself is not a released runtime feature.
++The final slice (`whatsapp-account-plugin/7.1.1`) includes package discovery, test/lint lists, explicit release-package/notes/install maps and the zero-code suite dependency. It is a successor integration slice, not a substitute for the changed implementation slices. It cannot be admitted until slices 1, 2, 3, 5, 6 and 8 are qualified against their successor acceptance, even though the retained delivery table records predecessor work as done. `meta:all` continues to select only that dependency bundle. A new plugin release does not implicitly publish server or suite packages. Affected published packages receive their own towncrier fragments; this design-only change itself is not a released runtime feature.
+ 
+ ## Configuration and admission
+ 
+@@ -65,7 +65,7 @@
+ 
+ ## Enrollment and replacement sequences
+ 
+-Acquire the selected reference's poll lock nonblocking; another attempt returns `conflict/enrollment_in_progress`. Inspect local state before provider I/O. An already valid binding reports complete for enrollment. Replacement requires that existing binding. Never acquire an account lock while holding the root binding lock; take account lock first, then root lock only for local inspection/publication. No root binding lock spans a provider request.
++Acquire the selected reference's poll lock nonblocking; contention returns `conflict/account_busy`, transient `yes`, replay `safe`. Its guidance says that the running server or another command is using the account, and to stop the server or pause polling and retry. The same code covers contention from runtime polls and unenrollment. Inspect local state before provider I/O. An already valid binding reports complete for enrollment. Replacement requires that existing binding. Never acquire an account lock while holding the root binding lock; take account lock first, then root lock only for local inspection/publication. No root binding lock spans a provider request.
+ 
+ For new enrollment, scan updates from zero using `limit=100`, `timeout=0`, at most 300 request starts and 1,500 seconds. The administrative scanner validates the envelope, provider identity and cursor before inspecting records. A syntactically valid page may skip a message-level projection failure and continue. Only a fully validated creator text message can match the challenge. A skipped record, unsupported status or placeholder never matches the challenge. If a response exceeds 4 MiB, retry the same requested offset with `limit=25`, then `limit=1`, using the same three-start bound, pacing and backoff rules. If the limit-1 response is still oversized, return bounded unavailable and leave enrollment or replacement unchanged. The provider permits 15 update requests per rolling 60 seconds. One administrative scanner owns all request starts, including connect retries, with at least 4.1 seconds between starts measured by a monotonic clock. Disable hidden transport retries for these requests. On 429, retain the exact requested offset and back off for 4.1, 8.2, 16.4, 32.8, then 60 seconds; the next start must satisfy both pacing and backoff deadlines. Reset backoff after a non-429 response. Every request, retry and wait counts within the original request/time budget. Recheck both budgets immediately before starting a request; do not start another request after exhaustion. An in-flight DNS call retains the transport's declared wall-time limitation. This pacing prevents this invocation from exceeding the quota; it is not a global limiter for unsupported concurrent external roots.
+ 
+@@ -79,7 +79,7 @@
+ 
+ ### Unenrollment state transition
+ 
+-`--unenroll` acquires the reference poll lock, then the account send lock, then the root binding lock, in that order. It does not start provider I/O or run the normal configuration activation edit. If the binding is already an unbound marker, it removes only stale files matching the exact pending pattern and returns `unchanged/unbound` with exit 0. If the binding file is absent or the store is inconsistent, it returns `plugin_error/recovery_required` and does not create a replacement marker or restore a token. For a bound record, it verifies the store UUID and provider identity, removes matching pending files, fsyncs the binding directory, and atomically replaces the binding with the validated `state: "unbound", token: null` marker before returning `unbound`. Any malformed or unexpected file fails closed. The locks exclude in-flight polls and keyed sends; an operation that already holds an earlier complete snapshot may finish, while no new operation can obtain a token after the marker is durable. Provider identity, agents, sources and replies remain unchanged. A later enrollment must use the same configured reference and the retained provider identity, and a duplicate keyed reply after unenroll/re-enroll replays the stored result without a second submission. Lock contention returns `conflict/unenrollment_in_progress` for an operator retry. Cleanup or publication uncertainty returns `plugin_error/recovery_required`; unenrollment never republishes the prior token, and a rerun only confirms a durable unbound marker or reports recovery_required.
++`--unenroll` acquires the reference poll lock, then the account send lock, then the root binding lock, in that order. It does not start provider I/O or run the normal configuration activation edit. If the binding is already an unbound marker, it removes only stale files matching the exact pending pattern and returns `unchanged/unbound` with exit 0. If the binding file is absent or the store is inconsistent, it returns `plugin_error/recovery_required` and does not create a replacement marker or restore a token. For a bound record, it verifies the store UUID and provider identity, removes matching pending files, fsyncs the binding directory, and atomically replaces the binding with the validated `state: "unbound", token: null` marker before returning `unbound`. Any malformed or unexpected file fails closed. The locks exclude in-flight polls and keyed sends; an operation that already holds an earlier complete snapshot may finish, while no new operation can obtain a token after the marker is durable. Provider identity, agents, sources and replies remain unchanged. A later enrollment must use the same configured reference and the retained provider identity, and a duplicate keyed reply after unenroll/re-enroll replays the stored result without a second submission. Lock contention returns `conflict/account_busy` for an operator retry. Cleanup or publication uncertainty returns `plugin_error/recovery_required`; unenrollment never republishes the prior token, and a rerun only confirms a durable unbound marker or reports recovery_required.
+ 
+ ## Durable cursor, source and reply state
+ 
+@@ -94,7 +94,7 @@
+ | `sources` | primary key `(provider_id, message_id)`; participant, integer provider timestamp, message type; foreign key to agent; index on `(provider_id, timestamp)` |
+ | `replies` | primary/foreign key `(provider_id, message_id)` to source; participant, canonical payload SHA256, state `pending/accepted/refused/unknown`, bounded result or safe error |
+ 
+-Store no message body/backlog, signed media URL, artifact capability or token in SQLite. Bound identity/message fields to 512 UTF-8 bytes, participant to 256, and stored result/error to 4 KiB. A duplicate source with inconsistent participant/type/timestamp is a protocol error and rolls back the whole page. Keep source and reply rows across policy changes and restarts until the history window below removes them.
++Store no message body/backlog, signed media URL, artifact capability or token in SQLite. Bound identity/message fields to 512 UTF-8 bytes, participant to 256, and stored result/error to 4 KiB. If the provider returns a stored source again with a different participant, type or timestamp, keep the stored source unchanged, return the changed message as an unsupported placeholder and commit the page. One changed record cannot block the cursor. Keep source and reply rows across policy changes and restarts until the history window below removes them.
+ 
+ A valid message timestamp is a canonical decimal string of whole Unix seconds from 0 through 253402300799, without a sign or leading zeros. Any other value, including a millisecond-scale value, is a message-level projection failure. Store and compare timestamps as integers.
+ 
+@@ -107,7 +107,7 @@
+ 3. Insert or check sources whose timestamp is at or above the cutoff. Never insert a source below the cutoff.
+ 4. Commit the normal cursor when the operation is a normal poll.
+ 
+-This gives one safety invariant: a source or reply row is deleted only when its message timestamp is below the persisted cutoff, and no message below the persisted cutoff is ever inserted as a source. A deleted message therefore cannot become replyable again. The invariant does not depend on provider expiry. It relies on the provider returning the same timestamp for the same message ID; the plan already treats a mismatch on a retained source as a protocol error.
++This gives one safety invariant: a source or reply row is deleted only when its message timestamp is below the persisted cutoff, and no message below the persisted cutoff is ever inserted as a source. A deleted message therefore cannot become replyable again. The invariant does not depend on provider expiry. It relies on the provider returning the same timestamp for the same message ID; a changed timestamp on a retained source never replaces the stored one.
+ 
+ A message below the cutoff is still returned by polling and replay with its normal projection. A keyed reply to it returns the existing `validation_error/unknown_reply_source` before transport, with guidance that the message may be older than `history_days`. A repeated keyed call whose record was deleted returns the same error. It never submits again. `reserve_reply` also compares the source timestamp with the persisted cutoff in its transaction and refuses a new reservation below it. This covers an expired source that is waiting for a later deletion batch, and a source that stayed only because its reply was pending and whose reservation was then released by a proven pre-submission failure. An existing reply row on such a source still returns its stored result, conflict or `unknown` as defined below.
+ 
+@@ -141,7 +141,7 @@
+ 
+ After policy/argument/readiness checks, acquire the account send lock nonblocking. Failure returns `conflict/reply_in_progress` with safe same-key retry guidance. Under lock, compare or create the reservation in a committed transaction. Existing participant/payload mismatch returns `reply_payload_conflict`. Matching accepted/refused/unknown results are returned without transport. Pending found while this lock is now held has no live submitter in this root: change it durably to unknown before returning. Do not use PID liveness, elapsed leases or a wall-clock timeout to justify resending.
+ 
+-For a new reservation, commit pending before any request bytes can leave. Submit exactly once. A failure proved to occur before HTTP submission may remove that new pending row under the lock. A documented definitive refusal becomes `refused` with a bounded safe stored error. A valid success requires the documented product/contact echo and one nonempty provider message ID; store accepted before returning. Transport loss, ambiguous 5xx or malformed post-submission success becomes unknown; never automatically retry. A documented definitive not-accepted response can be refused, but a generic 5xx cannot establish that. If the terminal write fails, pending remains protective; report known acceptance as `partial_failure` with delivery information and `replay=unsafe`. A subsequent same-key call can conservatively return unknown after recovery.
++For a new reservation, commit pending before any request bytes can leave. Submit exactly once. A failure proved to occur before HTTP submission may remove that new pending row under the lock. Classify a non-2xx response as follows. The provider manual states that every 4xx, and 503 with code 131016, means the message was not sent. For 429, 503 with code 131016, 401, and 400 with code 100, remove the pending row under the send lock and return the error, because a later identical call can succeed: 429 is `rate_limited/provider_rate_limited` and 503 is `upstream_unavailable/message_refused`, both transient `yes`; 401 and 400 with code 100 are `upstream_auth_failed/credential_rejected`, transient `no`. All have replay `safe`. Any other 4xx refuses the content or recipient and becomes `refused` with a bounded safe stored error, transient `no`. If removing the row fails, pending remains protective and later becomes unknown. A valid success requires the documented product/contact echo and one nonempty provider message ID; store accepted before returning. Transport loss, ambiguous 5xx or malformed post-submission success becomes unknown; never automatically retry. A generic 5xx cannot establish that a message was not sent. If the terminal write fails, pending remains protective; report known acceptance as `partial_failure` with delivery information and `replay=unsafe`. A subsequent same-key call can conservatively return unknown after recovery.
+ 
+ Unkeyed proactive sends use the same validation, policy, private snapshot and transport, but no source reservation or durable exactly-once claim. An uncertain outcome returns unknown and unsafe retry guidance. Documentation requires automation to use the keyed path. A different endpoint or unkeyed call must not be advertised as recovery from an unknown keyed reply.
+ 
+@@ -159,7 +159,7 @@
+ 
+ Metadata uses `GET /agent/v1/media/<encoded-id>` and verifies echoed ID, product, MIME, nonnegative size and a 64-hex SHA256. Incoming media digests use base64 of the same 32 bytes; never compare those two encodings as strings. `get_media` strips the signed URL. Download obtains fresh metadata for each operation and accepts only HTTPS `lookaside.fbsbx.com:443`, no userinfo/fragment, and exact `/agent/v1/media/<that-id>/content` path after safe single decoding. Preserve bounded signed query bytes for that request only. Reject all redirects before credentials can move. Download at most the smaller of declared/provider/server limits, require exact length and matching digest, then call the existing artifact create API. No provider URL or token is stored in the descriptor/source metadata. Capacity failure returns no descriptor.
+ 
+-Deletion posts no fabricated absence result: only the documented successful DELETE acknowledgement returns deleted. Unknown, expired, deleted and another-agent media may share `upstream_rejected/media_unavailable`; do not infer ownership. Delete does not retract a message previously delivered with that media. Sending uploaded media reuses the text slice's typed schemas, canonical payload/reservation and full send-plus-egress policy. Upload itself does not imply send permission.
++Deletion posts no fabricated absence result: only the documented successful DELETE acknowledgement returns deleted. Unknown, expired, deleted and another-agent media may share `upstream_rejected/media_unavailable`; do not infer ownership. The provider uses 400 with code 100 both for these cases and for an invalid token, so for metadata, download and delete this error's guidance also names a rejected credential and tells the operator to run `config check --live`. Delete does not retract a message previously delivered with that media. Sending uploaded media reuses the text slice's typed schemas, canonical payload/reservation and full send-plus-egress policy. Upload itself does not imply send permission.
+ 
+ ## Transport, bounded errors and resource use
+ 
+@@ -169,7 +169,7 @@
+ 
+ No automatic write retry, including upload/delete/status, occurs after possible submission. Read-only GETs may retry once for a connect failure before a response, within the original budget; never retry 409 inside a poll. The administrative scanner owns its explicit paced requests and bounded same-offset 429 recovery described above, with hidden transport retries disabled. Other operations return existing rate-limited guidance on provider 429; no new persistent local rate/burst limiter is invented. The database ceiling, response bounds and existing worker limits bound local aggregation.
+ 
+-Map argument/source/cursor conflicts to the server's `validation_error` or `conflict` envelopes; policy denial to `policy_denied`; missing/unbound credentials to `plugin_error/account_not_enrolled`; token rejection to `upstream_auth_failed`; bounded read timeout to `upstream_timeout`; transient unavailable reads to `upstream_unavailable`; malformed JSON/schema to `upstream_protocol_error`; capacity to `resource_exhausted`. `cursor_unverified` is `validation_error/cursor_unverified`, transient `yes`, replay `safe`, with guidance to retry the same explicit offset or obtain a validated forward page; it never establishes normal continuation. `storage_exhausted` is `resource_exhausted/storage_exhausted`, transient `no`, replay `safe` for the unchanged prior state, with cause-specific guidance: at the database ceiling, shorten `history_days` for the accounts that hold the most history, restart the service and poll any account; on a full host volume, free space or perform a supported offline move. `unknown_reply_source` is `validation_error/unknown_reply_source`, transient `no`, replay `safe`; its guidance names the causes: the message was never observed, was seen only as an unsupported message, is older than `history_days`, or came from a different participant. `page_too_large` is `upstream_unavailable/page_too_large`, transient `no`, because repeating the same bounded request cannot change its size. `recovery_required` is `plugin_error/recovery_required`, transient `no`, replay `unsafe`. Accepted-but-unrecorded sends remain `partial_failure`. Store/return explicit transient and replay guidance. Any ambiguity after possible write submission is unsafe, regardless of a generic network error label. Keyed terminal replay always uses the same source key.
++Map argument/source/cursor conflicts to the server's `validation_error` or `conflict` envelopes; policy denial to `policy_denied`; missing/unbound credentials to `plugin_error/account_not_enrolled`; token rejection to `upstream_auth_failed/credential_rejected`: 401 on every endpoint, any 400 on update polls (the plugin never sends a malformed query), and 400 with code 100 on sends, statuses and uploads, whose other length limits are checked locally; bounded read timeout to `upstream_timeout`; transient unavailable reads to `upstream_unavailable`; malformed JSON/schema to `upstream_protocol_error`; capacity to `resource_exhausted`. `cursor_unverified` is `validation_error/cursor_unverified`, transient `yes`, replay `safe`, with guidance to retry the same explicit offset or obtain a validated forward page; it never establishes normal continuation. `storage_exhausted` is `resource_exhausted/storage_exhausted`, transient `no`, replay `safe` for the unchanged prior state, with cause-specific guidance: at the database ceiling, shorten `history_days` for the accounts that hold the most history, restart the service and poll any account; on a full host volume, free space or perform a supported offline move. `unknown_reply_source` is `validation_error/unknown_reply_source`, transient `no`, replay `safe`; its guidance names the causes: the message was never observed, was seen only as an unsupported message, is older than `history_days`, or came from a different participant. `page_too_large` is `upstream_unavailable/page_too_large`, transient `no`, because repeating the same bounded request cannot change its size. `recovery_required` is `plugin_error/recovery_required`, transient `no`, replay `unsafe`. Accepted-but-unrecorded sends remain `partial_failure`. Store/return explicit transient and replay guidance. Any ambiguity after possible write submission is unsafe, regardless of a generic network error label. Keyed terminal replay always uses the same source key.
+ 
+ Use fixed public messages and allowlisted provider numeric error codes. Never serialize raw provider messages/bodies, exception text, auth headers, token values, provider identities, challenge text, artifact capabilities or signed URLs into diagnostics. Message/participant IDs can appear only in the authorized operation results where the HLD requires them. Log safe operation/domain/status/count fields and stack locations through existing redacted logging. Test stdout/stderr, native error serialization, configuration display, traces and dependency logging with synthetic canary secrets.
+ 
+@@ -207,4 +207,4 @@
+ 
+ The inventory carries each slice's separate ranges, including the successor integration slice 7.1.1. The retained overview may show campaign delivery status, while inventory `state` records planning history (`planned` or `replaced`) only. Source inspection, concrete adapters, platform protection/fault work and complete documentation informed them. The main uncertainties are provider-source validation, platform-specific protection tests and independent detailed review; adjust affected estimates with actual evidence without erasing parent acceptance or counting shared code twice. No project line cap or automatic split mechanism is invented.
+ 
+-Implementation admission requires the accepted requirements/HLD, complete current detailed-design review, current human acceptance of this successor scope and the corresponding delivery evidence. Product delivery remains a separate authorization boundary. The owner has authorized publishing this design as a PR, obtaining remote review and stopping before product implementation.
++Implementation admission requires the accepted requirements/HLD, complete current detailed-design review and the corresponding delivery evidence. The owner accepted this successor scope and permitted preparing its code updates. Merging, release, deployment and live account operations remain separate authorization boundaries.
+--- accepted/high-level-design.md
++++ current/high-level-design.md
+@@ -121,7 +121,7 @@
+ 
+ Commit a reservation before submitting once. Concurrent same-source requests cannot both submit. A live pending reservation returns `reply_in_progress`. Store acceptance and its provider ID before returning. A lost response or abandoned reservation becomes unknown and is never automatically resent. Identical calls replay the retained result or error; changed payloads return `reply_payload_conflict`.
+ 
+-A failure proven to precede submission may release its reservation. A definitive provider refusal is retained as a bounded error; it does not justify a second submission. Acceptance followed by local result-storage failure returns partial failure with known delivery information and unsafe retry guidance. An unkeyed proactive send remains allowed, but an uncertain result is unsafe to replay and automation cannot use that path to bypass keyed deduplication.
++A failure proven to precede submission may release its reservation. When the provider documents that a message was not sent and may be sent later, such as a rate limit or a rejected credential, the reservation is also released, because no duplicate is possible. A refusal of the content or recipient is retained as a bounded error; repeating the call returns it without a second submission. Acceptance followed by local result-storage failure returns partial failure with known delivery information and unsafe retry guidance. An unkeyed proactive send remains allowed, but an uncertain result is unsafe to replay and automation cannot use that path to bypass keyed deduplication.
+ 
+ Source and reply records are kept for the account's `history_days` window. Each account persists a history cutoff: the newest provider message timestamp observed, limited to the current local time, less the window. The cutoff never moves backwards. A source older than the cutoff cannot authorize a keyed reply, so its records can be deleted without permitting a duplicate, even if the provider returns the message again. Polling and replay still return that message for reading. This safety rule does not depend on the provider expiring messages on time or on a correct local clock. It does depend on the provider returning an unchanged timestamp for the same message ID. A changed timestamp on an already deleted message cannot be detected. Lengthening the window applies only to history that has not yet been deleted. LLD owns concrete storage, exclusion, deletion and recovery proof. Storage exhaustion preserves prior state and prevents effects whose safety requires a new durable write.
+ 
+--- accepted/slices.json
++++ current/slices.json
+@@ -33,7 +33,8 @@
+           "An existing plugin without the optional hook retains activation behavior. Explicit deny/malformed policies make no provider call.",
+           "Fake monotonic clock proves no more than 15 administrative poll starts per rolling 60 seconds, scan-to-challenge and forward-verification pacing continuity, same-offset 429 backoff, bounded attempt/time exhaustion, no hidden retries, pending-file cleanup and unbound/unchanged failure recovery. An unsupported or malformed message in both the retained backlog and challenge page is skipped, never matches the challenge, and still allows enrollment and replacement to complete. An oversized administrative page exercises the same 100 -> 25 -> 1 reduction within the request/time budget and never matches the enrollment challenge. Omitted history_days resolves to 30; values from 1 through 3650 are accepted and booleans, strings, fractions and out-of-range values fail before readiness.",
+           "Unenrollment acquires poll -> send -> root locks, removes exact pending files, atomically publishes a tokenless unbound marker, preserves provider identity and keyed reply history, and returns unchanged/unbound for an already-unbound account.",
+-          "Replacement accepts --forward-verify only when explicitly requested, polls the requested offset of the last validated empty 204 at limit 100 and timeout 15 for at most three requests or 60 seconds, and distinguishes passed, inconclusive-as-failed, identity mismatch and protocol failure. A missing operator terminal returns a safe local failure without provider I/O."
++          "Replacement accepts --forward-verify only when explicitly requested, polls the requested offset of the last validated empty 204 at limit 100 and timeout 15 for at most three requests or 60 seconds, and distinguishes passed, inconclusive-as-failed, identity mismatch and protocol failure. A missing operator terminal returns a safe local failure without provider I/O.",
++          "While another process holds the account's poll or send lock, enrollment, replacement and unenrollment return conflict/account_busy with stop-and-retry guidance, make no provider call and change nothing. An invalid token during enrollment, replacement and config check --live reports upstream_auth_failed/credential_rejected."
+         ]
+       },
+       "display": {
+@@ -73,7 +74,8 @@
+           "Denied ingress exposes no usable media handle, caption, digest or URL while preserving message identity.",
+           "Message-level projection failures return only the validated unsupported placeholder, while envelope failures fail closed. A placeholder never creates or changes a source row, and a later typed observation inserts a normal source. Negative, signed, leading-zero, over-long and millisecond-scale timestamps are message-level projection failures that neither block the cursor nor affect the history cutoff.",
+           "Exercise limit reduction 100 -> 25 -> 1 within three request starts/90 seconds, cursor_unverified on a nonzero initial 204, and storage_exhausted with unchanged cursor/state at the database ceiling. Verify that after history_days is shortened and the service restarts, the first receive_updates call trims every configured account before its provider request, including an unbound account and a removed account that is added back, and that polling then succeeds. Runtime construction and config check --live change no cutoff and delete no history.",
+-          "Expired sources and their terminal replies are deleted in the poll transaction, including on an empty 204, while a pending reply is kept until it is terminal. A replayed expired message is returned with its normal projection and creates no source. Shortening, lengthening and restarting never lower the cutoff or re-admit a deleted message. With a correct local clock and history_days=1, one far-future message timestamp, returned once or replayed repeatedly, expires no message inside the window. One transaction deletes at most 5,000 expired sources, and an expired source waiting for a later batch cannot be answered with a new reply. No local clock error lowers the cutoff or re-admits a deleted message. More than 50,000 messages across several windows leave storage bounded and polling working."
++          "Expired sources and their terminal replies are deleted in the poll transaction, including on an empty 204, while a pending reply is kept until it is terminal. A replayed expired message is returned with its normal projection and creates no source. Shortening, lengthening and restarting never lower the cutoff or re-admit a deleted message. With a correct local clock and history_days=1, one far-future message timestamp, returned once or replayed repeatedly, expires no message inside the window. One transaction deletes at most 5,000 expired sources, and an expired source waiting for a later batch cannot be answered with a new reply. No local clock error lowers the cutoff or re-admits a deleted message. More than 50,000 messages across several windows leave storage bounded and polling working.",
++          "A stored source returned again with a different participant, type or timestamp keeps its stored values, is projected as an unsupported placeholder and does not stop the page cursor."
+         ]
+       },
+       "display": {
+@@ -116,7 +118,8 @@
+           "Through HTTP/catalog, identical concurrent source calls cause at most one provider submission, changed payload conflicts and unknown/mismatched sources never submit.",
+           "Kill before reservation commit, after commit, during transport and before result commit; retained pending becomes unknown only under send-lock ownership and never resubmits.",
+           "Acceptance plus recording failure returns partial_failure with known result and unsafe retry guidance; nested schemas reject unknown fields while existing scalar/list operations regress cleanly.",
+-          "Replayed expired sources and messages seen only as unsupported fail before transport with validation_error/unknown_reply_source, while keyed replies remain replayable after unenroll and re-enroll. Repeating a keyed call after its record expired never submits. A new reservation is refused for a retained source below the cutoff, including after a pre-submission failure released its earlier reservation. A poll that advances the cutoff during an in-flight send keeps that pending reservation and records its terminal result. Storage exhaustion preserves prior state and never submits an unreserved keyed reply."
++          "Replayed expired sources and messages seen only as unsupported fail before transport with validation_error/unknown_reply_source, while keyed replies remain replayable after unenroll and re-enroll. Repeating a keyed call after its record expired never submits. A new reservation is refused for a retained source below the cutoff, including after a pre-submission failure released its earlier reservation. A poll that advances the cutoff during an in-flight send keeps that pending reservation and records its terminal result. Storage exhaustion preserves prior state and never submits an unreserved keyed reply.",
++          "A keyed send answered with 429, 503 code 131016, 401 or 400 code 100 releases its reservation, and a later identical call submits once and can succeed. Other 4xx refusals are stored, replay without submission and carry transient no. A generic 5xx, connection loss or a kill before the release is durable never permits a second submission."
+         ]
+       },
+       "display": {
+@@ -166,6 +169,38 @@
+         "tests": [
+           160,
+           260
++        ]
++      }
++    },
++    {
++      "id": "whatsapp-account-plugin/8",
++      "parent": null,
++      "state": "planned",
++      "role": "implementation",
++      "intent": {
++        "title": "[whatsapp-account-plugin/8] Install Pillow in shared test environments",
++        "responsibility": "Add a Pillow range that installs on every supported Python before final WhatsApp integration acceptance. Use Pillow>=12,<14 so Python 3.10 can resolve 12.x and Python 3.11+ can resolve the tested 13.x line. Own this test-only dependency allocation, per-environment resolution evidence and current test session targets. Do not change provider behavior, artifact handling, CI permissions or runtime dependencies of other packages.",
++        "paths": [
++          "noxfile.py"
++        ],
++        "dependencies": [
++          "whatsapp-account-plugin/1",
++          "whatsapp-account-plugin/3"
++        ],
++        "acceptance": [
++          "Shared Nox test and compatibility environments install Pillow>=12,<14. The compat-3.10 session and at least one 3.11-or-later session pass, and evidence records the resolved Pillow version for each environment while preserving every existing dependency and session target.",
++          "The optional WhatsApp package keeps its own Pillow runtime requirement. Complete final WhatsApp test and installed-package acceptance only after this slice is qualified."
++        ]
++      },
++      "display": {
++        "summary": "Install Pillow in shared test environments",
++        "production": [
++          0,
++          0
++        ],
++        "tests": [
++          1,
++          1
+         ]
+       }
+     },
+@@ -209,38 +244,6 @@
+         "tests": [
+           400,
+           600
+-        ]
+-      }
+-    },
+-    {
+-      "id": "whatsapp-account-plugin/8",
+-      "parent": null,
+-      "state": "planned",
+-      "role": "implementation",
+-      "intent": {
+-        "title": "[whatsapp-account-plugin/8] Install Pillow in shared test environments",
+-        "responsibility": "Add a Pillow range that installs on every supported Python before final WhatsApp integration acceptance. Use Pillow>=12,<14 so Python 3.10 can resolve 12.x and Python 3.11+ can resolve the tested 13.x line. Own this test-only dependency allocation, per-environment resolution evidence and current test session targets. Do not change provider behavior, artifact handling, CI permissions or runtime dependencies of other packages.",
+-        "paths": [
+-          "noxfile.py"
+-        ],
+-        "dependencies": [
+-          "whatsapp-account-plugin/1",
+-          "whatsapp-account-plugin/3"
+-        ],
+-        "acceptance": [
+-          "Shared Nox test and compatibility environments install Pillow>=12,<14. The compat-3.10 session and at least one 3.11-or-later session pass, and evidence records the resolved Pillow version for each environment while preserving every existing dependency and session target.",
+-          "The optional WhatsApp package keeps its own Pillow runtime requirement. Complete final WhatsApp test and installed-package acceptance only after this slice is qualified."
+-        ]
+-      },
+-      "display": {
+-        "summary": "Install Pillow in shared test environments",
+-        "production": [
+-          0,
+-          0
+-        ],
+-        "tests": [
+-          1,
+-          1
+         ]
+       }
+     },
+@@ -270,7 +273,8 @@
+         "acceptance": [
+           "Wrong host/port/userinfo/fragment/path, redirect, oversized/slow response, digest mismatch and identity/media mismatch never forward secrets or publish a valid artifact.",
+           "Metadata omits signed URLs; only provider-confirmed deletion returns deleted. Other-account/unknown/expired errors remain indistinguishable bounded failures.",
+-          "All six message payload types and relevant captions/filenames are validated through the actual catalog; reactions stay receive-only."
++          "All six message payload types and relevant captions/filenames are validated through the actual catalog; reactions stay receive-only.",
++          "Through the real catalog, exercise every combination of media_ingress, media_download, media_egress, media_delete and send_messages for metadata, download, media send and delete. Each denied combination makes no provider call, creates no artifact and reserves nothing. An invalid-token response on metadata, download and delete returns guidance that also names the credential."
+         ]
+       },
+       "display": {
+@@ -401,7 +405,7 @@
+       "role": "implementation",
+       "intent": {
+         "title": "[whatsapp-account-plugin/7.1.1] Verify installed plugins together, release tooling and operator recovery",
+-        "responsibility": "Replace per-plugin test selection with one shared installed-plugin run. Own the installed plugin-list check, CI and release-tool checks, final operator recovery evidence and the complete documentation/security gate. This is the current successor integration slice and has not started. It cannot be admitted until slices 1, 2, 3, 5 and 8 are qualified against their successor acceptance, even though predecessor delivery records remain retained history.",
++        "responsibility": "Replace per-plugin test selection with one shared installed-plugin run. Own the installed plugin-list check, CI and release-tool checks, final operator recovery evidence and the complete documentation/security gate. This is the current successor integration slice and has not started. It cannot be admitted until slices 1, 2, 3, 5, 6 and 8 are qualified against their successor acceptance, even though predecessor delivery records remain retained history.",
+         "paths": [
+           "plugins/whatsapp/tests/integration/test_workflow.py",
+           "server/tests/unit/test_plugin_selection.py",
+@@ -428,7 +432,7 @@
+           "whatsapp-account-plugin/8"
+         ],
+         "acceptance": [
+-          "Admission is gated on current successor qualification of slices 1, 2, 3, 5 and 8. After that gate, one installed test run discovers all configured plugins and the WhatsApp operations, then covers enrollment -> poll -> keyed reply -> replay -> media upload/download/delete -> replacement without secret exposure.",
++          "Admission is gated on current successor qualification of slices 1, 2, 3, 5, 6 and 8. After that gate, one installed test run discovers all configured plugins and the WhatsApp operations, then covers enrollment -> poll -> keyed reply -> replay -> media upload/send/download/delete -> replacement -> restart without secret exposure, and the complete eight-field policy matrix with reset to defaults.",
+           "CI and release tooling checks run the shared installed-plugin selection, package/news maps and website link/build validation.",
+           "Operator recovery, migration, capacity, history_days behavior, cause-specific storage_exhausted guidance, cursor_unverified, unenrollment and forward-verification documentation match the reviewed plan. Full platform regression and independent Mythos security review are required before rollout; no live account or publication is implied."
+         ]

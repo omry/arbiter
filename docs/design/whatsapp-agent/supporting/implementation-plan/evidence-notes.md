@@ -35,6 +35,8 @@ These prove limited Linux primitive feasibility. They do not prove the future pl
 
 ## Simpler retained design
 
+Superseded on 2026-12-29 for record retention: the owner chose a configurable `history_days` window instead of indefinite retention. The current rule is in the [engineering plan](../../implementation-plan.md). The paragraph below remains as history.
+
 Keep compact source/reply records indefinitely. Do not copy the former expiry clock/stability mechanism. A bounded store stops new durable admissions without deleting deduplication history. This directly satisfies retention through any provider replay window and avoids depending on an unverified provider expiry or local clock.
 
 Use one SQLite database per private plugin root and one persistent poll lock and send lock per enrolled credential reference, plus a short root binding lock. The account send lock makes pending-reservation recovery unambiguous after lock acquisition. No inbox/ack service, lease timer, background cleanup scheduler, provider rate-limit emulator or new administrative network endpoint is needed.

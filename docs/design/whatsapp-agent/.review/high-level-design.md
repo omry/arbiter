@@ -1,29 +1,29 @@
 ---
 artifact: swe-design-review-attestation
-schema_version: 6
-scope_key: 93a278793a260376aeace8917492aadfd96080705f8adaaacf33b9c12c8fff00
-scope: {"kind": "path", "primary_target": "docs/design/whatsapp-agent/high-level-design.md", "repository": ".", "selector": "docs/design/whatsapp-agent/high-level-design.md"}
-review_content_identity_sha256: 0694b6bd15f8c01cfd2409a767bd6c5649fcbeaf5ec2be85e5fa23460eae0ba2
-target_content_identity_sha256: f6b03cd01344ed81e76e4065dc7bf8514faca29d067c5db9e343bdcebaa29f6b
-baseline_content_identity_sha256: f20d41807f542a3f464cfa3511facd0c3174bff06f7d427133fc8d252902a608
-target_documents: [{"executable": false, "path": "docs/design/whatsapp-agent/high-level-design.md", "repository": ".", "sha256": "4ff671e3f0dd334ee512b57a393766d31d547bd26b1908215f3faab6a5dae09b"}]
-baseline_documents: [{"executable": false, "path": "docs/design/whatsapp-agent/requirements.md", "repository": ".", "sha256": "6b3eee40c5ff84ac74424379b7b40a63e2337fdc73064864c69215a3c601ed03"}]
-design_dependency_documents: [{"executable": false, "path": "docs/design/whatsapp-agent/requirements.md", "repository": ".", "sha256": "6b3eee40c5ff84ac74424379b7b40a63e2337fdc73064864c69215a3c601ed03"}]
-plan_binding: null
-security_review: {"actual": "dbb", "binding_identity_sha256": "84359fb5bcc4b2291879deec92a913b426a465a570666949091bb673628375d9", "requested": "dbb", "reviewer": "/root/clean_hld_security", "schema_version": 1}
+schema_version: 8
+scope_key: 70164a78d50bc36fa3404e6c2787cba6e814ed8baac28dc4e884175e6a9e27e5
+scope: {"kind": "path", "primary_target": "docs/design/whatsapp-agent/implementation-plan.md", "repository": ".", "selector": "docs/design/whatsapp-agent/implementation-plan.md"}
+review_content_identity_sha256: aa8865bf0cec6ba81aaec535f67af3487cd215ede56ff78bb80940fb7cc986fb
+target_content_identity_sha256: 7fcfce7c6058909e3e5e4d166f2cd3f3ba9985f10d0e3d51e7eb3a79c49b964e
+baseline_content_identity_sha256: null
+target_documents: [{"executable": false, "path": "docs/design/whatsapp-agent/high-level-design.md", "repository": ".", "sha256": "f8db732daa06320686f1402132cdf27d63901e53cbc2082b4c1a2fc1f1911bb2"}, {"executable": false, "path": "docs/design/whatsapp-agent/implementation-plan.md", "repository": ".", "sha256": "45ae3b9fbc17ddf7d9e57bff2282c4929db9171ae87a59467786088f687980db"}, {"executable": false, "path": "docs/design/whatsapp-agent/requirements.md", "repository": ".", "sha256": "3fc4dad99c2bd390937df2a7b7b9f47f5261ac05d0490e1e459de678c89bbd07"}, {"executable": false, "path": "docs/design/whatsapp-agent/slices.json", "repository": ".", "sha256": "550b5713d6a6f4eee98630b97874a1dd3ed78ab15db95cd7eb31d1bfe92b8c9b"}]
+baseline_documents: []
+design_dependency_documents: []
+plan_binding: {"base_revision": "790774c3c3bf09b38d9b7c61aa904d7df485c557", "documents": [{"executable": false, "path": "docs/design/whatsapp-agent/implementation-plan.md", "plan_key": "whatsapp-account-plugin", "sha256": "45ae3b9fbc17ddf7d9e57bff2282c4929db9171ae87a59467786088f687980db", "slice_convention": "hierarchical-v1"}], "predecessors": [{"executable": false, "path": "docs/design/whatsapp-agent/implementation-plan.md", "sha256": "a1f5ebeabb959b8c0ed8b288bb6f41aa8bd1370362ef173a91112cba4789233b"}]}
+security_review: {"actual": "mythos", "binding_identity_sha256": "e5b3f78a0235de1780765c0a9120136460468afa45afd9b596ca0ee3b419f33b", "model_id": "claude-mythos-5-2", "requested": "mythos", "reviewer": "thread:delegated-task:command%3Amcp%3Ac66f204f-2e34-4ca5-b906-6a564a90f6cb%3Adelegate-task%3Amythos-wa-final-92861e41", "schema_version": 3}
 document_repository: "."
 document_path: "docs/design/whatsapp-agent/high-level-design.md"
-document_revision_provenance: "b41e6e767b9ec5862eee5fe9ed2e4d612b030ff7"
-document_sha256: 4ff671e3f0dd334ee512b57a393766d31d547bd26b1908215f3faab6a5dae09b
+document_revision_provenance: "790774c3c3bf09b38d9b7c61aa904d7df485c557"
+document_sha256: f8db732daa06320686f1402132cdf27d63901e53cbc2082b4c1a2fc1f1911bb2
 verdict: clean
-attested_at: 2026-11-19T06:59:28Z
+attested_at: 2026-12-29T04:50:58Z
 ---
-<!-- swe-design-review-attestation:v6 -->
+<!-- swe-design-review-attestation:v8 -->
 
 # SWE design-review attestation
 
 Review freshness binds target and baseline document bytes and executable state
-listed in the version-6 header. Revisions are provenance only.
+listed in the version-8 header. Revisions are provenance only.
 
 ## Durable review state
 
