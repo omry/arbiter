@@ -189,6 +189,7 @@ def administer_service_account(
     runtime_context: ServiceRuntimeContext,
     secret_input: Callable[[], str],
     challenge_output: Callable[[str], None],
+    forward_verify_requested: bool = False,
 ) -> object:
     """Optional local operator hook; deliberately outside ServicePlugin's contract."""
     hook = getattr(service_plugin, "administer_account", None)
@@ -201,7 +202,11 @@ def administer_service_account(
             transient="no",
             replay="safe",
         )
-    if action not in {"enroll", "replace"} or account not in resolved_accounts:
+    if (
+        action not in {"enroll", "replace", "unenroll"}
+        or account not in resolved_accounts
+        or (forward_verify_requested and action != "replace")
+    ):
         raise ValueError("invalid local account administration selection")
     return hook(
         action=action,
@@ -211,6 +216,7 @@ def administer_service_account(
         runtime_context=runtime_context,
         secret_input=secret_input,
         challenge_output=challenge_output,
+        forward_verify_requested=forward_verify_requested,
     )
 
 

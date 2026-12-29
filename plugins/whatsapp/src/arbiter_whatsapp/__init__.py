@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
-from time import monotonic, sleep
+from threading import Lock
+from time import monotonic, sleep, time
 from typing import cast
 
 from arbiter_server.errors import OperationError
 from arbiter_server.services import (
-    SERVER_API_VERSION,
     CapabilityDescriptor,
     ServicePluginContext,
     ServiceRuntimeContext,
@@ -16,7 +16,7 @@ from arbiter_server.storage import PluginStorage
 from arbiter_server.version import distribution_version
 
 from .config import EFFECTS, WhatsAppPolicy, plain, register_configs, validate_config
-from .credentials import AccountAdministrator, BindingStore, update_page
+from .credentials import AccountAdministrator, BindingStore
 from .media import (
     MEDIA_OPERATIONS,
     UPLOAD_MEDIA,
@@ -29,7 +29,7 @@ from .messages import SEND_MESSAGE, check_send, send_message
 from .state import StateStore, reference_key
 from .statuses import MARK_READ, TYPING, check_status, submit_status
 from .transport import ProviderClient, failure
-from .updates import RECEIVE_UPDATES, check_receive, receive_updates
+from .updates import RECEIVE_UPDATES, check_receive, receive_updates, update_page
 
 
 class WhatsAppRuntime:
@@ -47,6 +47,11 @@ class WhatsAppRuntime:
         self.wait = cast(
             Callable[[float], None], context.dependencies.get("whatsapp_wait", sleep)
         )
+        self.now = cast(
+            Callable[[], float], context.dependencies.get("whatsapp_now", time)
+        )
+        self._trim_lock = Lock()
+        self._trimmed = False
         self.client = cast(
             ProviderClient, context.dependencies.get("whatsapp_client")
         ) or ProviderClient(clock=self.clock)
@@ -66,7 +71,27 @@ class WhatsAppRuntime:
         )
         if not all(getattr(policy, effect) for effect in effects):
             raise failure("policy_denied", "operation_denied")
-        return self.bindings.snapshot(selected.credential)
+        return self.bindings.bound(selected.credential)
+
+    def trim_history_once(self) -> None:
+        """Apply history_days to every configured account on the first poll.
+
+        Construction and config checks never call this, so they delete nothing.
+        """
+        with self._trim_lock:
+            if self._trimmed:
+                return
+            self._trimmed = True
+            for account in self.accounts.values():
+                try:
+                    binding = self.bindings.optional(account.credential)
+                    if binding is not None:
+                        self.state.trim_history(
+                            binding.provider_id, account.history_days
+                        )
+                except OperationError:
+                    # Later polls continue the deletion. Do not block this one.
+                    continue
 
     def test_accounts(self, *, progress=None):
         result = {}
@@ -79,7 +104,8 @@ class WhatsAppRuntime:
                 with self.state.lock(reference_key(account.credential) + ".poll"):
                     with self.state.lock("root-binding"):
                         self.bindings.bound_identities()
-                        binding = self.bindings.snapshot(account.credential)
+                        binding = self.bindings.bound(account.credential)
+                        assert binding.token is not None
                         with self.state.database() as db:
                             offset = db.execute(
                                 "SELECT normal_offset FROM agents WHERE provider_id=?",
@@ -119,6 +145,9 @@ _OPERATIONS = (
 _MEDIA_NAMES = {descriptor.name for descriptor in MEDIA_OPERATIONS}
 
 
+SERVER_API_VERSION = "0.9"
+
+
 class WhatsAppServicePlugin:
     name = "whatsapp"
     version = distribution_version("arbiter-whatsapp", package_file=__file__)
@@ -130,7 +159,7 @@ class WhatsAppServicePlugin:
 
     def bootstrap_config(self, *, kind: str, name: str):
         if kind == "account":
-            return f"# @package arbiter.account.whatsapp.{name}\ndefaults:\n  - schema@_here_\n  - _self_\n\ncredential: whatsapp/{name}\npolicy: {name}_policy\n"
+            return f"# @package arbiter.account.whatsapp.{name}\ndefaults:\n  - schema@_here_\n  - _self_\n\ncredential: whatsapp/{name}\npolicy: {name}_policy\nhistory_days: 30\n"
         if kind == "policy":
             return (
                 f"# @package arbiter.policy.whatsapp.{name}\ndefaults:\n  - schema@_here_\n  - _self_\n\n"
@@ -147,7 +176,9 @@ class WhatsAppServicePlugin:
 
     def public_account_config(self, config: object) -> Mapping[str, object]:
         values = plain(config)
-        return {"credential": values.get("credential"), "policy": values.get("policy")}
+        return {
+            key: values.get(key) for key in ("credential", "policy", "history_days")
+        }
 
     def public_policy_config(self, config: object) -> Mapping[str, object]:
         return plain(config)
@@ -213,6 +244,7 @@ class WhatsAppServicePlugin:
         runtime_context,
         secret_input,
         challenge_output,
+        forward_verify_requested=False,
     ):
         runtime = self.build_runtime(
             resolved_accounts, resolved_policies, runtime_context
@@ -224,7 +256,13 @@ class WhatsAppServicePlugin:
             clock=runtime.clock,
             wait=runtime.wait,
         )
-        return admin.run(action, selected.credential, secret_input, challenge_output)
+        return admin.run(
+            action,
+            selected.credential,
+            secret_input,
+            challenge_output,
+            forward_verify=forward_verify_requested,
+        )
 
 
 def plugin():

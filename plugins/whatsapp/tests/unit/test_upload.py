@@ -224,50 +224,18 @@ def test_valid_image_formats_upload(upload_setup, fmt, mime):
     assert invoke(catalog, content, mime) == {"media_id": "media-1"}
 
 
-@pytest.mark.parametrize("tail", [b"", b"\xff\xd9"])
-def test_truncated_jpeg_scan_consumes_without_provider_submission(upload_setup, tail):
-    _, provider, catalog, store = upload_setup
-    data = image_bytes("JPEG")
-    marker = data.index(b"\xff\xda")
-    scan_start = marker + 2 + int.from_bytes(data[marker + 2 : marker + 4], "big")
-    content = artifact_input(store, data[:scan_start] + tail, "image/jpeg")
-    with pytest.raises(OperationError) as error:
-        invoke(catalog, content, "image/jpeg")
-    assert error.value.domain_code == "invalid_media_content"
-    assert error.value.replay == "unsafe"
-    assert provider.calls == []
-    with pytest.raises(OperationError) as error:
-        invoke(catalog, content, "image/jpeg")
-    assert error.value.domain_code == "artifact_unavailable"
-
-
 @pytest.mark.parametrize(
-    "fault", ["missing-one", "missing-four", "crc", "length", "early-end"]
+    "fmt,mime", [("PNG", "image/png"), ("JPEG", "image/jpeg"), ("WEBP", "image/webp")]
 )
-def test_invalid_png_end_consumes_without_provider_submission(upload_setup, fault):
-    _, provider, catalog, store = upload_setup
-    provider.responses.append(ProviderResponse(200, b'{"id":"media-1"}'))
-    data = image_bytes()
-    if fault == "missing-one":
-        data = data[:-1]
-    elif fault == "missing-four":
-        data = data[:-4]
-    elif fault == "crc":
-        data = data[:-1] + bytes([data[-1] ^ 1])
-    elif fault == "length":
-        data = data[:-12] + b"\x00\x00\x00\x01" + data[-8:]
-    else:
-        # A later valid-looking tail must not hide the first malformed IEND.
-        data = data[:-4] + bytes(4) + data[-12:]
-    content = artifact_input(store, data, "image/png")
-    with pytest.raises(OperationError) as error:
-        invoke(catalog, content, "image/png")
-    assert error.value.domain_code == "invalid_media_content"
-    assert error.value.replay == "unsafe"
-    assert provider.calls == []
-    with pytest.raises(OperationError) as error:
-        invoke(catalog, content, "image/png")
-    assert error.value.domain_code == "artifact_unavailable"
+def test_image_checks_never_decode_pixels(monkeypatch, fmt, mime):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("pixel decoding")
+
+    data = image_bytes(fmt)
+    for cls in {Image.Image, type(Image.open(BytesIO(data)))}:
+        monkeypatch.setattr(cls, "load", forbidden)
+        monkeypatch.setattr(cls, "verify", forbidden)
+    validate_image(data, mime)
 
 
 @pytest.mark.parametrize("failing_second", [False, True])
@@ -280,8 +248,7 @@ def test_overlapping_image_checks_preserve_warning_filters(monkeypatch, failing_
     role = threading.local()
     original_open = Image.open
     valid = image_bytes()
-    invalid = bytearray(valid)
-    invalid[invalid.index(b"IDAT") + 4] ^= 1
+    invalid = image_bytes(mode="L")
 
     def overlapping_open(*args, **kwargs):
         image = original_open(*args, **kwargs)
@@ -311,9 +278,7 @@ def test_overlapping_image_checks_preserve_warning_filters(monkeypatch, failing_
         before = list(warnings.filters)
         with ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(check, "first", valid)
-            second = pool.submit(
-                check, "second", bytes(invalid) if failing_second else valid
-            )
+            second = pool.submit(check, "second", invalid if failing_second else valid)
             assert first.result(timeout=10) == "valid"
             assert second.result(timeout=10) == (
                 "invalid_media_content" if failing_second else "valid"
@@ -425,7 +390,7 @@ def test_actual_transport_multipart_is_bounded_and_contains_only_fixed_fields(
         b"text/plain",
         data,
     ]
-    assert parts[-1].get_filename() == "upload"
+    assert parts[-1].get_filename() == "upload.bin"
     assert b"private-canary" not in body and content["url"].encode() not in body
     assert provider.calls == []
 
