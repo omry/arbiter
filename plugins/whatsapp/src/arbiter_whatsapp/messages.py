@@ -10,7 +10,7 @@ from arbiter_server.errors import OperationError
 from arbiter_server.services import OperationDescriptor
 
 from .state import reference_key
-from .transport import WriteNotSubmitted, decode_json, failure
+from .transport import MEDIA_ID, WriteNotSubmitted, decode_json, failure
 
 
 @dataclass(frozen=True)
@@ -25,9 +25,29 @@ class QuoteContext:
 
 
 @dataclass(frozen=True)
+class Media:
+    id: str
+
+
+@dataclass(frozen=True)
+class CaptionedMedia(Media):
+    caption: str | None = None
+
+
+@dataclass(frozen=True)
+class Document(CaptionedMedia):
+    filename: str | None = None
+
+
+@dataclass(frozen=True)
 class Message:
     type: str
     text: Text | None = None
+    image: CaptionedMedia | None = None
+    audio: Media | None = None
+    video: CaptionedMedia | None = None
+    document: Document | None = None
+    sticker: Media | None = None
     context: QuoteContext | None = None
 
 
@@ -41,7 +61,7 @@ class SendMessageInput:
 
 SEND_MESSAGE = OperationDescriptor(
     "send_message",
-    "Send a text message. Automation must supply an observed reply_to_message_id. "
+    "Send text or uploaded media. Automation must supply an observed reply_to_message_id. "
     "Identical keyed calls replay the stored outcome; unknown delivery must not be resent.",
     SendMessageInput,
 )
@@ -65,24 +85,60 @@ def payload_for(participant_id, message):
     participant_id = bounded_string(participant_id, 256)
     if not participant_id.startswith("user:") or participant_id == "user:":
         raise failure("validation_error", "invalid_participant")
-    if not isinstance(message, Mapping) or set(message) - {"type", "text", "context"}:
+    kinds = {"text", "image", "audio", "video", "document", "sticker"}
+    if not isinstance(message, Mapping) or set(message) - kinds - {"type", "context"}:
         raise failure("validation_error", "invalid_message")
-    text = message.get("text")
+    kind = message.get("type")
     if (
-        message.get("type") != "text"
-        or not isinstance(text, Mapping)
-        or set(text) - {"body", "preview_url"}
+        not isinstance(kind, str)
+        or kind not in kinds
+        or any(message.get(other) is not None for other in kinds - {kind})
     ):
         raise failure("validation_error", "invalid_message")
-    body = bounded_string(text.get("body"), 4096 * 4, controls=True)
-    preview = text.get("preview_url", False)
-    if len(body) > 4096 or type(preview) is not bool:
+    part = message.get(kind)
+    if not isinstance(part, Mapping):
         raise failure("validation_error", "invalid_message")
+    if kind == "text":
+        body = bounded_string(part.get("body"), 4096 * 4, controls=True)
+        preview = part.get("preview_url", False)
+        if (
+            set(part) - {"body", "preview_url"}
+            or len(body) > 4096
+            or type(preview) is not bool
+        ):
+            raise failure("validation_error", "invalid_message")
+        content = {"body": body, "preview_url": preview}
+    else:
+        media_id = part.get("id")
+        allowed = {"id"}
+        if kind in {"image", "video", "document"}:
+            allowed.add("caption")
+        if kind == "document":
+            allowed.add("filename")
+        if (
+            set(part) - allowed
+            or not isinstance(media_id, str)
+            or not MEDIA_ID.fullmatch(media_id)
+        ):
+            raise failure("validation_error", "invalid_message")
+        content = {"id": media_id}
+        if part.get("caption") is not None:
+            caption = part["caption"]
+            if caption != "":
+                bounded_string(caption, 4096, controls=True)
+            if len(caption) > 1024:
+                raise failure("validation_error", "invalid_message")
+            content["caption"] = caption
+        if part.get("filename") is not None:
+            name = bounded_string(part["filename"], 1020)
+            if len(name) > 255 or name in {".", ".."} or any(c in name for c in "/\\:"):
+                raise failure("validation_error", "invalid_message")
+            content["filename"] = name
     payload = {
         "messaging_product": "whatsapp",
         "to": participant_id,
-        "type": "text",
-        "text": {"body": body, "preview_url": preview},
+        "type": kind,
+        kind: content,
     }
     context = message.get("context")
     if context is not None:
@@ -98,7 +154,9 @@ def check_send(runtime, account, participant_id, message, reply_to_message_id=No
     payload = payload_for(participant_id, message)
     if reply_to_message_id is not None:
         bounded_string(reply_to_message_id, 512)
-    binding = runtime.authorize("send_message", account)
+    binding = runtime.authorize(
+        "send_message", account, media=payload["type"] != "text"
+    )
     if reply_to_message_id is not None:
         with runtime.state.database() as db:
             source = db.execute(
