@@ -1,0 +1,1 @@
+Add the optional WhatsApp Agent Platform plugin with creator enrollment, credential replacement and removal, policy-controlled updates, configurable message history, source-keyed replies, read receipts, typing and media operations.

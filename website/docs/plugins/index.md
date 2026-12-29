@@ -24,7 +24,8 @@ A service plugin is responsible for the service-specific parts of Arbiter:
 For example, the SMTP plugin owns `smtp:send_email` and the policy controls that
 decide whether a message can be sent. The IMAP plugin owns folder and message
 operations, plus the policy controls that decide which folders and message
-actions are allowed.
+actions are allowed. The [WhatsApp plugin](whatsapp/index.md) lets agents poll
+an enrolled creator chat, reply to observed messages and exchange media.
 
 ## What Operators Configure
 

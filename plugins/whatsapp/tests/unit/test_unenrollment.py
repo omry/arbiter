@@ -245,7 +245,7 @@ def test_forward_verification_is_bounded_and_read_only(tmp_path, responses, expe
             run()
         assert error.value.domain_code == expected
         assert store.bound(FIRST).token == "old-token"
-    assert output == ["send one fresh creator-chat update before this replacement"]
+    assert output == ["Send any new message to your agent in WhatsApp within 1 minute."]
     forward = [query for _, query in provider.calls[1:]]
     assert 1 <= len(forward) <= 3 and clock.now() - started <= 65
     assert all(q == {"offset": 0, "limit": 100, "timeout": 15} for q in forward)
