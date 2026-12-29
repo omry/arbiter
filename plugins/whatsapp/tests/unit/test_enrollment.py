@@ -18,6 +18,7 @@ from arbiter_server.storage import PluginStorage
 from arbiter_whatsapp import WhatsAppRuntime, WhatsAppServicePlugin
 from arbiter_whatsapp.config import (
     WhatsAppAccount,
+    WhatsAppPolicy,
     WhatsAppPolicyConfig,
     validate_config,
 )
@@ -446,6 +447,15 @@ def test_live_readiness_preserves_cursor_and_redacts_upstream_failures(tmp_path)
         "first": {"status": "ok"}
     }
     assert progress == ["first"]
+    # The server startup check must pass when policy denies receiving messages.
+    allowed = runtime.policies["default"]
+    runtime.policies["default"] = WhatsAppPolicy(updates=False)
+    provider.responses = [ProviderResponse(204)]
+    assert runtime.test_accounts() == {"first": {"status": "ok"}}
+    with pytest.raises(OperationError) as denied:
+        runtime.authorize("receive_updates", "first")
+    assert denied.value.code == "policy_denied"
+    runtime.policies["default"] = allowed
     assert (
         runtime.authorize("send_message", "first", media=True).provider_id
         == "provider-1"
@@ -953,7 +963,11 @@ def test_real_cli_bootstrap_activation_enrollment_and_reopen(
 
     monkeypatch.setattr(cli, "_open_operator_terminal", lambda: Terminal())
     provider = Provider(
-        clock, [ProviderResponse(204), lambda: page(text=terminal.getvalue().strip())]
+        clock,
+        [
+            ProviderResponse(204),
+            lambda: page(text=terminal.getvalue().splitlines()[-1]),
+        ],
     )
     context_factory = cli._service_runtime_context
     state_root = tmp_path / "state"
@@ -1008,7 +1022,7 @@ def test_real_cli_bootstrap_activation_enrollment_and_reopen(
     terminal.truncate(0)
     provider.responses = [
         ProviderResponse(204),
-        lambda: page(text=terminal.getvalue().strip()),
+        lambda: page(text=terminal.getvalue().splitlines()[-1]),
     ]
     monkeypatch.setattr(cli.sys, "stdin", io.StringIO("secret-canary\n"))
     assert cli.main(command) == 0

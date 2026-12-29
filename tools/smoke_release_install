@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -112,12 +113,24 @@ def _asi_env(*, dist_dir: Path, no_index: bool) -> dict[str, str]:
     return env
 
 
-def _smoke_arbiter_client(*, venv_dir: Path) -> None:
-    _run([str(_venv_executable(venv_dir, "arbiter")), "--help"])
+def _smoke_arbiter_client(*, venv_dir: Path, version: str) -> None:
+    executable = str(_venv_executable(venv_dir, "arbiter"))
+    _run([executable, "--help"])
+    actual = subprocess.check_output([executable, "--version"], text=True).strip()
+    if actual != f"arbiter {version}":
+        raise ValueError(
+            f"expected arbiter {version}, installed binary reports {actual}"
+        )
 
 
-def _smoke_server(*, venv_dir: Path) -> None:
-    _run([str(_venv_executable(venv_dir, "arbiter-server")), "version", "--json"])
+def _smoke_server(*, venv_dir: Path, require_whatsapp: bool) -> None:
+    command = [str(_venv_executable(venv_dir, "arbiter-server")), "version", "--json"]
+    output = subprocess.check_output(command, text=True)
+    print(output, end="")
+    if require_whatsapp and not any(
+        plugin["name"] == "whatsapp" for plugin in json.loads(output)["plugins"]
+    ):
+        raise ValueError("installed server did not discover the WhatsApp plugin")
 
 
 def _smoke_arbiter_skill(
@@ -187,7 +200,7 @@ def smoke_release_install(
     run_server_smoke = False
     for spec in specs:
         if spec.name == "arbiter-client":
-            _smoke_arbiter_client(venv_dir=venv_dir)
+            _smoke_arbiter_client(venv_dir=venv_dir, version=spec.version)
         elif spec.name == "arbiter-skill":
             _smoke_arbiter_skill(
                 dist_dir=dist_dir,
@@ -200,7 +213,12 @@ def smoke_release_install(
             run_server_smoke = True
 
     if run_server_smoke:
-        _smoke_server(venv_dir=venv_dir)
+        _smoke_server(
+            venv_dir=venv_dir,
+            require_whatsapp=any(
+                spec.name in {"arbiter-suite", "arbiter-whatsapp"} for spec in specs
+            ),
+        )
 
 
 def main(argv: list[str] | None = None) -> int:

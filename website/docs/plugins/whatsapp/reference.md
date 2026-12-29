@@ -1,160 +1,122 @@
-# WhatsApp operations
+---
+title: Reference
+---
 
-Use `whatsapp:receive_updates` to obtain message IDs, participant IDs and
-media references. Use the operations below to respond or manage media.
-See [configuration](configure.md) for enrollment and
-[behavior and recovery](behavior.md) for cursor and reply safety.
+## Config Schemas
 
-## Send a text message
+Hydra composes WhatsApp account and policy config from these schemas, including values
+supplied through command-line overrides. Arbiter then checks the types shown here and
+does not convert values. For example, `"true"` is not accepted for `true`.
 
-Call `whatsapp:send_message` with these arguments:
+WhatsApp account config is registered as `arbiter/account/whatsapp/schema`:
 
-```json
-{
-  "account": "creator",
-  "participant_id": "user:creator-id-from-updates",
-  "message": {
-    "type": "text",
-    "text": {"body": "Hello", "preview_url": false}
-  },
-  "reply_to_message_id": "inbound-message-id-from-updates"
-}
+```python
+@dataclass
+class WhatsAppAccount:
+    credential: str = "whatsapp/default"
+    policy: str = "default"
+    history_days: int = 30
 ```
 
-Use the exact inbound sender as `participant_id`. It must have the opaque
-`user:<id>` form, contain no controls and fit in 256 UTF-8 bytes. Do not convert
-it to a phone number. The provider restricts the recipient to the agent creator.
+WhatsApp policy config is registered as `arbiter/policy/whatsapp/schema`:
 
-Text has a nonempty `body` of at most 4096 Unicode code points and an optional
-boolean `preview_url`, which defaults to false. Unknown fields and unsupported
-message types fail before submission.
-
-An optional `message.context` object contains only `message_id`, the provider
-message to quote. This quote is separate from `reply_to_message_id`, which is
-the local duplicate-send protection key. Quote/source IDs must be nonempty,
-contain no controls and fit in 512 UTF-8 bytes.
-
-The result contains `delivery`, `provider_message_id`, and
-`idempotency_replayed`. Delivery is `accepted` with a provider message ID, or
-`unknown` with a null ID. Acceptance reports provider submission, not a delivery
-or read receipt. Never resend an unknown outcome through a different source
-key or an unkeyed call. `idempotency_replayed: true` means the plugin returned
-a retained outcome without another provider submission.
-
-`send_messages: false` denies the operation, including preflight, before any
-reservation or provider I/O. This text operation does not require media or read
-permissions. All trusted local callers share the same policy and reply state.
-
-## Send uploaded media
-
-Call `whatsapp:send_message` with the ID from `whatsapp:upload_media`.
-Both `send_messages` and `media_egress` must allow the send. Use exactly one
-payload with the same name as `type`.
-
-```json
-{
-  "account": "creator",
-  "participant_id": "user:creator-id-from-updates",
-  "message": {
-    "type": "document",
-    "document": {"id": "provider-media-id", "filename": "report.pdf", "caption": "Report"}
-  },
-  "reply_to_message_id": "inbound-message-id-from-updates"
-}
+```python
+@dataclass
+class WhatsAppPolicyConfig:
+    updates: bool = True
+    send_messages: bool = True
+    read_receipts: bool = True
+    typing: bool = True
+    media_ingress: bool = True
+    media_download: bool = True
+    media_egress: bool = True
+    media_delete: bool = True
 ```
 
-| Type | Required field | Optional fields |
+## Message Types
+
+`whatsapp:send_message` needs exactly one payload with the same name as `type`.
+
+| `type` | Required | Optional |
 | --- | --- | --- |
-| `image`, `video` | `id` | `caption` |
-| `document` | `id` | `caption`, `filename` |
+| `text` | `body`, up to 4096 characters | `preview_url` |
+| `image`, `video` | `id` | `caption`, up to 1024 characters |
+| `document` | `id` | `caption`, `filename` up to 255 characters |
 | `audio`, `sticker` | `id` | None |
 
-Captions fit in 1024 Unicode code points. A filename must contain 1–255
-code points. Use a plain name without control characters, slashes, backslashes
-or colons. The names `.` and `..` are invalid. Reactions are receive-only.
-The same quote, reply key, delivery result and replay rules apply as for text.
+Reactions can be received but not sent.
 
-## Read receipts and typing
+## Media Types and Sizes
 
-Call `whatsapp:mark_read` with `{"account":"creator","message_id":"wamid.inbound"}`
-to mark a provider message read. It requires `read_receipts`, independently of
-`send_messages` and `typing`.
-
-Call `whatsapp:typing` with
-`{"account":"creator","message_id":"wamid.inbound","active":true}` to start
-the typing indicator. The provider also marks that message read, so both
-`typing` and `read_receipts` must allow the request. It does not require
-`send_messages`. Either operation returns `{"status":"accepted"}` only after
-the provider confirms success. The message ID must be nonempty, contain no
-control characters and fit in 512 UTF-8 bytes.
-
-`active: false` cannot cancel an indicator. With an authorized, ready account,
-it returns `upstream_rejected/typing_reset_unsupported` without submitting a
-request. The indicator expires through the provider's reply or timeout behavior.
-See [status recovery](behavior.md#read-receipts-and-typing).
-
-
-## Upload an existing artifact
-
-Call `whatsapp:upload_media` with an artifact ID and its complete URL from the
-same Arbiter server. Artifacts from another plugin, such as IMAP, are accepted
-when you hold their current one-time capability.
-
-```json
-{
-  "account": "creator",
-  "content": {"id": "artifact-id", "url": "https://127.0.0.1:8075/api/v1/artifacts/artifact-id?nonce=capability"},
-  "media_type": "application/pdf"
-}
-```
-
-Copy both fields from the artifact descriptor. Do not construct a URL or pass a
-host file path. This operation does not fetch arbitrary URLs or upload files
-from your client. It requires `media_egress`, independently
-of `send_messages`. A successful result is `{"media_id":"provider-media-id"}`.
-Use the returned ID in a separate send operation.
-
-The declared `media_type` must match the stored artifact content type exactly.
-Supported types and decimal byte ceilings are:
+The server's artifact size limit also applies.
 
 | Types | Maximum bytes |
 | --- | ---: |
 | `image/jpeg`, `image/png` | 5,000,000 |
-| `image/webp` (static or animated sticker) | 500,000 |
+| `image/webp` stickers | 500,000 |
 | `video/mp4`, `video/3gpp` | 16,000,000 |
 | `audio/aac`, `audio/mp4`, `audio/mpeg`, `audio/amr`, `audio/ogg`, `audio/opus` | 16,000,000 |
-| `application/pdf`, `text/plain`, legacy Word/Excel/PowerPoint MIME types and their OpenXML MIME types | 16,000,000 |
+| `application/pdf`, `text/plain`, Word, Excel, and PowerPoint types | 16,000,000 |
 | `application/octet-stream` | 16,000,000 |
 
-The server's configured artifact byte cap also applies. JPEG/PNG images must
-use RGB/RGBA with 8-bit components and at most 25 megapixels. WebP dimensions
-cannot exceed 4096 by 4096. Pillow validates bounded headers and structure;
-the provider still decides codec suitability. The plugin adds no transcoder.
-See [consumption and retry guidance](behavior.md#media-upload-and-artifact-consumption).
+JPEG and PNG images must be RGB or RGBA with 8 bits per channel and at most 25
+megapixels. Stickers can be at most 4096 by 4096 pixels. Animated stickers can be sent
+but are shown as unsupported when received.
 
-## Inspect, download or delete media
+`whatsapp:get_media` returns `sha256` in hexadecimal. Received messages contain the
+same digest in Base64.
 
-Each operation takes the same two arguments. Use a provider ID from an inbound
-message or an upload. Media IDs contain 1–256 ASCII letters, digits, hyphens
-or underscores.
+## Enforcement
 
-```json
-{"account": "creator", "media_id": "provider-media-id"}
-```
+The WhatsApp policy gates each operation. All listed fields must be `true`:
 
-| Operation | Required permissions | Result |
+| Operation | Policy fields |
+| --- | --- |
+| `whatsapp:receive_updates` | `updates` |
+| `whatsapp:send_message` | `send_messages`, and `media_egress` for media |
+| `whatsapp:mark_read` | `read_receipts` |
+| `whatsapp:typing` | `typing`, `read_receipts` |
+| `whatsapp:get_media` | `media_ingress` |
+| `whatsapp:download_media` | `media_ingress`, `media_download` |
+| `whatsapp:upload_media` | `media_egress` |
+| `whatsapp:delete_media` | `media_delete` |
+
+The server also enforces:
+
+- account existence and completed enrollment
+- at most one protected reply for each received message
+- no protected reply to a message older than `history_days`
+- no agent access to enrollment, tokens, or policy
+- one-time use of artifacts
+- media downloads only from WhatsApp, with size and digest checks
+
+WhatsApp allows 12 sends and 15 update calls per minute. Arbiter reports
+`rate_limited` when WhatsApp refuses a call and does not retry it.
+
+## Config Checks
+
+| Command | What it checks | Contacts WhatsApp? |
 | --- | --- | --- |
-| `whatsapp:get_media` | `media_ingress` | `media_id`, `media_type` (MIME), `size` in bytes and `sha256` in hexadecimal |
-| `whatsapp:download_media` | `media_ingress`, `media_download` | `artifact` containing a one-time Arbiter artifact descriptor |
-| `whatsapp:delete_media` | `media_delete` | `{"status":"deleted"}` after provider confirmation |
+| `arbiter-server config check` | Static WhatsApp account and policy validity. | No |
+| `arbiter-server config check --live` | Static checks plus configured account readiness. | Yes |
 
-The descriptor includes `id`, `url`, `content_type`, `size`, `sha256`, `created_at`,
-`expires_after_idle_seconds`, `one_time: true` and `filename: null`. Treat the
-complete Arbiter URL as a secret. Use it once to read the bytes or supply the
-ID and URL to an upload. See [media recovery](behavior.md#media-download-and-deletion).
+Static WhatsApp checks:
 
-For stored Opus audio, the provider may report `audio/ogg; codecs=opus` in
-metadata. `get_media` returns this MIME as `audio/ogg`, and `download_media`
-uses `audio/ogg` as the artifact content type. The 16,000,000-byte media limit
-and configured server artifact cap apply. This metadata normalization does not
-add the parameter form to `upload_media`'s `media_type` allowlist.
+| Check | Failure |
+| --- | --- |
+| `credential` has the form `whatsapp/<name>` and is not shared between accounts | `Invalid WhatsApp account or policy configuration.` |
+| `policy` names a configured policy | Same message |
+| `history_days` is a whole number from 1 to 3650 | Same message |
+| policy fields are known and are `true` or `false` | Same message |
+
+Live WhatsApp checks:
+
+| Check | Notes |
+| --- | --- |
+| Enrollment | Verifies that the account is enrolled and its private data is intact. |
+| Updates | Reads updates once with the stored token. Needs `updates: true` in the policy. |
+| Identity | Verifies that returned updates belong to the enrolled agent. |
+
+The live check is read-only. It does not send messages, change the receiving position,
+or delete history. It reports a busy account while a
+`whatsapp:receive_updates` call is running.
