@@ -1,7 +1,7 @@
 ---
 plan_key: whatsapp-account-plugin
 slice_convention: hierarchical-v1
-slice_inventory: {"executable": false, "path": "slices.json", "sha256": "05a4700bfede8c577f956077da66981dda7d34f271a756e8301dcc3608cdcb7f"}
+slice_inventory: {"executable": false, "path": "slices.json", "sha256": "67da27fe58be7092e7da4d4558a34535edfe0e8e30affa14edf64757e8becdce"}
 ---
 
 # WhatsApp plugin engineering and delivery plan
