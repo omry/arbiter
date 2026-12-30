@@ -216,7 +216,7 @@ def test_reploy_blueprint_makes_non_mutating_commands_read_only() -> None:
     blueprint = _load_server_blueprint()
     commands = blueprint["environment"]["commands"]
 
-    for name in ["config_show", "env_check", "version", "plugins_list", "tui"]:
+    for name in ["config_show", "env_check", "version", "plugins_list"]:
         assert commands[name]["mounts"] == {
             "deployment": {"writable": False},
             "data": {"writable": False},
@@ -231,6 +231,7 @@ def test_reploy_blueprint_makes_non_mutating_commands_read_only() -> None:
         "config_activate",
         "config_deactivate",
         "env_bootstrap",
+        "tui",
     ]:
         assert commands[name]["mounts"] == {
             "deployment": {"writable": True},

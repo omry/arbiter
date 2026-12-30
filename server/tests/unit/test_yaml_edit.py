@@ -43,6 +43,7 @@ tls: starttls
         (["guidance"], "Be brief", "guidance:\n", "guidance: Be brief\n"),
         (["aliases"], ["a@b.c", "x, y"], "[]", '[a@b.c, "x, y"]'),
         (["limits", "max_messages"], None, "messages: 30", "messages: null"),
+        (["folders", "a.b"], {}, "starttls\n", "starttls\nfolders:\n  a.b: {}\n"),
         (
             ["patterns"],
             ["one.example", "two.example"],

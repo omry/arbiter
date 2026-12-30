@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, redirect_stdout
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -29,11 +29,9 @@ from .config_draft import (
     ConfigDraft,
     LiveResult,
     Problem,
-    file_fields,
-    is_reference,
+    find_secrets,
 )
 from .config_files import (
-    ENV_REFERENCE_PATTERN,
     configured_env_file,
     env_text_values,
     parse_env_value,
@@ -48,7 +46,6 @@ from .main import (
     scope_config_check,
 )
 from .services import ConfigCheckIssue
-from .yaml_edit import parse_yaml, yaml_leaves
 
 
 class _Redactor:
@@ -136,6 +133,8 @@ class _Check:
     ) -> None:
         self._config_name = str(request["config_name"])
         self._edited_env = list(request["edited_env"])
+        self._overrides = list(request["overrides"])
+        self._live_accounts = _accounts(request["live_accounts"])
         self._source_dir = source_dir
         self._config_dir = config_dir
         self._env_file = env_file
@@ -176,6 +175,7 @@ class _Check:
             source_dir=self._source_dir,
             config_dir=self._config_dir,
             config_name=self._config_name,
+            overrides=self._overrides,
         )
 
     def _activate_edited(
@@ -187,7 +187,11 @@ class _Check:
         """Activate edited objects in this copy, so that they are checked too."""
         draft = ConfigDraft(self._source_dir, self._config_name)
         changed = False
-        for plugin, name in [*accounts, *draft.accounts_with_env(self._edited_env)]:
+        for plugin, name in [
+            *accounts,
+            *self._live_accounts,
+            *draft.accounts_with_env(self._edited_env),
+        ]:
             if name not in cfg.arbiter.account.get(plugin, {}) and draft.exists(
                 draft.account_file(plugin, name)
             ):
@@ -330,6 +334,14 @@ def _affected_accounts(
 
 
 def _live_test(cfg: DictConfig, target: Account, redact: _Redactor) -> LiveResult:
+    result = _run_live_test(cfg, target, redact)
+    missing = re.search(r"Environment variable '(\w+)' not found", result.message)
+    if missing is None:
+        return result
+    return replace(result, message=f"{missing[1]} is not set")
+
+
+def _run_live_test(cfg: DictConfig, target: Account, redact: _Redactor) -> LiveResult:
     plugin, account = target
     try:
         scoped = scope_config_check(cfg, plugin, account, live=True)
@@ -353,35 +365,10 @@ def _live_test(cfg: DictConfig, target: Account, redact: _Redactor) -> LiveResul
 
 
 def _secret_values(config_dir: Path, env: Mapping[str, str]) -> list[str]:
-    """Collect the values to hide.
-
-    An env file value can be shown only if every use of it is a setting that
-    the plugin describes and does not mark as secret.
-    """
-    public: set[str] = set()
-    private: set[str] = set()
-    literals: list[str] = []
-    for path in config_dir.rglob("*.yaml"):
-        text = path.read_text(encoding="utf-8")
-        used = {match["name"] for match in ENV_REFERENCE_PATTERN.finditer(text)}
-        try:
-            root = file_fields(config_dir, path)
-            values = parse_yaml(text)
-        except Exception:
-            private |= used  # The check reports a broken file or plugin itself.
-            continue
-        for keys, value in yaml_leaves(values):
-            field = root.find(keys) if root is not None else None
-            names = {match["name"] for match in ENV_REFERENCE_PATTERN.finditer(value)}
-            if field is not None and field.help and not field.secret:
-                public |= names
-                continue
-            private |= names
-            if field is not None and field.secret and not is_reference(value):
-                literals.append(value)
-                # A reference can have a literal default: ${oc.env:NAME,default}
-                literals.extend(re.findall(r",([^{}]*)\}", value))
-    shown = public - private
+    texts = [
+        (path, path.read_text(encoding="utf-8")) for path in config_dir.rglob("*.yaml")
+    ]
+    shown, literals = find_secrets(config_dir, texts)
     return literals + [value for name, value in env.items() if name not in shown]
 
 
