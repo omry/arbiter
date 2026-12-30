@@ -456,3 +456,19 @@ def test_upgrade_release_line_check_rejects_mismatched_release_line(
     assert result.returncode == 1
     _assert_error_status(result.stderr, "upgrade_release_line:")
     assert "target release line 0.9 does not match current line 0.8" in result.stderr
+
+
+def test_upgrade_release_line_keeps_extras_on_suite_pins(tmp_path: Path) -> None:
+    _write_fixture(tmp_path)
+    suite = tmp_path / SUITE_PYPROJECT
+    text = suite.read_text(encoding="utf-8")
+    assert '"arbiter-server==' in text
+    suite.write_text(
+        text.replace('"arbiter-server==', '"arbiter-server[tui]=='),
+        encoding="utf-8",
+    )
+
+    result = _run_tool(tmp_path, "0.9")
+
+    assert result.returncode == 0, result.stderr
+    assert '"arbiter-server[tui]==0.9.0"' in suite.read_text(encoding="utf-8")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from tomllib import loads as load_toml
 
 
@@ -39,6 +40,25 @@ CLIENT_TARGETS = (
     "windows-amd64",
     "windows-arm64",
 )
+
+
+def _suite_pin(name: str, version: str) -> re.Pattern[str]:
+    # A pin can select extras, for example "arbiter-server[tui]==0.9.4".
+    return re.compile(
+        rf'"(?P<requirement>{re.escape(name)}(?:\[[A-Za-z0-9._,-]+\])?)=={version}"'
+    )
+
+
+def has_suite_pin(text: str, name: str, version: str) -> bool:
+    return _suite_pin(name, re.escape(version)).search(text) is not None
+
+
+def set_suite_pin(text: str, name: str, version: str) -> str:
+    pin = _suite_pin(name, r"[0-9]+\.[0-9]+\.[0-9]+(?:[.-]dev[0-9]+)?")
+    return pin.sub(
+        lambda match: f'"{match.group("requirement")}=={version}"',
+        text,
+    )
 
 
 def _project_name(pyproject: Path) -> str:
