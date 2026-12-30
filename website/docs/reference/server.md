@@ -122,16 +122,42 @@ arbiter-server env check [override...]
 
 ## tui
 
-View the configured accounts in a text interface. It works locally and over SSH.
+Set up accounts and policies in a text interface. It works locally and over SSH.
 
 ```bash
 arbiter-server tui
 ```
 
-The list shows each account, whether it is active, its policy, and any problem
-with its files, such as a missing policy file. Press `R` to read the files again
-and `Q` to quit. This version does not change any file and does not connect to
-any service. Use `config check` to validate the complete configuration.
+The list shows each account, whether it is active, its policy, whether its
+password is set, and any problem with its files.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Edit the account. |
+| `P` | Edit the policy of the account. |
+| `A` | Add an account. It stays off until you turn it on. |
+| `O` | Turn the account on or off. |
+| `T` | Test the login with the saved settings. The test sends no messages. |
+| `R` | Read the files again. |
+| `Q` | Quit. |
+
+In a form, press `Ctrl+S` to review your changes. Nothing is written before you
+confirm the review:
+
+- The static check runs by itself. A change that adds an error cannot be saved.
+- Press `T` to test the login with the new settings first. You can still save if
+  the test fails, for example because the mail server is down.
+- Press `Y` to save. Restart Arbiter to apply the change.
+
+A password goes to the env file. The interface shows only whether it is set. A
+password that you wrote directly in a config file is visible when you edit that
+file as text.
+
+Some settings, such as ordered folder rules, do not fit in a form. Press
+`Ctrl+E` to edit the whole file as text. The same review follows.
+
+To start the server with config overrides, pass the same overrides to `tui`, so
+that the checks use them.
 
 The interface is an optional part of the server. `arbiter-suite` includes it. To
 add it to a server that was installed without the suite, run:

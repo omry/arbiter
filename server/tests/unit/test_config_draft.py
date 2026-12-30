@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import socket
 import stat
+from threading import Event
 
 import pytest
 
@@ -567,6 +568,7 @@ def test_live_test_uses_the_draft_and_only_the_changed_account(
     assert SECRET not in result.message
     named = _draft(config_dir).check(live=True, accounts=[("smtp", "other")])
     assert [item.account for item in named.live] == ["other"]
+    assert named.live[0].message == "SMTP_OTHER_ACCOUNT_HOST is not set"
     assert _contents(config_dir) == saved
 
 
@@ -658,6 +660,46 @@ def test_set_env_adds_the_env_file_setting(config_dir: Path) -> None:
         "arbiter-server.yaml",
         ".arbiter.env",
     ]
+
+
+def test_form_field_that_uses_a_variable(config_dir: Path) -> None:
+    draft = _draft(config_dir)
+    account = draft.account_file("smtp", "bot")
+    before = draft.text(account)
+    shown = draft.shown_env_names()
+    assert "SMTP_BOT_ACCOUNT_PORT" in shown
+    assert "SMTP_BOT_ACCOUNT_PASSWORD" not in shown
+    field = draft.field_value(account, ["port"], shown)
+    assert (field.value, field.env_default) == (None, "587")
+    draft.set_field(account, ["port"], 465, shown)
+    assert draft.field_value(account, ["port"], shown).value == "465"
+    (change,) = draft.changes()
+    assert change.lines == ("+SMTP_BOT_ACCOUNT_PORT=465",)
+    draft.set_field(account, ["port"], None, shown)
+    assert draft.changes() == () and draft.text(account) == before
+    password = draft.field_value(account, ["password"], shown)
+    assert password.env_name is None
+    assert password.value == "${oc.env:SMTP_BOT_ACCOUNT_PASSWORD}"
+
+
+def test_changed_policy_of_an_active_account_is_activated(config_dir: Path) -> None:
+    _activate(config_dir)
+    draft = _draft(config_dir)
+    policy = draft.text(draft.policy_file("smtp", "bot_policy"))
+    draft.set_text(
+        draft.policy_file("smtp", "strict"), policy.replace("bot_policy", "strict")
+    )
+    draft.set_policy("smtp", "bot", "strict")
+    plugins = draft.text(config_dir / "plugins.yaml")
+    assert "smtp/strict" in plugins and "smtp/bot_policy" not in plugins
+    assert draft.check().problems == ()
+
+
+def test_cancelled_check_stops(config_dir: Path) -> None:
+    cancel = Event()
+    cancel.set()
+    check = _draft(config_dir).check(cancel=cancel)
+    assert "cancelled" in check.problems[0].message
 
 
 @pytest.mark.parametrize("failure", ["timeout", "crash"])
