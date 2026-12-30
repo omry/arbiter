@@ -9,16 +9,16 @@ The request arrives on standard input. The result leaves on standard output.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, redirect_stdout
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
 import re
 import sys
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, cast
 
 from omegaconf import DictConfig, ListConfig, OmegaConf
 from omegaconf.errors import OmegaConfBaseException
@@ -29,11 +29,12 @@ from .config_draft import (
     ConfigDraft,
     LiveResult,
     Problem,
-    file_fields,
-    is_reference,
+    env_names,
+    find_secrets,
 )
+from .config_fields import installed_config_fields
 from .config_files import (
-    ENV_REFERENCE_PATTERN,
+    BootstrapObjectKind,
     configured_env_file,
     env_text_values,
     parse_env_value,
@@ -48,23 +49,26 @@ from .main import (
     scope_config_check,
 )
 from .services import ConfigCheckIssue
-from .yaml_edit import parse_yaml, yaml_leaves
+from .yaml_edit import yaml_leaves
 
 
 class _Redactor:
     """Hide secrets in messages."""
 
-    def __init__(self, values: Sequence[str]) -> None:
-        texts = {text for value in values for text in (value, repr(value)[1:-1])}
-        self._texts = sorted(
-            (text for text in texts if len(text) >= MIN_HIDDEN_LENGTH),
-            key=len,
-            reverse=True,
-        )
+    def __init__(self) -> None:
+        self._texts: set[str] = set()
+
+    def add(self, values: Iterable[object]) -> None:
+        for value in map(str, values):
+            self._texts |= {
+                text
+                for text in (value, repr(value)[1:-1])
+                if len(text) >= MIN_HIDDEN_LENGTH
+            }
 
     def __call__(self, message: object) -> str:
         text = str(message)
-        for hidden in self._texts:
+        for hidden in sorted(self._texts, key=len, reverse=True):
             text = text.replace(hidden, "<hidden>")
         return text
 
@@ -93,13 +97,9 @@ def run_check(request: Mapping[str, Any]) -> dict[str, object]:
             path = candidate / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
-        redact = _Redactor(
-            [
-                *_secret_values(candidate, new_env),
-                *_secret_values(original, saved_env),
-            ]
-        )
+        redact = _Redactor()
         with _environment(new_env):
+            redact.add(_secret_values(candidate))
             check = _Check(request, candidate, config_dir, env_file, redact)
             check.run(accounts, policies)
             live: list[LiveResult] = []
@@ -112,6 +112,7 @@ def run_check(request: Mapping[str, Any]) -> dict[str, object]:
         saved = None
         if check.problems:
             with _environment(saved_env):
+                redact.add(_secret_values(original))
                 saved = _Check(request, original, config_dir, saved_env_file, redact)
                 saved.run(accounts, policies)
     return {
@@ -136,6 +137,8 @@ class _Check:
     ) -> None:
         self._config_name = str(request["config_name"])
         self._edited_env = list(request["edited_env"])
+        self._overrides = list(request["overrides"])
+        self._live_accounts = _accounts(request["live_accounts"])
         self._source_dir = source_dir
         self._config_dir = config_dir
         self._env_file = env_file
@@ -162,6 +165,7 @@ class _Check:
             self.problems.append(self._composition_problem(exc))
             return
         self.cfg = cfg
+        self._redact.add(_resolved_secrets(cfg))
         self.missing_env = sorted(
             name
             for name, reference in references.items()
@@ -176,6 +180,7 @@ class _Check:
             source_dir=self._source_dir,
             config_dir=self._config_dir,
             config_name=self._config_name,
+            overrides=self._overrides,
         )
 
     def _activate_edited(
@@ -187,7 +192,11 @@ class _Check:
         """Activate edited objects in this copy, so that they are checked too."""
         draft = ConfigDraft(self._source_dir, self._config_name)
         changed = False
-        for plugin, name in [*accounts, *draft.accounts_with_env(self._edited_env)]:
+        for plugin, name in [
+            *accounts,
+            *self._live_accounts,
+            *draft.accounts_with_env(self._edited_env),
+        ]:
             if name not in cfg.arbiter.account.get(plugin, {}) and draft.exists(
                 draft.account_file(plugin, name)
             ):
@@ -330,6 +339,14 @@ def _affected_accounts(
 
 
 def _live_test(cfg: DictConfig, target: Account, redact: _Redactor) -> LiveResult:
+    result = _run_live_test(cfg, target, redact)
+    missing = re.search(r"Environment variable '(\w+)' not found", result.message)
+    if missing is None:
+        return result
+    return replace(result, message=f"{missing[1]} is not set")
+
+
+def _run_live_test(cfg: DictConfig, target: Account, redact: _Redactor) -> LiveResult:
     plugin, account = target
     try:
         scoped = scope_config_check(cfg, plugin, account, live=True)
@@ -352,37 +369,42 @@ def _live_test(cfg: DictConfig, target: Account, redact: _Redactor) -> LiveResul
     return LiveResult(plugin, account, "warn", "this plugin has no live test")
 
 
-def _secret_values(config_dir: Path, env: Mapping[str, str]) -> list[str]:
-    """Collect the values to hide.
+def _secret_values(config_dir: Path) -> list[str]:
+    """Collect literal secrets, and variables that can be secret."""
+    texts = [
+        (path, path.read_text(encoding="utf-8")) for path in config_dir.rglob("*.yaml")
+    ]
+    shown, literals = find_secrets(config_dir, texts)
+    used = {name for _path, text in texts for name in env_names(text)}
+    return literals + [os.environ[name] for name in used - shown if name in os.environ]
 
-    An env file value can be shown only if every use of it is a setting that
-    the plugin describes and does not mark as secret.
-    """
-    public: set[str] = set()
-    private: set[str] = set()
-    literals: list[str] = []
-    for path in config_dir.rglob("*.yaml"):
-        text = path.read_text(encoding="utf-8")
-        used = {match["name"] for match in ENV_REFERENCE_PATTERN.finditer(text)}
-        try:
-            root = file_fields(config_dir, path)
-            values = parse_yaml(text)
-        except Exception:
-            private |= used  # The check reports a broken file or plugin itself.
-            continue
-        for keys, value in yaml_leaves(values):
-            field = root.find(keys) if root is not None else None
-            names = {match["name"] for match in ENV_REFERENCE_PATTERN.finditer(value)}
-            if field is not None and field.help and not field.secret:
-                public |= names
+
+def _resolved_secrets(cfg: DictConfig) -> Iterator[object]:
+    """Read secrets that come from elsewhere, such as a secret file."""
+    for kind in ("account", "policy"):
+        for plugin, objects in cfg.arbiter[kind].items():
+            if str(plugin).startswith("_") or not isinstance(objects, DictConfig):
                 continue
-            private |= names
-            if field is not None and field.secret and not is_reference(value):
-                literals.append(value)
-                # A reference can have a literal default: ${oc.env:NAME,default}
-                literals.extend(re.findall(r",([^{}]*)\}", value))
-    shown = public - private
-    return literals + [value for name, value in env.items() if name not in shown]
+            try:
+                root = installed_config_fields(str(plugin))[
+                    cast(BootstrapObjectKind, kind)
+                ]
+            except ValueError:
+                continue  # The check reports a plugin that is not available.
+            for name, node in objects.items():
+                values = OmegaConf.to_container(node, resolve=False)
+                for keys, _value in yaml_leaves(values):
+                    item = root.find(keys)
+                    if item is None or not item.secret:
+                        continue
+                    current: Any = node
+                    try:
+                        for key in keys:
+                            is_list = isinstance(current, ListConfig)
+                            current = current[int(key) if is_list else key]
+                    except (OmegaConfBaseException, ValueError):
+                        continue  # The check reports a value that it cannot read.
+                    yield current
 
 
 def _accounts(items: Sequence[Sequence[str]]) -> list[Account]:
@@ -406,22 +428,18 @@ def _environment(values: Mapping[str, str]) -> Iterator[None]:
         os.environ.update(before)
 
 
-def _copy_yaml(source: Path, target: Path) -> None:
-    visited: set[str] = set()
-    for directory, names, files in os.walk(source, followlinks=True):
-        real = os.path.realpath(directory)
-        if real in visited:
-            names.clear()
-            continue
-        visited.add(real)
-        for name in files:
-            if name.endswith(".yaml"):
-                copy = target / Path(directory).relative_to(source) / name
-                copy.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    copy.write_bytes((Path(directory) / name).read_bytes())
-                except FileNotFoundError:
-                    continue  # A broken link. Hydra reports it if it is needed.
+def _copy_yaml(source: Path, target: Path, parents: tuple[str, ...] = ()) -> None:
+    real = os.path.realpath(source)
+    if real in parents:
+        return  # A link to a directory that contains it.
+    for entry in os.scandir(source):
+        path, copy = Path(entry.path), target / entry.name
+        if entry.is_dir():
+            _copy_yaml(path, copy, (*parents, real))
+        elif entry.name.endswith(".yaml") and path.exists():
+            # Hydra reports a broken link if it needs the file.
+            target.mkdir(parents=True, exist_ok=True)
+            copy.write_bytes(path.read_bytes())
 
 
 def main() -> int:

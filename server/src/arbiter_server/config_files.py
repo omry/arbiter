@@ -198,6 +198,14 @@ def set_env_text_value(text: str, name: str, value: str, *, env_file: Path) -> s
     )
 
 
+def unset_env_text_value(text: str, name: str, *, env_file: Path) -> str:
+    return "".join(
+        line
+        for index, line in enumerate(text.splitlines(keepends=True))
+        if _env_assignment(line, line_number=index + 1, env_file=env_file) != name
+    )
+
+
 def configured_env_file(
     *,
     config_dir: Path,
