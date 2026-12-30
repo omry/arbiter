@@ -45,7 +45,7 @@ func TestWriteArtifactToStdoutStreamsTextArtifactWithFakeHTTPClient(t *testing.T
 	var stdout bytes.Buffer
 	err := writeArtifactToStdout(
 		context.Background(),
-		"http://arbiter.test/api/v1/artifacts/art-1/content?nonce=nonce",
+		"http://arbiter.test/api/v1/artifacts/art-1?nonce=nonce",
 		1024,
 		httpClient,
 		&stdout,
@@ -58,8 +58,8 @@ func TestWriteArtifactToStdoutStreamsTextArtifactWithFakeHTTPClient(t *testing.T
 		t.Fatalf("unexpected stdout: %q", stdout.String())
 	}
 	if strings.Join(requests, "\n") != ""+
-		"HEAD /api/v1/artifacts/art-1/content\n"+
-		"GET /api/v1/artifacts/art-1/content" {
+		"HEAD /api/v1/artifacts/art-1\n"+
+		"GET /api/v1/artifacts/art-1" {
 		t.Fatalf("unexpected requests:\n%s", strings.Join(requests, "\n"))
 	}
 }

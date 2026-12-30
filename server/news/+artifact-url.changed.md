@@ -1,0 +1,1 @@
+The `url` of an artifact now returns the file itself, so `arbiter artifact save <url>` works with it directly. Before, it returned a JSON description with a second link. The description is in the operation result. The separate `/content` address is removed.

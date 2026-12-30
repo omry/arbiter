@@ -1284,7 +1284,7 @@ def test_server_rejects_unbounded_artifact_configuration(limit):
         build_server(OmegaConf.structured(cfg), service_plugins=[], prepare_tls=False)
 
 
-def test_native_http_protocol_returns_artifact_metadata_and_streamed_content(
+def test_artifact_url_returns_the_file(
     tmp_path,
 ) -> None:
     client = _client(tmp_path)
@@ -1304,7 +1304,7 @@ def test_native_http_protocol_returns_artifact_metadata_and_streamed_content(
             "sha256": operation["result"]["artifact"]["sha256"],
             "content_url": (
                 f"/api/v1/artifacts/{operation['result']['artifact']['id']}"
-                f"/content?{parsed.query}"
+                f"?{parsed.query}"
             ),
             "inline": {
                 "encoding": "utf-8",
@@ -1313,18 +1313,15 @@ def test_native_http_protocol_returns_artifact_metadata_and_streamed_content(
         }
     ]
 
-    metadata = client.get(f"{parsed.path}?{parsed.query}")
-    assert metadata.status_code == 200
-    metadata_payload = metadata.json()
-    assert metadata_payload["name"] == "message.txt"
-    assert metadata_payload["mime_type"] == "text/plain"
-    assert metadata_payload["size"] == len("hello artifact")
-    assert metadata_payload["sha256"] == operation["result"]["artifact"]["sha256"]
-
-    content = client.get(metadata_payload["content_url"])
+    content = client.get(f"{parsed.path}?{parsed.query}")
     assert content.status_code == 200
     assert content.content == b"hello artifact"
-    assert content.headers["x-arbiter-artifact-sha256"] == metadata_payload["sha256"]
+    assert content.headers["content-type"].startswith("text/plain")
+    assert (
+        content.headers["x-arbiter-artifact-sha256"]
+        == operation["result"]["artifact"]["sha256"]
+    )
+    assert client.get(operation["artifacts"][0]["content_url"]).status_code == 410
 
 
 @pytest.mark.parametrize(
@@ -1387,12 +1384,8 @@ def test_native_http_protocol_keeps_legacy_artifact_access_at_lowered_quota(
     )
     cap = retained_before + cap_delta
     capped = _client(tmp_path, max_artifact_storage_bytes=cap)
-    metadata_payload: dict[str, Any] | None = None
 
     for _ in range(3):
-        metadata_response = capped.get(f"{parsed.path}?{parsed.query}")
-        assert metadata_response.status_code == 200
-        metadata_payload = metadata_response.json()
         head = capped.head(f"{parsed.path}?{parsed.query}")
         assert head.status_code == 200
         retained_after_access = sum(
@@ -1400,7 +1393,6 @@ def test_native_http_protocol_keeps_legacy_artifact_access_at_lowered_quota(
         )
         assert retained_after_access <= retained_before
 
-    assert metadata_payload is not None
     rejected = capped.post(
         "/api/v1/operations/echo:make_artifact",
         json={"args": {"content": "new artifact"}},
@@ -1410,10 +1402,10 @@ def test_native_http_protocol_keeps_legacy_artifact_access_at_lowered_quota(
     assert rejected.json()["error"]["code"] == "policy_denied"
     assert rejected.json()["error"]["retry"]["transient"] == "no"
 
-    content = capped.get(metadata_payload["content_url"])
+    content = capped.get(f"{parsed.path}?{parsed.query}")
     assert content.status_code == 200
     assert content.content == b"legacy artifact"
-    consumed = capped.get(metadata_payload["content_url"])
+    consumed = capped.get(f"{parsed.path}?{parsed.query}")
     assert consumed.status_code == 410
     assert consumed.json()["error"]["code"] == "artifact_consumed"
 

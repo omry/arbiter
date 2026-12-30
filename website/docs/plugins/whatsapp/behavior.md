@@ -211,8 +211,17 @@ arbiter op run whatsapp:get_media --args '{"account": "bot", "media_id": "<media
 arbiter op run whatsapp:download_media --args '{"account": "bot", "media_id": "<media id>"}'
 ```
 
-Download checks the size and digest, then returns a one-time artifact. Treat its URL
-as a secret. WhatsApp keeps media for 30 days.
+Download checks the size and digest, then returns a one-time artifact. Its
+`result.artifact.url` is the address of the file. Save the file, or pass it to a
+program without keeping a copy:
+
+```bash
+arbiter artifact save "<artifact url>" photo.jpg
+
+arbiter artifact with-temp "<artifact url>" -- your-program {}
+```
+
+The URL works once. Treat it as a secret. WhatsApp keeps media for 30 days.
 
 When the policy denies `media_ingress`, messages still arrive, but their media shows
 `{"withheld": true}`.
