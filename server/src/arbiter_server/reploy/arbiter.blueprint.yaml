@@ -196,13 +196,11 @@ environment:
       native_command: true
       deployed_command: true
       argv: [tui]
-      order: [binary, prefix, command, forwarded]
-      # The text interface is view-only for now.
+      # A live test needs the server data paths in argv_suffix.
+      order: [binary, prefix, command, forwarded, suffix]
       mounts:
         deployment:
-          writable: false
-        data:
-          writable: false
+          writable: true
     version:
       executable: application.server
       trigger: [version]

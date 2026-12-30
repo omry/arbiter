@@ -4,12 +4,15 @@ import asyncio
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from textual.widgets import DataTable, Static
 
 from arbiter_server import main
 from arbiter_server.account_listing import AccountListing, list_accounts
+from arbiter_server.config_draft import ConfigDraft
+from arbiter_server.tui import app as tui_app
 from arbiter_server.tui.app import NO_ACCOUNTS, SetupApp
 
 
@@ -111,7 +114,17 @@ def _rows(app: SetupApp) -> list[list[str]]:
     ]
 
 
-def test_app_shows_accounts_refreshes_and_quits() -> None:
+def _app(root: Path, load_accounts: Any, location: str = "conf") -> SetupApp:
+    return SetupApp(
+        location=location,
+        load_accounts=load_accounts,
+        open_draft=lambda: ConfigDraft(root, "arbiter-server"),
+        new_account_files=lambda _plugin, _name: [],
+        plugins=["imap", "smtp"],
+    )
+
+
+def test_app_shows_accounts_refreshes_and_quits(tmp_path: Path) -> None:
     accounts = [
         AccountListing("imap", "personal", True, True, "personal"),
         AccountListing(
@@ -120,12 +133,12 @@ def test_app_shows_accounts_refreshes_and_quits() -> None:
     ]
 
     async def run() -> None:
-        app = SetupApp(location="/srv/[conf]", load_accounts=lambda: accounts)
+        app = _app(tmp_path, lambda: accounts, "/srv/[conf]")
         async with app.run_test() as pilot:
             assert str(app.query_one("#location", Static).render()) == "/srv/[conf]"
             assert _rows(app) == [
-                ["imap/personal", "on", "personal", ""],
-                ["smtp/bot", "off", "[red]x[/]", "policy file not found"],
+                ["imap/personal", "on", "personal", "", ""],
+                ["smtp/bot", "off", "[red]x[/]", "", "policy file not found"],
             ]
             await pilot.press("down")
             accounts.append(AccountListing("smtp", "new", True, True, "new"))
@@ -142,7 +155,7 @@ def test_app_shows_accounts_refreshes_and_quits() -> None:
     asyncio.run(run())
 
 
-def test_app_reports_a_failed_refresh_and_recovers() -> None:
+def test_app_reports_a_failed_refresh_and_recovers(tmp_path: Path) -> None:
     failure: list[Exception] = []
 
     def load() -> list[AccountListing]:
@@ -154,7 +167,7 @@ def test_app_reports_a_failed_refresh_and_recovers() -> None:
         ]
 
     async def run() -> None:
-        app = SetupApp(location="conf", load_accounts=load)
+        app = _app(tmp_path, load)
         async with app.run_test() as pilot:
             message = app.query_one("#message", Static)
             await pilot.press("down")
@@ -194,14 +207,21 @@ def test_tui_command_loads_the_selected_config(
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     calls = []
 
-    def run(*, location, load_accounts):
+    def run(*, location, load_accounts, open_draft, new_account_files, plugins):
+        draft = open_draft()
         calls.append((location, load_accounts()))
+        assert (draft.config_dir, draft.config_name) == (tmp_path, "arbiter-server")
+        assert draft.overrides == ("arbiter.deployment_scope=staging",)
+        assert "smtp" in plugins
+        names = [path.name for path, _text in new_account_files("smtp", "new")]
+        assert names == ["new.yaml", "new_policy.yaml"]
         return 0
 
     _terminal(monkeypatch)
     monkeypatch.setattr("arbiter_server.tui.app.run_setup_app", run)
 
-    assert main.main(["--config-dir", str(tmp_path), "tui"]) == 0
+    command = ["--config-dir", str(tmp_path), "tui"]
+    assert main.main([*command, "arbiter.deployment_scope=staging"]) == 0
     assert calls == [
         (str(tmp_path), [AccountListing("smtp", "bot", True, True, "bot")])
     ]

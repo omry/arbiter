@@ -7,7 +7,7 @@ their values, and never puts them into a preview, a check result or an error.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 import difflib
 import json
@@ -17,6 +17,8 @@ import re
 import stat
 import subprocess
 import sys
+from threading import Event
+from time import monotonic
 from typing import Literal, cast
 
 from omegaconf import DictConfig, OmegaConf
@@ -46,6 +48,7 @@ from .config_files import (
     plugins_config_file_path,
     remove_group_item,
     set_env_text_value,
+    unset_env_text_value,
     write_bytes_with_mode,
     write_text_with_mode,
 )
@@ -63,6 +66,7 @@ LIVE_TEST_TIMEOUT_SECONDS = 300.0
 MIN_HIDDEN_LENGTH = 4
 Account = tuple[str, str]
 _ENV_ONLY = re.compile(r"\$\{oc\.env:(?P<name>[^,{}\s]+)\}")
+_ENV_SETTING = re.compile(r"\$\{oc\.env:(?P<name>[^,{}\s]+)(?:,(?P<default>[^{}]*))?\}")
 _REFERENCE_ONLY = re.compile(r"\$\{[^,{}]+\}")
 
 
@@ -71,10 +75,19 @@ class FileChange:
     path: Path
     # Removed and added lines, starting with "-" or "+".
     lines: tuple[str, ...] = ()
-    # The env file shows only which variables change, never a value.
+    # Changed variables in the env file that can be secret. It has no values.
     env_names: tuple[str, ...] = ()
     # The change cannot be shown, because it is not clear which part is secret.
     hidden: bool = False
+
+
+@dataclass(frozen=True)
+class FieldValue:
+    # The value in the config file, or in the env file if ``env_name`` is set.
+    value: object
+    env_name: str | None = None
+    # The default in the reference: ${oc.env:NAME,default}
+    env_default: str | None = None
 
 
 @dataclass(frozen=True)
@@ -142,9 +155,17 @@ class _File:
 
 
 class ConfigDraft:
-    def __init__(self, config_dir: str | Path, config_name: str) -> None:
+    def __init__(
+        self,
+        config_dir: str | Path,
+        config_name: str,
+        *,
+        overrides: Sequence[str] = (),
+    ) -> None:
         self.config_dir = Path(config_dir).expanduser()
         self.config_name = config_name
+        # The overrides that the server starts with. Only the check uses them.
+        self.overrides = tuple(overrides)
         self._files: dict[Path, _File] = {}
         # Every env file that this draft opened. All of them can hold secrets.
         self._env_files: set[Path] = set()
@@ -276,6 +297,71 @@ class ConfigDraft:
             return {}
         return _env_values(env_file, self._file(env_file).text)
 
+    def unset_env(self, name: str) -> None:
+        env_file = self._open_env_file()
+        if env_file is not None and self.exists(env_file):
+            content = self._file(env_file)
+            content.text = unset_env_text_value(
+                content.text or "", name, env_file=env_file
+            )
+
+    # Fields of a form
+
+    def field_value(
+        self, path: Path, keys: Sequence[str], shown_env: Collection[str]
+    ) -> FieldValue:
+        """Read one field. ``shown_env`` comes from ``shown_env_names``."""
+        value = get_value(parse_yaml(self.text(path)), keys)
+        match = _ENV_SETTING.fullmatch(value) if isinstance(value, str) else None
+        if match is None or match["name"] not in shown_env:
+            return FieldValue(value)
+        name = match["name"]
+        return FieldValue(self._env_values().get(name), name, match["default"])
+
+    def set_field(
+        self,
+        path: Path,
+        keys: Sequence[str],
+        value: YamlValue,
+        shown_env: Collection[str],
+    ) -> None:
+        """Change one field, in the env file if the field uses a variable."""
+        name = self.field_value(path, keys, shown_env).env_name
+        if name is None or not isinstance(value, str | int | float | None):
+            self.set_value(path, keys, value)
+        elif value is None:
+            self.unset_env(name)
+        else:
+            text = str(value).lower() if isinstance(value, bool) else str(value)
+            self.set_env(name, text)
+
+    def shown_env_names(self) -> set[str]:
+        """List the variables whose values a form can show."""
+        paths = {*self.config_dir.rglob("*.yaml"), *self._files} - self._env_files
+        texts = [(path, self.text(path)) for path in paths if self.exists(path)]
+        return find_secrets(self.config_dir, texts)[0]
+
+    def add_account(self, files: Sequence[tuple[Path, str]]) -> None:
+        """Add the generated files of a new account. Keep an existing policy."""
+        account, *others = files
+        if self.exists(account[0]):
+            raise ValueError(f"the account already exists: {account[0].stem}")
+        self.set_text(*account)
+        for path, text in others:
+            if not self.exists(path):
+                self.set_text(path, text)
+
+    def set_policy(self, plugin: str, account: str, policy: str) -> None:
+        """Change the policy of an account, and the active policy if needed."""
+        active = account in active_default_configs(
+            self._plugins_lines(), plugin=plugin, kind="account"
+        )
+        if active:
+            self.deactivate([plugin], account)
+        self.set_value(self.account_file(plugin, account), ["policy"], policy)
+        if active:
+            self.activate([plugin], account)
+
     # Active accounts
 
     def activate(self, plugins: Sequence[str], name: str) -> bool:
@@ -374,6 +460,10 @@ class ConfigDraft:
             f"{display_config_path(candidates[1])}"
         )
 
+    def policy_file_name(self, plugin: str, account: str) -> str:
+        """Return the name of the policy file of an account, without the suffix."""
+        return self._policy(plugin, account)[1]
+
     def accounts_with_policy(self, plugin: str, policy_file: str) -> list[str]:
         """List the accounts, active or not, that use this policy file."""
         names = {
@@ -402,12 +492,7 @@ class ConfigDraft:
                 values = [str(parse_yaml(self.text(item))) for item in files]
             except ValueError:
                 continue  # Another file is broken. This list does not report it.
-            used = {
-                match["name"]
-                for value in values
-                for match in ENV_REFERENCE_PATTERN.finditer(value)
-            }
-            if not used.isdisjoint(names):
+            if not _env_names("\n".join(values)).isdisjoint(names):
                 result.append((plugin, name))
         return result
 
@@ -427,10 +512,21 @@ class ConfigDraft:
             before = _decode(path, content.saved)
             if path in self._env_files:
                 old, new = _env_values(path, before), _env_values(path, content.text)
-                names = sorted(
-                    name for name in old | new if old.get(name) != new.get(name)
+                names = self._changed_env_names(path)
+                shown = self.shown_env_names()
+                result.append(
+                    FileChange(
+                        path,
+                        lines=tuple(
+                            f"{sign}{name}={values[name]}"
+                            for name in names
+                            if name in shown
+                            for sign, values in (("-", old), ("+", new))
+                            if name in values
+                        ),
+                        env_names=tuple(name for name in names if name not in shown),
+                    )
                 )
-                result.append(FileChange(path, env_names=tuple(names)))
                 continue
             try:
                 old_text, new_text = self._without_secrets(
@@ -448,6 +544,12 @@ class ConfigDraft:
             lines = tuple(line for line in list(diff)[2:] if not line.startswith("@@"))
             result.append(FileChange(path, lines=lines))
         return tuple(result)
+
+    def _changed_env_names(self, env_file: Path) -> list[str]:
+        content = self._file(env_file)
+        old = _env_values(env_file, _decode(env_file, content.saved))
+        new = _env_values(env_file, content.text)
+        return sorted(name for name in old | new if old.get(name) != new.get(name))
 
     def _without_secrets(self, path: Path, before: str, after: str) -> list[str]:
         """Hide secrets that are written directly in the file."""
@@ -480,6 +582,7 @@ class ConfigDraft:
         live: bool = False,
         accounts: Sequence[Account] = (),
         timeout: float | None = None,
+        cancel: Event | None = None,
     ) -> DraftCheck:
         """Check the config with the changes in this draft.
 
@@ -503,9 +606,7 @@ class ConfigDraft:
             match relative.parts:
                 case ("arbiter", ("account" | "policy") as kind, plugin, name):
                     edited[kind].append((plugin, Path(name).stem))
-        env_names = [
-            name for change in self.changes() for name in change.env_names if env_file
-        ]
+        env_names = [] if env_file is None else self._changed_env_names(env_file)
         request: dict[str, object] = {
             "config_dir": str(root),
             "config_name": self.config_name,
@@ -515,6 +616,7 @@ class ConfigDraft:
             "edited_accounts": edited["account"],
             "edited_policies": edited["policy"],
             "edited_env": env_names,
+            "overrides": list(self.overrides),
             "live": live,
             "live_accounts": list(accounts),
         }
@@ -522,7 +624,7 @@ class ConfigDraft:
             timeout = (
                 LIVE_TEST_TIMEOUT_SECONDS if live else STATIC_CHECK_TIMEOUT_SECONDS
             )
-        return _run_check(request, timeout=timeout)
+        return _run_check(request, timeout=timeout, cancel=cancel)
 
     def save(self, *, anyway: bool = False) -> DraftCheck:
         """Check the draft and write it. Write nothing if the check fails.
@@ -619,6 +721,42 @@ def file_fields(config_dir: Path, path: Path) -> ConfigField | None:
     return None
 
 
+def find_secrets(
+    config_dir: Path, texts: Iterable[tuple[Path, str]]
+) -> tuple[set[str], list[str]]:
+    """Return the env variables that can be shown, and secrets in the files.
+
+    A variable can be shown only if every use of it is a setting that the
+    plugin describes and does not mark as secret.
+    """
+    public: set[str] = set()
+    private: set[str] = set()
+    literals: list[str] = []
+    for path, text in texts:
+        try:
+            root = file_fields(config_dir, path)
+            values = parse_yaml(text)
+        except Exception:
+            # The check reports a broken file or plugin itself.
+            private |= _env_names(text)
+            continue
+        for keys, value in yaml_leaves(values):
+            item = root.find(keys) if root is not None else None
+            if item is not None and item.help and not item.secret:
+                public |= _env_names(value)
+                continue
+            private |= _env_names(value)
+            if item is not None and item.secret and not is_reference(value):
+                literals.append(value)
+                # A reference can have a literal default: ${oc.env:NAME,default}
+                literals.extend(re.findall(r",([^{}]*)\}", value))
+    return public - private, literals
+
+
+def _env_names(text: str) -> set[str]:
+    return {match["name"] for match in ENV_REFERENCE_PATTERN.finditer(text)}
+
+
 def get_value(values: object, keys: Sequence[str]) -> object:
     for key in keys:
         values = values.get(key) if isinstance(values, dict) else None
@@ -654,24 +792,41 @@ def _env_values(path: Path, text: str | None) -> dict[str, str]:
     return {name: parse_env_value(value) for name, value in values.items()}
 
 
-def _run_check(request: dict[str, object], *, timeout: float) -> DraftCheck:
+def _run_check(
+    request: dict[str, object], *, timeout: float, cancel: Event | None
+) -> DraftCheck:
     # The request holds secrets. Send it through a pipe, never as an argument
     # or a temporary file. Do not report the output of a failed process.
     try:
-        process = subprocess.run(
+        process = subprocess.Popen(
             [sys.executable, "-P", "-m", "arbiter_server.config_draft_check"],
-            input=json.dumps(request).encode(),
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False,
         )
-    except subprocess.TimeoutExpired:
-        return _failed_check(f"the check did not finish in {timeout:g} seconds")
     except OSError as exc:
         return _failed_check(f"cannot start the check: {file_access_reason(exc)}")
+    deadline = monotonic() + timeout
+    data: bytes | None = json.dumps(request).encode()
+    with process:
+        try:
+            while True:
+                try:
+                    output, _ = process.communicate(data, timeout=min(timeout, 0.1))
+                    break
+                except subprocess.TimeoutExpired:
+                    data = None  # A repeated call continues with the same input.
+                    if cancel is not None and cancel.is_set():
+                        return _failed_check("the check was cancelled")
+                    if monotonic() >= deadline:
+                        return _failed_check(
+                            f"the check did not finish in {timeout:g} seconds"
+                        )
+        finally:
+            if process.poll() is None:
+                process.kill()
     try:
-        result = json.loads(process.stdout)
+        result = json.loads(output)
         return DraftCheck(
             problems=tuple(Problem(**item) for item in result["problems"]),
             warnings=tuple(Problem(**item) for item in result["warnings"]),
