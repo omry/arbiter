@@ -3,6 +3,7 @@ package identity
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -19,24 +20,16 @@ import (
 
 const streamSize = 1 << 20
 
-// dialStream opens a private ordinary stream. It accepts only the server leaf
-// from the fixture. Product trust and client credentials arrive in later cuts.
-func dialStream(ctx context.Context, url string, leaf []byte) (*tls.Conn, error) {
+// dialStream opens a private ordinary stream. The outer certificate is not
+// checked. Dialing for the product arrives in a later cut.
+func dialStream(ctx context.Context, url string, config *tls.Config) (*tls.Conn, error) {
 	dialer := websocket.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	socket, response, err := dialer.DialContext(ctx, url, nil)
 	if err != nil {
 		return nil, err
 	}
 	response.Body.Close()
-	stream := tls.Client(&controlSocket{Conn: socket}, &tls.Config{
-		MinVersion: tls.VersionTLS13, NextProtos: []string{controlALPN},
-		InsecureSkipVerify: true,
-		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
-			if len(raw) == 0 || !bytes.Equal(raw[0], leaf) {
-				return errControl
-			}
-			return nil
-		}})
+	stream := tls.Client(&controlSocket{Conn: socket}, config)
 	if deadline, ok := ctx.Deadline(); ok {
 		if err := stream.SetDeadline(deadline); err != nil {
 			socket.Close()
@@ -69,15 +62,27 @@ func TestPythonStreamPeer(t *testing.T) {
 		t.Fatal("invalid public fixture")
 	}
 	var input struct {
-		URL, Mode string
-		Leaf      []byte
+		URL, Mode, ServerID    string
+		Authority, Access, Key []byte
 	}
 	if json.Unmarshal(raw, &input) != nil {
 		t.Fatal("invalid public fixture")
 	}
+	key, err := x509.ParsePKCS8PrivateKey(input.Key)
+	if err != nil {
+		t.Fatal("invalid public fixture")
+	}
+	n := &NativeIdentity{ServerID: input.ServerID, authority: input.Authority,
+		access: input.Access, material: &Provisional{access: key.(*ecdsa.PrivateKey)}}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	stream, err := dialStream(ctx, input.URL, input.Leaf)
+	stream, err := dialStream(ctx, input.URL, n.tlsConfig())
+	if input.Mode == "wrong-server" {
+		if err == nil {
+			t.Fatal("wrong server accepted")
+		}
+		return
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,13 +95,20 @@ func TestPythonStreamPeer(t *testing.T) {
 			burst.Add(1)
 			go func() {
 				defer burst.Done()
-				other, err := dialStream(ctx, input.URL, input.Leaf)
+				other, err := dialStream(ctx, input.URL, n.tlsConfig())
 				refused <- err != nil
 				if err == nil {
 					other.NetConn().(*controlSocket).Close()
 				}
 			}()
 		}
+	}
+	if input.Mode == "refused" || input.Mode == "wrong-key" {
+		// TLS 1.3 lets the client finish first. The refusal ends the connection.
+		if _, err := stream.Read(make([]byte, 1)); err == nil || errors.Is(err, io.EOF) {
+			t.Fatal("refused client got an answer or a clean close: ", err)
+		}
+		return
 	}
 	// No pacing: the carrier alone has to slow this down.
 	if _, err := stream.Write(pattern(1)); err != nil {

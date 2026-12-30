@@ -1,28 +1,36 @@
 """Shared pump progress and credits, including actual cancelled worker owners."""
 
 import asyncio
-from contextlib import suppress
+from contextlib import closing, suppress
 from datetime import datetime, timedelta, timezone
+import hashlib
 import random
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
 from typing import Any, cast
+from uuid import uuid4
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import load_der_private_key
 from OpenSSL import SSL
 import pytest
 from wsproto import ConnectionType, WSConnection, events
 
+from arbiter_server import credentials
+from arbiter_server.authority import initialize_authority
 from arbiter_server.enrollment import EnrollmentRequests
 from arbiter_server.errors import OperationError
 from arbiter_server.limits import NativeTransportLimitsConfig as Limits
 from arbiter_server.native_stream import (
     CHUNK,
+    NATIVE_ALPN,
     PARSE,
     CarrierCredits,
+    NativeTLS,
     StreamCredits,
     TLSStream,
 )
@@ -33,6 +41,7 @@ from arbiter_server.pairing_carrier import (
     PairingProtocol,
 )
 from server.tests.unit.test_control_carrier import setup
+from server.tests.unit.test_credentials import dbpath
 from server.tests.unit.test_pairing_carrier import Transport
 
 
@@ -1235,15 +1244,83 @@ def test_handshake_total_counts_only_what_tls_takes():
     asyncio.run(run())
 
 
+def client_connection(
+    *protocols, access=None, chain=(), version=SSL.TLS1_3_VERSION
+) -> SSL.Connection:
+    """The client end of an inner handshake, in memory."""
+    context = SSL.Context(SSL.TLS_CLIENT_METHOD)
+    context.set_verify(SSL.VERIFY_NONE, None)
+    context.set_max_proto_version(version)
+    if protocols:
+        context.set_alpn_protos(list(protocols))
+    if access is not None:
+        context.use_certificate(x509.load_der_x509_certificate(access.certificate))
+        context.use_privatekey(access.key)
+        for extra in chain:
+            context.add_extra_chain_cert(x509.load_der_x509_certificate(extra))
+    connection = SSL.Connection(context, None)
+    connection.set_connect_state()
+    return connection
+
+
+def issue_access(root, kind="ok"):
+    """Issue one client certificate from a real authority, right or wrong."""
+    with closing(sqlite3.connect(dbpath(root))) as db:
+        rows = db.execute(
+            "SELECT role, certificate_der, private_key_der FROM credentials"
+        )
+        stored = {role: (certificate, key) for role, certificate, key in rows}
+        owner_id, server_id = db.execute(
+            "SELECT owner_id, server_id FROM authority"
+        ).fetchone()
+
+    def credential(role, subject):
+        certificate, key = stored[role.value]
+        return credentials.SigningCredential(
+            credentials.Identity(role, subject),
+            certificate,
+            cast(Any, load_der_private_key(key, None)),
+        )
+
+    owner = credential(credentials.Role.OWNER, owner_id)
+    issuer = credential(credentials.Role.SERVER_AUTHORITY, server_id)
+    result = SimpleNamespace(
+        server_id=server_id,
+        agent_id=str(uuid4()),
+        enrollment_id=str(uuid4()),
+        authority=issuer.certificate_der,
+        key=ec.generate_private_key(ec.SECP256R1()),
+    )
+    if kind == "server-leaf":
+        leaf = credential(credentials.Role.SERVER_TLS, server_id)
+        result.certificate, result.key = leaf.certificate_der, leaf.private_key
+        return result
+    named = server_id
+    if kind in {"other-server", "other-authority"}:
+        # A complete second server, or a second authority with the same ID.
+        named = str(uuid4()) if kind == "other-server" else server_id
+        issuer = credentials.create_issuer(
+            credentials.Identity(credentials.Role.SERVER_AUTHORITY, named)
+        )
+    if kind == "portable":
+        identity = credentials.Identity(credentials.Role.PORTABLE, result.agent_id)
+        issuer = owner
+    else:
+        identity = credentials.Identity(
+            credentials.Role.ACCESS, result.agent_id, named, result.enrollment_id
+        )
+    result.certificate = credentials.issue_certificate(
+        identity, result.key.public_key(), issuer
+    )
+    return result
+
+
 class Peer:
     """A real TLS client behind the client side of the WebSocket."""
 
-    def __init__(self, carrier, transport, client):
+    def __init__(self, carrier, transport, client, tls=None):
         self.carrier, self.transport, self.client = carrier, transport, client
-        context = SSL.Context(SSL.TLS_CLIENT_METHOD)
-        context.set_verify(SSL.VERIFY_NONE, None)
-        self.tls = SSL.Connection(context, None)
-        self.tls.set_connect_state()
+        self.tls = client_connection() if tls is None else tls
         self.data, self.wire = bytearray(), b""
         self.ended = self.closed = False
 
@@ -1480,6 +1557,270 @@ def test_stream_output_stays_within_its_bound():
         credits.check(601)
     with pytest.raises(ValueError, match="output"):
         credits.update_pending(0, worker=401, outbound=600)
+    assert credits.worker == 400  # A refused reservation changes nothing.
     # Input and decoded TLS state do not use the output bound.
     credits.set_staged(1000)
     credits.update_pending(10**6, worker=400, outbound=600)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "ok",
+        "portable",
+        "server-leaf",
+        "other-server",
+        "other-authority",
+        "expired",
+        "early",
+        "none",
+        "two-certificates",
+        "authority-in-chain",
+        "control-alpn",
+        "two-alpns",
+        "no-alpn",
+        "tls12",
+    ],
+)
+def test_native_tls_accepts_only_this_servers_current_access_certificate(
+    tmp_path, private_windows_test_parent, monkeypatch, kind
+):
+    root = tmp_path / "server" / "authority"
+    initialize_authority(root, recovery_file=tmp_path / "operator.json")
+    known = {"portable", "server-leaf", "other-server", "other-authority"}
+    access = issue_access(root, kind if kind in known else "ok")
+    protocols = {
+        "control-alpn": (b"arbiter-control-v1",),
+        "two-alpns": (NATIVE_ALPN, b"http/1.1"),
+        "no-alpn": (),
+    }.get(kind, (NATIVE_ALPN,))
+    tls = client_connection(
+        *protocols,
+        access=None if kind == "none" else access,
+        chain={
+            "two-certificates": (issue_access(root).certificate,),
+            "authority-in-chain": (access.authority,),
+        }.get(kind, ()),
+        version=SSL.TLS1_2_VERSION if kind == "tls12" else SSL.TLS1_3_VERSION,
+    )
+    if kind in {"expired", "early"}:
+        # Move only the clock that checks the client certificate.
+        shift = timedelta(days=366 if kind == "expired" else -1)
+
+        class Moved(datetime):
+            @classmethod
+            def now(cls, tz: Any = None) -> Any:
+                return datetime.now(tz) + shift
+
+        monkeypatch.setattr(credentials, "datetime", Moved)
+
+    async def run():
+        accepted, failures = [], []
+
+        async def handler(carrier):
+            try:
+                stream = await NativeTLS.accept(carrier, root)
+            except Exception as error:
+                failures.append(error)
+                raise
+            accepted.append(stream.candidate)
+            await stream.write(await stream.read())
+            await stream.close()
+
+        owner, carrier, transport, client = _stream(handler)
+        task = carrier.task
+        assert task is not None
+        peer = Peer(carrier, transport, client, tls)
+        with suppress(SSL.Error):
+            peer.tls.do_handshake()
+        peer.flush()
+        try:
+            deadline = time.monotonic() + 8
+            sent = False
+            while not task.done():
+                assert time.monotonic() < deadline
+                if not carrier.closed:
+                    with suppress(SSL.Error):
+                        peer.poll()
+                        if not sent:
+                            peer.tls.send(b"hello")
+                            sent = True
+                            peer.flush()
+                await asyncio.sleep(0)
+            peer.poll()
+            if kind == "ok":
+                digest = hashlib.sha256(access.certificate).hexdigest()
+                assert accepted == [
+                    credentials.AccessCandidate(
+                        access.server_id, access.agent_id, access.enrollment_id, digest
+                    )
+                ]
+                assert peer.data == b"hello" and peer.ended and not failures
+            else:
+                assert not accepted and len(failures) == 1 and transport.closed
+                assert not peer.data and not peer.ended
+        finally:
+            await _finish(owner, carrier)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("extra", "early", "piece"),
+    [(20, 0, 0), (60, 0, 0), (60, 0, 700), (0, 100_000, 0), (0, 100_000, 5000)],
+    ids=["small-chain", "large-chain", "large-chain-pieces", "early", "early-pieces"],
+)
+def test_native_handshake_takes_at_most_32_kib_from_the_client(
+    tmp_path, private_windows_test_parent, monkeypatch, extra, early, piece
+):
+    """A large chain ends before OpenSSL has all of it. Early data still fits."""
+    from arbiter_server import native_stream
+
+    root = tmp_path / "server" / "authority"
+    initialize_authority(root, recovery_file=tmp_path / "operator.json")
+    access = issue_access(root)
+    chain = [issue_access(root).certificate for _ in range(extra)]
+    large = sum(map(len, chain)) > native_stream.MAX_NATIVE_HANDSHAKE
+    assert large is (extra == 60)
+    checked, taken = [], []
+    original = native_stream.verify_access_certificate
+    monkeypatch.setattr(
+        native_stream,
+        "verify_access_certificate",
+        lambda *args: checked.append(True) or original(*args),
+    )
+
+    async def run():
+        failures, seen = [], bytearray()
+
+        async def handler(carrier):
+            receive = carrier.receive
+
+            async def counted():
+                part = await receive()
+                taken.append(len(part))
+                return part
+
+            carrier.receive = counted
+            try:
+                stream = await NativeTLS.accept(carrier, root)
+            except Exception as error:
+                failures.append(error)
+                raise
+            while len(seen) < early:
+                seen.extend(await stream.read())
+            await stream.close()
+
+        owner, carrier, transport, client = _stream(handler)
+        task = carrier.task
+        assert task is not None
+        tls = client_connection(NATIVE_ALPN, access=access, chain=chain)
+        peer = Peer(carrier, transport, client, tls)
+
+        def handshake():
+            with suppress(SSL.WantReadError):
+                peer.tls.do_handshake()
+
+        handshake()
+        peer.flush()
+        deliver = carrier.data_received
+        if piece:
+
+            def in_pieces(data: bytes) -> None:
+                for at in range(0, len(data), piece):
+                    deliver(data[at : at + piece])
+
+            carrier.data_received = in_pieces
+        try:
+            deadline = time.monotonic() + 8
+            while not transport.output:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0)
+            client.receive_data(bytes(transport.output))
+            transport.output.clear()
+            for event in client.events():
+                assert isinstance(event, events.BytesMessage)
+                peer.tls.bio_write(event.data)
+            # The last flight and the first data leave in one delivery.
+            handshake()
+            sent = 0
+            while sent < early:
+                sent += peer.tls.send(bytes(min(CHUNK, early - sent)))
+            peer.flush()
+            while not task.done():
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0)
+            if early:
+                assert not failures and seen == bytes(early)
+                return
+            assert len(failures) == 1 and transport.closed
+            assert bool(checked) is not large
+            assert ("byte limit" in str(failures[0])) is large
+            assert large or sum(taken) <= native_stream.MAX_NATIVE_HANDSHAKE
+        finally:
+            await _finish(owner, carrier)
+
+    asyncio.run(run())
+
+
+def test_native_tls_reads_the_server_certificate_for_each_connection(
+    tmp_path, private_windows_test_parent, monkeypatch
+):
+    from arbiter_server import native_stream
+
+    root = tmp_path / "server" / "authority"
+    initialize_authority(root, recovery_file=tmp_path / "operator.json")
+    loaded = []
+    original = native_stream.load_pairing_identity
+    monkeypatch.setattr(
+        native_stream,
+        "load_pairing_identity",
+        lambda path: loaded.append(path) or original(path),
+    )
+    for _ in range(2):
+        native_stream._native_connection(root, [])
+    assert loaded == [root, root]
+    with pytest.raises(ValueError, match="unavailable"):
+        monkeypatch.setattr(native_stream, "load_pairing_identity", lambda _path: None)
+        native_stream._native_connection(root, [])
+
+
+def test_zero_length_read_takes_nothing():
+    async def run():
+        checked = []
+
+        async def handler(carrier):
+            stream = await _accept(carrier)
+            assert await stream.read(0) == b""
+            with pytest.raises(ValueError, match="negative"):
+                await stream.read(-1)
+            assert await stream.read(3) == b"abc"
+            carrier.abort()
+            with pytest.raises(ValueError, match="closed"):
+                await stream.read(0)
+            checked.append(True)
+
+        owner, carrier, transport, client = _stream(handler)
+        task = carrier.task
+        assert task is not None
+        peer = Peer(carrier, transport, client)
+        with suppress(SSL.WantReadError):
+            peer.tls.do_handshake()
+        peer.flush()
+        try:
+            sent, deadline = False, time.monotonic() + 5
+            while not task.done():
+                assert time.monotonic() < deadline
+                if not carrier.closed:
+                    with suppress(SSL.Error):
+                        peer.poll()
+                        if not sent:
+                            peer.tls.send(b"abc")
+                            sent = True
+                            peer.flush()
+                await asyncio.sleep(0)
+            assert checked == [True]
+        finally:
+            await _finish(owner, carrier)
+
+    asyncio.run(run())
