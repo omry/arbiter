@@ -3544,18 +3544,17 @@ def _validate_bootstrap_object_args(plugin: str, name: str) -> bool:
     return True
 
 
-def _load_plugin_example_yaml(
+def _plugin_example_yaml(
     plugin: str,
     kind: BootstrapObjectKind,
     name: str,
     *,
     variant: str | None = None,
-) -> str | None:
+) -> str:
     plugins = _service_plugin_map(discover_service_plugins(names=[plugin]))
     service_plugin = plugins.get(plugin)
     if service_plugin is None:
-        print_cli_error(f"service plugin is not installed: {plugin}", area="bootstrap")
-        return None
+        raise ValueError(f"service plugin is not installed: {plugin}")
 
     bootstrap_config = cast(
         Callable[..., object | None],
@@ -3565,21 +3564,14 @@ def _load_plugin_example_yaml(
         node = bootstrap_config(kind=kind, name=name, variant=variant)
     except TypeError:
         if variant is not None:
-            print_cli_error(
-                f"service plugin does not support bootstrap variants: {plugin}",
-                area="bootstrap",
-            )
-            return None
+            raise ValueError(
+                f"service plugin does not support bootstrap variants: {plugin}"
+            ) from None
         node = service_plugin.bootstrap_config(kind=kind, name=name)
-    except ValueError as exc:
-        print_cli_error(str(exc), area="bootstrap")
-        return None
     if node is None:
-        print_cli_error(
-            f"service plugin does not provide an {kind} bootstrap example: {plugin}",
-            area="bootstrap",
+        raise ValueError(
+            f"service plugin does not provide an {kind} bootstrap example: {plugin}"
         )
-        return None
     if isinstance(node, str):
         return node
     return OmegaConf.to_yaml(node, resolve=False)
@@ -3841,7 +3833,9 @@ def _run_config_activation_summary(*, config_dir: str, config_name: str) -> int:
     return 0
 
 
-def _run_tui(*, config_dir: str) -> int:
+def _run_tui(
+    *, config_dir: str, config_name: str, overrides: Sequence[str] = ()
+) -> int:
     from .tui import tui_available
 
     if not tui_available():
@@ -3877,8 +3871,19 @@ def _run_tui(*, config_dir: str) -> int:
         return 1
     from .tui.app import run_setup_app
 
+    def new_account_files(plugin: str, name: str) -> list[tuple[Path, str]]:
+        return _example_files(
+            plugin=plugin, kind="account", name=name, config_dir=config_dir_path
+        )
+
     return run_setup_app(
-        location=display_config_path(config_dir_path), load_accounts=load_accounts
+        location=display_config_path(config_dir_path),
+        load_accounts=load_accounts,
+        open_draft=lambda: ConfigDraft(
+            config_dir_path, config_name, overrides=_strip_arg_separator(overrides)
+        ),
+        new_account_files=new_account_files,
+        plugins=service_plugin_names(),
     )
 
 
@@ -4262,42 +4267,35 @@ def _plugin_bootstrap_files(
 ) -> list[tuple[Path, str]] | None:
     if not _validate_bootstrap_object_args(plugin, name):
         return []
-    content = _load_plugin_example_yaml(plugin, kind, name, variant=variant)
-    if content is None:
+    try:
+        return _example_files(
+            plugin=plugin, kind=kind, name=name, config_dir=config_dir, variant=variant
+        )
+    except ValueError as exc:
+        print_cli_error(str(exc), area="bootstrap")
         return None
-    files = [
+
+
+def _example_files(
+    *,
+    plugin: str,
+    kind: BootstrapObjectKind,
+    name: str,
+    config_dir: Path,
+    variant: str | None = None,
+) -> list[tuple[Path, str]]:
+    objects: list[tuple[BootstrapObjectKind, str]] = [(kind, name)]
+    if kind == "account":
+        objects.append(("policy", _bootstrap_account_policy_name(name)))
+    return [
         (
             bootstrap_object_path(
-                config_dir=config_dir,
-                plugin=plugin,
-                kind=kind,
-                name=name,
+                config_dir=config_dir, plugin=plugin, kind=item_kind, name=item_name
             ),
-            content,
+            _plugin_example_yaml(plugin, item_kind, item_name, variant=variant),
         )
+        for item_kind, item_name in objects
     ]
-    if kind == "account":
-        policy_name = _bootstrap_account_policy_name(name)
-        policy_content = _load_plugin_example_yaml(
-            plugin,
-            "policy",
-            policy_name,
-            variant=variant,
-        )
-        if policy_content is None:
-            return None
-        files.append(
-            (
-                bootstrap_object_path(
-                    config_dir=config_dir,
-                    plugin=plugin,
-                    kind="policy",
-                    name=policy_name,
-                ),
-                policy_content,
-            )
-        )
-    return files
 
 
 def _config_override(value: str) -> str:
@@ -4655,13 +4653,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help_text="Hydra-style config overrides applied before bootstrapping env",
     )
 
-    subcommands.add_parser(
+    tui = subcommands.add_parser(
         "tui",
-        help="view configured accounts in a text interface",
+        help="set up accounts and policies in a text interface",
         description=(
-            "View configured accounts in a text interface. This version does not "
-            'change any file. It needs the optional "tui" extra.'
+            "Set up accounts and policies in a text interface. "
+            'It needs the optional "tui" extra.'
         ),
+    )
+    _add_override_arguments(
+        tui, help_text="Hydra-style config overrides that the server starts with"
     )
 
     version_command = subcommands.add_parser(
@@ -4787,7 +4788,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             overrides=namespace.overrides,
         )
     if namespace.command == "tui":
-        return _run_tui(config_dir=namespace.config_dir)
+        return _run_tui(
+            config_dir=namespace.config_dir,
+            config_name=namespace.config_name,
+            overrides=namespace.overrides,
+        )
     if namespace.command == "version":
         _print_runtime_version_info(as_json=namespace.json)
         return 0

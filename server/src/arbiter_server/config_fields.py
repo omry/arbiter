@@ -11,7 +11,7 @@ and policy schemas. A field can carry metadata next to its definition:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import MISSING, dataclass, fields, is_dataclass
+from dataclasses import MISSING, dataclass, fields, is_dataclass, replace
 from enum import Enum
 from functools import lru_cache
 from types import NoneType, UnionType
@@ -58,8 +58,12 @@ class ConfigField:
     entry: ConfigField | None = None
 
     def find(self, keys: Sequence[str]) -> ConfigField | None:
-        """Find a nested field. In a map, any key leads to the entry shape."""
+        """Find a nested field. In a map, any key leads to the entry shape.
+
+        Everything inside a secret field is secret too.
+        """
         found: ConfigField | None = self
+        secret = self.secret
         for key in keys:
             if found is None or found.kind in {"list", "other"}:
                 break
@@ -67,6 +71,9 @@ class ConfigField:
                 found = found.entry
             else:
                 found = next((item for item in found.fields if item.name == key), None)
+            secret = secret or (found is not None and found.secret)
+        if found is not None and secret and not found.secret:
+            return replace(found, secret=True)
         return found
 
 
@@ -121,6 +128,8 @@ def _field(
     parents: tuple[type, ...],
 ) -> ConfigField:
     hint, optional = _without_none(metadata.get("type", hint))
+    if default == "???":
+        default = None
     kind: FieldKind = "other"
     choices: tuple[str, ...] = ()
     nested: tuple[ConfigField, ...] = ()
@@ -142,7 +151,7 @@ def _field(
         default = default.name
     elif isinstance(default, list):
         default = tuple(default)
-    elif default == "???" or isinstance(default, dict):
+    elif isinstance(default, dict):
         default = None
     return ConfigField(
         name=name,
