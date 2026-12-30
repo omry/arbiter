@@ -7,8 +7,10 @@ from typing import cast
 from OpenSSL import SSL
 import pytest
 
+from arbiter_server.errors import OperationError
 from arbiter_server.native_stream import CHUNK, CarrierCredits, TLSStream
 from server.tests.unit.test_control_carrier import setup
+from wsproto import events
 
 
 class Connection:
@@ -319,10 +321,13 @@ def test_output_drains_in_half_frame_messages():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("owner", ["pending", "queued", "adapter"])
+@pytest.mark.parametrize(
+    "owner", ["pending", "queued", "fragment", "adapter", "worker"]
+)
 def test_input_credit_counts_every_buffer_owner(owner):
     credits = CarrierCredits(100, threading.Lock())
-    credits.pending, credits.queued, credits.adapter = 20, 10, 30
+    credits.pending, credits.queued, credits.fragment = 10, 10, 10
+    credits.adapter, credits.worker = 15, 15
     credits.reserve_input(30)
     assert credits.fed == 30
 
@@ -331,6 +336,246 @@ def test_input_credit_counts_every_buffer_owner(owner):
     with pytest.raises(ValueError, match="pending data exceeded limit"):
         credits.reserve_input(30)
     assert credits.fed == 0
+
+
+@pytest.mark.parametrize("owner", ["fed", "pending", "queued", "adapter", "worker"])
+def test_frame_admission_counts_every_buffer_owner(owner):
+    credits = CarrierCredits(100, threading.Lock())
+    credits.fed, credits.pending, credits.queued = 10, 10, 10
+    credits.adapter, credits.worker = 15, 15
+    # 10 + 10 + 2*10 + 15 + 15 + 3*10 = 100
+    assert credits.can_accept_frame(10)
+    assert not credits.can_accept_frame(-1)
+    assert not credits.can_accept_frame(10, queued=-1)
+
+    setattr(credits, owner, getattr(credits, owner) + 1)
+    assert not credits.can_accept_frame(10)
+
+
+def test_worker_chunk_charged_during_blocked_send_and_retained_on_cancel():
+    async def run():
+        async def waiting(_carrier):
+            await asyncio.Event().wait()
+
+        owner, carrier, transport, ws = setup(waiting, max_buffered_bytes=8192)
+        connection = Connection()
+        stream = TLSStream(carrier, cast(SSL.Connection, connection))
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        observed_worker = []
+
+        async def blocked_send(wire: bytes) -> None:
+            observed_worker.append(carrier.credits.worker)
+            entered.set()
+            await release.wait()
+
+        carrier.send = blocked_send
+        connection.output.append(b"o" * 1024)
+        task = asyncio.create_task(stream._call(lambda: None))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            assert observed_worker == [1024]
+            assert carrier.credits.worker == 1024
+            # With worker=1024 and fed=4096, 3*1025 + 4096 + 1024 = 8195 > 8192
+            carrier.credits.fed = 4096
+            assert not carrier.credits.can_accept_frame(1025)
+            assert carrier.credits.can_accept_frame(1024)
+            release.set()
+            await asyncio.wait_for(task, 2)
+            assert carrier.credits.worker == 0
+
+            # Cancellation during blocked send retains worker credit and aborts.
+            entered.clear()
+            release.clear()
+            connection.output.append(b"c" * 777)
+            task2 = asyncio.create_task(stream._call(lambda: None))
+            await asyncio.wait_for(entered.wait(), 2)
+            assert carrier.credits.worker == 777
+            task2.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task2
+            assert carrier.closed and transport.closed
+            assert carrier.credits.worker == 777
+        finally:
+            release.set()
+            carrier.connection_lost(None)
+            owner.close()
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+def _instance_held_bytes(carrier, stream, transport) -> int:
+    objects: dict[int, int] = {}
+    for value in (
+        carrier.buffer,
+        carrier.initial_header,
+        stream._input,
+        transport.output,
+        *list(carrier.queue._queue),
+    ):
+        if isinstance(value, (bytes, bytearray)) and value:
+            objects.setdefault(id(value), len(value))
+    return sum(objects.values())
+
+
+def test_race_second_frame_against_blocked_partial_bio_write_and_disconnect():
+    entered, release = threading.Event(), threading.Event()
+
+    async def run():
+        async def waiting(_carrier):
+            await asyncio.Event().wait()
+
+        owner, carrier, transport, ws = setup(
+            waiting, max_connections=1, max_buffered_bytes=8192
+        )
+        connection = Connection()
+        stream = TLSStream(carrier, cast(SSL.Connection, connection))
+        write_calls = 0
+
+        def blocked_partial_write(data):
+            nonlocal write_calls
+            write_calls += 1
+            if write_calls == 1:
+                accepted = min(512, len(data))
+                connection.received.extend(data[:accepted])
+                return accepted
+            entered.set()
+            assert release.wait(5)
+            connection.received.extend(data)
+            return len(data)
+
+        connection.bio_write = blocked_partial_write
+
+        def operation():
+            if len(connection.received) < 2048:
+                raise SSL.WantReadError()
+            return b"done"
+
+        # Deliver first frame (2048 bytes) through the real WebSocket carrier.
+        carrier.data_received(ws.send(events.BytesMessage(data=b"a" * 2048)))
+        task = asyncio.create_task(stream._call(operation))
+        try:
+
+            async def wait_entered():
+                while not entered.is_set():
+                    await asyncio.sleep(0.001)
+
+            await asyncio.wait_for(wait_entered(), 2)
+            assert carrier.credits.fed == 2048
+            assert carrier.credits.adapter == 2048
+            assert _instance_held_bytes(carrier, stream, transport) <= 8192
+
+            # Second fragmented frame (512 + 512 = 1024) fits with adapter=2048:
+            # 2048 + 2048 + 3*1024 = 7168 <= 8192.
+            carrier.data_received(
+                ws.send(events.BytesMessage(data=b"b" * 512, message_finished=False))
+            )
+            assert carrier.credits.fragment == 512
+            assert _instance_held_bytes(carrier, stream, transport) <= 8192
+            carrier.data_received(
+                ws.send(events.BytesMessage(data=b"c" * 512, message_finished=True))
+            )
+            assert not carrier.closed
+            assert carrier.credits.queued == 1024
+            assert carrier.credits.fragment == 0
+            assert _instance_held_bytes(carrier, stream, transport) <= 8192
+
+            # Third frame (683 bytes) would fit if adapter were ignored
+            # (2048 + 2*1024 + 3*683 = 6145 <= 8192), but with adapter=2048
+            # total is 8193 > 8192 and must abort before buffer extension.
+            carrier.data_received(
+                ws.send(events.BytesMessage(data=b"d" * 683, message_finished=False))
+            )
+            assert carrier.closed and transport.closed
+            assert len(carrier.buffer) == 0
+            assert carrier.queue.empty()
+            assert carrier.credits.queued == 0 and carrier.credits.fragment == 0
+
+            # Disconnect while partial bio_write is still blocked in worker:
+            # lease, capacity slot, and adapter credit survive until worker exits.
+            carrier.connection_lost(None)
+            assert len(owner._leases) == 1
+            with pytest.raises(OperationError):
+                owner.reserve()
+            assert carrier.credits.adapter == 2048
+
+            release.set()
+            with pytest.raises(BaseException) as exc_info:
+                await asyncio.wait_for(task, 2)
+            assert isinstance(exc_info.value, (asyncio.CancelledError, ValueError))
+
+            async def settled():
+                while owner._leases:
+                    await asyncio.sleep(0.001)
+
+            await asyncio.wait_for(settled(), 2)
+            replacement = owner.reserve()
+            replacement.close()
+        finally:
+            release.set()
+            carrier.connection_lost(None)
+            owner.close()
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+def test_pre_step_worker_reservation_charges_frame_checks_before_bio_read():
+    """Prove pre-step worker reservation holds frame_limit//2 while step() blocks."""
+
+    async def run():
+        async def waiting(_carrier):
+            await asyncio.Event().wait()
+
+        owner, carrier, transport, ws = setup(waiting, max_buffered_bytes=8192)
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingBioReadConnection(Connection):
+            def bio_read(self, size: int) -> bytes:
+                entered.set()
+                release.wait(2)
+                raise SSL.WantReadError()
+
+        connection = BlockingBioReadConnection()
+        stream = TLSStream(carrier, cast(SSL.Connection, connection))
+        expected_limit = max(1, carrier.frame_limit // 2)
+        assert expected_limit == 1024
+        try:
+            task = asyncio.create_task(stream._call(lambda: "done"))
+            while not entered.is_set():
+                await asyncio.sleep(0.001)
+            # Worker thread is still blocked inside bio_read: pre-step
+            # reservation must already be charged before any chunk is returned.
+            assert carrier.credits.worker == expected_limit
+            # Exact boundary with worker=1024: 1024 + 3*2389 = 8191 <= 8192.
+            # One-over: 1024 + 3*2390 = 8194 > 8192.
+            assert carrier.credits.can_accept_frame(2389)
+            assert not carrier.credits.can_accept_frame(2390)
+            # Frame of 2048 bytes (frame_limit=2048) fits: 1024 + 3*2048 = 7168 <= 8192.
+            # With queued=2048, second frame of 1024 fits (1024 + 4096 + 3072 = 8192),
+            # whereas 1025 overflows (8195 > 8192) and aborts at Check 1.
+            carrier.data_received(
+                ws.send(events.BytesMessage(data=b"a" * 2048, message_finished=True))
+            )
+            assert not carrier.closed
+            assert carrier.credits.queued == 2048
+            carrier.data_received(
+                ws.send(events.BytesMessage(data=b"b" * 1025, message_finished=False))
+            )
+            assert carrier.closed and transport.closed
+            assert len(carrier.buffer) == 0
+            release.set()
+            assert await asyncio.wait_for(task, 2) == "done"
+            assert carrier.credits.worker == 0
+        finally:
+            release.set()
+            carrier.connection_lost(None)
+            owner.close()
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(
@@ -474,6 +719,239 @@ def test_cancelled_worker_keeps_lease_and_adapter_until_actual_exit():
             replacement.close()
         finally:
             release.set()
+            carrier.connection_lost(None)
+            owner.close()
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+def _credits_with_every_owner() -> CarrierCredits:
+    credits = CarrierCredits(100, threading.Lock())
+    credits.fed, credits.queued, credits.fragment, credits.adapter = 10, 10, 5, 10
+    credits.pending, credits.worker = 2, 3
+    return credits
+
+
+def test_update_pending_checks_full_ledger_at_inclusive_boundary():
+    credits = _credits_with_every_owner()
+    outbound = 15
+    # 10 fed + 2 * 10 queued + 5 fragment + 10 adapter + 15 outbound = 60,
+    # which leaves 40 bytes for the proposed pending and worker owners.
+    credits.update_pending(25, worker=15, outbound=outbound)
+    assert (credits.pending, credits.worker) == (25, 15)
+
+    # An omitted worker keeps the current worker owner in the ledger.
+    credits.update_pending(25, outbound=outbound)
+    assert (credits.pending, credits.worker) == (25, 15)
+
+
+@pytest.mark.parametrize(
+    "size, worker, outbound",
+    [(26, 15, 15), (25, 16, 15), (25, 15, 16), (26, None, 15)],
+)
+def test_update_pending_rejects_one_byte_over_and_keeps_state(size, worker, outbound):
+    credits = _credits_with_every_owner()
+    credits.update_pending(24, worker=15, outbound=15)
+    before = (credits.pending, credits.worker, credits.fed, credits.queued)
+    with pytest.raises(ValueError, match="pending data exceeded limit"):
+        credits.update_pending(size, worker=worker, outbound=outbound)
+    assert (credits.pending, credits.worker, credits.fed, credits.queued) == before
+
+
+@pytest.mark.parametrize("owner", ["fed", "queued", "fragment", "adapter"])
+def test_update_pending_counts_every_other_owner(owner):
+    credits = _credits_with_every_owner()
+    credits.update_pending(25, worker=15, outbound=15)
+    setattr(credits, owner, getattr(credits, owner) + 1)
+    with pytest.raises(ValueError, match="pending data exceeded limit"):
+        credits.update_pending(25, worker=15, outbound=15)
+    assert (credits.pending, credits.worker) == (25, 15)
+
+
+@pytest.mark.parametrize("size, worker, outbound", [(-1, 0, 0), (0, -1, 0), (0, 0, -1)])
+def test_update_pending_rejects_negative_values_and_keeps_state(size, worker, outbound):
+    credits = _credits_with_every_owner()
+    with pytest.raises(ValueError, match="pending data exceeded limit"):
+        credits.update_pending(size, worker=worker, outbound=outbound)
+    assert (credits.pending, credits.worker) == (2, 3)
+
+
+def _contending_update(credits: CarrierCredits) -> tuple[threading.Thread, list[bool]]:
+    """Start a TLS-worker style ledger update and report whether it stayed blocked."""
+    blocked: list[bool] = []
+
+    def update() -> None:
+        credits.update_pending(0, worker=0)
+
+    thread = threading.Thread(target=update)
+
+    def probe() -> None:
+        thread.start()
+        thread.join(0.2)
+        blocked.append(thread.is_alive())
+
+    thread.probe = probe  # type: ignore[attr-defined]
+    return thread, blocked
+
+
+def test_extend_fragment_holds_credits_lock_across_check_copy_and_update():
+    credits = CarrierCredits(100, threading.Lock())
+    thread, blocked = _contending_update(credits)
+
+    class Buffer(bytearray):
+        def extend(self, data):  # type: ignore[override]
+            thread.probe()  # type: ignore[attr-defined]
+            super().extend(data)
+
+    buffer = Buffer()
+    assert credits.extend_fragment(buffer, b"x" * 10)
+    thread.join(2)
+    assert blocked == [True]
+    assert bytes(buffer) == b"x" * 10
+    assert credits.fragment == 10
+
+
+def test_coalesce_frame_holds_credits_lock_across_check_copy_and_update():
+    credits = CarrierCredits(100, threading.Lock())
+    thread, blocked = _contending_update(credits)
+
+    class Pending(bytes):
+        def __add__(self, other):
+            thread.probe()  # type: ignore[attr-defined]
+            return bytes.__add__(self, other)
+
+    credits.queued, credits.fragment = 10, 10
+    combined = credits.coalesce_frame(Pending(b"p" * 10), bytearray(b"b" * 10))
+    thread.join(2)
+    assert blocked == [True]
+    assert combined == b"p" * 10 + b"b" * 10
+    assert (credits.queued, credits.fragment) == (20, 0)
+
+
+def test_atomic_admission_matches_frame_boundary_and_keeps_state_on_rejection():
+    credits = CarrierCredits(100, threading.Lock())
+    credits.fed, credits.pending, credits.adapter, credits.worker = 10, 10, 10, 10
+    credits.queued = 5
+    # 40 non-frame bytes + 2 * 5 queued = 50; a 10-byte frame costs 30 more.
+    buffer = bytearray(b"a" * 5)
+    assert credits.extend_fragment(buffer, b"b" * 5, outbound=20)  # 100 exactly
+    assert (bytes(buffer), credits.fragment) == (b"a" * 5 + b"b" * 5, 10)
+    assert not credits.extend_fragment(buffer, b"c", outbound=20)  # 103
+    assert (bytes(buffer), credits.fragment) == (b"a" * 5 + b"b" * 5, 10)
+
+    assert credits.coalesce_frame(b"p" * 5, buffer, outbound=21) is None  # 101
+    assert (credits.queued, credits.fragment) == (5, 10)
+    assert credits.coalesce_frame(b"p" * 5, buffer, outbound=20) == b"p" * 5 + bytes(
+        buffer
+    )
+    assert (credits.queued, credits.fragment) == (15, 0)
+
+
+def test_pump_rechecks_outbound_growth_on_the_event_loop_when_no_chunk():
+    async def run():
+        async def waiting(_carrier):
+            await asyncio.Event().wait()
+
+        for growth, fits in ((8192, True), (8193, False)):
+            owner, carrier, transport, _ws = setup(waiting, max_buffered_bytes=8192)
+
+            class Growing(Connection):
+                def bio_read(self, size):
+                    # A Ping->Pong written on the event loop while step() runs.
+                    transport.buffered = growth
+                    return super().bio_read(size)
+
+            stream = TLSStream(carrier, cast(SSL.Connection, Growing()))
+            try:
+                if fits:
+                    assert await stream._call(lambda: "done") == "done"
+                    assert not carrier.closed
+                else:
+                    with pytest.raises(ValueError, match="pending data exceeded limit"):
+                        await stream._call(lambda: "done")
+                    assert carrier.closed
+            finally:
+                carrier.connection_lost(None)
+                owner.close()
+                await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+def _credits_with_every_owner_and_worker() -> CarrierCredits:
+    credits = CarrierCredits(100, threading.Lock())
+    credits.fed, credits.pending, credits.adapter = 10, 5, 10
+    credits.queued, credits.fragment, credits.worker = 10, 5, 3
+    return credits
+
+
+def test_reserve_worker_checks_full_ledger_at_inclusive_boundary():
+    credits = _credits_with_every_owner_and_worker()
+    # 10 fed + 5 pending + 10 adapter + 2 * 10 queued + 5 fragment + 15 outbound
+    # = 65, which leaves exactly 35 bytes for the worker owner.
+    credits.reserve_worker(35, outbound=15)
+    assert credits.worker == 35
+    credits.reserve_worker(0, outbound=15)
+    assert credits.worker == 0
+
+
+@pytest.mark.parametrize("size, outbound", [(36, 15), (35, 16)])
+def test_reserve_worker_rejects_one_byte_over_and_keeps_state(size, outbound):
+    credits = _credits_with_every_owner_and_worker()
+    before = vars(credits).copy()
+    with pytest.raises(ValueError, match="worker buffer exceeded limit"):
+        credits.reserve_worker(size, outbound=outbound)
+    assert vars(credits) == before
+
+
+@pytest.mark.parametrize("size, outbound", [(-1, 0), (0, -1)])
+def test_reserve_worker_rejects_negative_values_and_keeps_state(size, outbound):
+    credits = _credits_with_every_owner_and_worker()
+    before = vars(credits).copy()
+    with pytest.raises(ValueError, match="worker buffer exceeded limit"):
+        credits.reserve_worker(size, outbound=outbound)
+    assert vars(credits) == before
+
+
+@pytest.mark.parametrize("over", [0, 1])
+def test_pump_reserves_worker_against_full_ledger_before_bio_read(over):
+    async def run():
+        async def waiting(_carrier):
+            await asyncio.Event().wait()
+
+        owner, carrier, transport, _ws = setup(waiting, max_buffered_bytes=8192)
+        calls: list[str] = []
+
+        class Recording(Connection):
+            def bio_read(self, size):
+                calls.append("bio_read")
+                return super().bio_read(size)
+
+        stream = TLSStream(carrier, cast(SSL.Connection, Recording()))
+        limit = max(1, carrier.frame_limit // 2)
+        assert limit == 1024
+        # 4000 fed + 1000 pending + 2168 outbound + 1024 worker = 8192.
+        carrier.credits.fed, carrier.credits.pending = 4000, 1000
+        carrier.credits.worker = 7
+        transport.buffered = 2168 + over
+        try:
+
+            def operation():
+                calls.append("operation")
+                return "done"
+
+            if over:
+                with pytest.raises(ValueError, match="worker buffer exceeded limit"):
+                    await stream._call(operation)
+                assert carrier.closed
+                assert calls == []
+                assert carrier.credits.worker == 7
+            else:
+                assert await stream._call(operation) == "done"
+                assert calls == ["operation", "bio_read"]
+                assert not carrier.closed
+        finally:
             carrier.connection_lost(None)
             owner.close()
             await asyncio.sleep(0)
