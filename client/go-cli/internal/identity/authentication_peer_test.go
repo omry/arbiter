@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -163,6 +164,32 @@ func TestPythonStreamPeer(t *testing.T) {
 	t.Log("Python-Go stream peer passed")
 }
 
+// slowBody is a request body that arrives in small, late pieces.
+type slowBody struct {
+	text        string
+	piece, left int
+	pause       time.Duration
+	begun       bool
+}
+
+func (b *slowBody) Read(p []byte) (int, error) {
+	if b.left == 0 {
+		return 0, io.EOF
+	}
+	if b.begun {
+		time.Sleep(b.pause)
+	}
+	b.begun = true
+	n := min(len(p), b.piece, b.left)
+	if b.text != "" {
+		copy(p, b.text[len(b.text)-b.left:][:n])
+	} else {
+		copy(p, strings.Repeat("x", n))
+	}
+	b.left -= n
+	return n, nil
+}
+
 // TestPythonNativeHTTPPeer sends HTTP to the real Python carrier and TLS pump.
 func TestPythonNativeHTTPPeer(t *testing.T) {
 	path := os.Getenv("ARBITER_TEST_NATIVE_HTTP")
@@ -249,6 +276,41 @@ func TestPythonNativeHTTPPeer(t *testing.T) {
 		// The outer connection is complete. The inner server never answers.
 		budgets(2*time.Second, time.Minute, time.Minute)
 		timedOut(send(), "connection")
+	case "silent-body", "drip-body":
+		// The server's own deadline ends this, whatever the client still sends.
+		body := &slowBody{piece: 1, pause: 100 * time.Millisecond, left: 100_000}
+		if input.Mode == "silent-body" {
+			// Go waits for this read before it reports the closed connection.
+			body.pause = 5 * time.Second
+		}
+		_, err := client.Post(input.URL+"/api/v1/operations/smtp:send_email", "application/json", body)
+		if !errors.As(err, &none) || none != (NativeNoReply{Sent: true}) {
+			t.Fatal(err)
+		}
+		if took := time.Since(started); took < 1500*time.Millisecond || took > 12*time.Second {
+			t.Fatal("ended after ", took)
+		}
+	case "slow-upload":
+		// 1 MiB, the largest request, takes longer than the old lifetime.
+		budgets(10*time.Second, 60*time.Second, time.Minute)
+		head, tail := `{"args":{"body":"`, `"}}`
+		text := head + strings.Repeat("x", 1<<20-len(head)-len(tail)) + tail
+		body := &slowBody{text: text, piece: 1 << 15, pause: 370 * time.Millisecond, left: len(text)}
+		request, err := http.NewRequest(http.MethodPost, input.URL+"/api/v1/operations/smtp:send_email", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.ContentLength = int64(len(text))
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, err := io.ReadAll(response.Body)
+		response.Body.Close()
+		if err != nil || response.StatusCode != 200 || len(reply) < 1<<20-100 || time.Since(started) < 11*time.Second {
+			t.Fatal("slow upload failed: ", response.StatusCode, len(reply), err)
+		}
+		started = time.Now()
 	case "early-reply":
 		// The server answers without reading most of this body.
 		large := map[string]any{"body": strings.Repeat("x", 900_000)}

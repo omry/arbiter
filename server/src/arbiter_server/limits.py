@@ -21,6 +21,9 @@ class NativeTransportLimitsConfig:
     max_buffered_bytes: int = 256 * 1024
     max_control_frames_per_second: int = 32
     max_control_bytes_per_second: int = 4096
+    # From the end of an ordinary client's TLS handshake to the last byte of its
+    # request, in seconds. Nothing that the client sends extends it.
+    request_receive_timeout: float = 30.0
 
     def __post_init__(self) -> None:
         for name in (
@@ -37,14 +40,15 @@ class NativeTransportLimitsConfig:
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"native_transport.{name} must be a positive integer")
-        seconds = self.handshake_timeout_seconds
-        if (
-            type(seconds) not in (int, float)
-            or not math.isfinite(seconds)
-            or seconds <= 0
-            or self.max_noise_frame_bytes > 65535
-        ):
-            raise ValueError("Invalid native transport deadline or Noise frame limit")
+        for seconds in (self.handshake_timeout_seconds, self.request_receive_timeout):
+            if (
+                type(seconds) not in (int, float)
+                or not math.isfinite(seconds)
+                or seconds <= 0
+            ):
+                raise ValueError("Invalid native transport deadline")
+        if self.max_noise_frame_bytes > 65535:
+            raise ValueError("Invalid Noise frame limit")
 
 
 @dataclass

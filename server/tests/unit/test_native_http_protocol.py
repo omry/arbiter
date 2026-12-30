@@ -6,7 +6,9 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 import json
 import logging
+import math
 import threading
+import time
 import pytest
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +25,7 @@ from arbiter_server.config import AppConfig
 from arbiter_server.http_work import HTTPWork
 from arbiter_server.main import build_server
 from arbiter_server.errors import OperationError, OperationValidationError
+from arbiter_server import native_http
 from arbiter_server.native_http import serve_request
 from arbiter_server.services import (
     CapabilityDescriptor,
@@ -1451,8 +1454,12 @@ class PrivateStream:
     def __init__(self, *parts, hang=False):
         self.parts, self.hang = list(parts), hang
         self.sent, self.reads, self.closed = bytearray(), 0, False
-        self.holds, self.carrier = 0, self
+        self.holds, self.carrier, self.lease = 0, self, self
         self.discard_input = False
+        self.remaining_seconds, self.deadlines = 7.0, []
+
+    def set_deadline(self, seconds):
+        self.deadlines.append(seconds)
 
     def hold(self):
         self.holds += 1
@@ -1558,6 +1565,9 @@ def test_private_request_reaches_the_application_once(request_bytes, body, piece
     assert head.startswith(b"HTTP/1.1 200 ") and reply == b"done"
     assert head.lower().count(b"connection:") == 1 and b"connection: close" in head
     assert stream.closed and not stream.discard_input
+    # No limit from the end of the request, one for each write, none between
+    # them, and the same one until a slow client has taken the end.
+    assert stream.deadlines == [None, 300, None, 300, None, None, 300]
 
 
 @pytest.mark.parametrize(
@@ -1714,6 +1724,8 @@ def test_private_request_on_a_real_carrier(mode):
             await serve_request(stream, app, work, max_headers=1024, max_body=1 << 20)
 
         owner, carrier, transport, client = _stream(handler)
+        instance = []
+        owner.handoff_instance(lambda: instance.append("released"))
         peer = Peer(carrier, transport, client)
         with suppress(SSL.WantReadError):
             peer.tls.do_handshake()
@@ -1747,16 +1759,185 @@ def test_private_request_on_a_real_carrier(mode):
             owner.close()
             task = cast(Any, carrier.task)
             await asyncio.gather(task, return_exceptions=True)
-            # The worker cannot be stopped. Its slot returns when it ends.
-            assert carrier.closed and carrier.holds == 1 and pool._pending
-            assert not transport.output
+            # The worker cannot be stopped. It keeps its slot, the lease and the
+            # instance until it ends, although the server is already closed.
+            assert carrier.closed and pool._pending and not transport.output
+            assert len(owner._leases) == 1 and not instance
             release.set()
         await _finish(owner, carrier)
-        while pool._pending or carrier.holds:
+        while pool._pending:
             await asyncio.sleep(0.001)
+        assert instance == ["released"]
         work.close()
 
     asyncio.run(asyncio.wait_for(exercise(), 15))
+
+
+def test_private_body_in_tiny_chunks_is_few_messages():
+    size, messages = 20_000, []
+
+    async def app(scope, receive, send):
+        while True:
+            message = await receive()
+            messages.append(len(message["body"]))
+            if not message["more_body"]:
+                break
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body"})
+
+    wire = PRIVATE_CHUNKED + b"1\r\nx\r\n" * size + b"0\r\n\r\n"
+    parts = [wire[at : at + 16384] for at in range(0, len(wire), 16384)]
+    serve_private(PrivateStream(*parts), app, max_body=size)
+    assert sum(messages) == size and len(messages) <= len(parts)
+
+
+def test_private_receive_ends_when_a_started_reply_fails():
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        stream.closed = True  # The next write fails.
+        with pytest.raises(AssertionError):
+            await send({"type": "http.response.body", "body": b"x"})
+        assert await receive() == {"type": "http.disconnect"}
+
+    stream = PrivateStream(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    with pytest.raises(ValueError, match="no complete reply"):
+        serve_private(stream, app)
+
+
+@pytest.mark.parametrize(
+    "mode", ["silent", "drip", "late-end", "stalled-reader", "slow-end"]
+)
+def test_private_deadlines_on_a_real_carrier(mode, monkeypatch):
+    """Both clocks end a slow request, and a reply that nobody reads."""
+    # These modules import this one.
+    from server.tests.unit.test_native_stream import Peer, _accept, _finish, _stream
+
+    monkeypatch.setattr(native_http, "IDLE_TIMEOUT", 5 if mode == "slow-end" else 0.5)
+    monkeypatch.setattr(native_http, "EXCHANGE_TIMEOUT", 0.1)
+
+    async def exercise():
+        work, calls = HTTPWork(BlockingOperationPool(1)), []
+
+        async def app(scope, receive, send):
+            while (message := await receive())["type"] == "http.request":
+                if not message["more_body"]:
+                    break
+            else:
+                return
+            calls.append("dispatched")
+            # Longer than both limits, and neither applies to running work.
+            await asyncio.sleep(1.2)
+            calls.append("worked")
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            size = 1000 if mode == "slow-end" else 4_000_000
+            await send({"type": "http.response.body", "body": b"y" * size})
+            calls.append("replied")
+
+        async def handler(carrier):
+            stream = await _accept(carrier)
+            await serve_request(stream, app, work, max_headers=1024, max_body=1 << 20)
+
+        owner, carrier, transport, client = _stream(
+            # Only the first three modes wait for this one.
+            handler,
+            request_receive_timeout=(
+                8 if mode in {"stalled-reader", "slow-end"} else 0.8
+            ),
+        )
+        peer = Peer(carrier, transport, client)
+        with suppress(SSL.WantReadError):
+            peer.tls.do_handshake()
+        peer.flush()
+
+        def connected():
+            try:
+                peer.tls.do_handshake()
+            except SSL.WantReadError:
+                return False
+            return True
+
+        await peer.until(connected)
+        started = time.monotonic()
+        peer.tls.send(PRIVATE_HEAD + b"Content-Length: 100\r\n\r\n")
+        peer.flush()
+        if mode == "slow-end":
+            peer.tls.send(b"x" * 100)
+            await peer.until(lambda: peer.closed)
+            # Everything is written, but a slow client can still be taking it.
+            await asyncio.sleep(0.5)
+            assert calls[-1] == "replied" and not carrier.closed
+            await _finish(owner, carrier)
+            work.close()
+            return
+        if mode == "stalled-reader":
+            peer.tls.send(b"x" * 100)
+            peer.flush()
+            while calls != ["dispatched", "worked"]:
+                assert not carrier.closed and time.monotonic() - started < 8
+                await asyncio.sleep(0.01)
+            carrier.pause_writing()  # The client takes nothing more.
+        elif mode == "late-end":
+            await asyncio.sleep(0.1)
+            # The last byte arrives, but only after the lease clock has ended.
+            cast(Any, carrier.lease).deadline = 0.0
+            peer.tls.send(b"x" * 100)
+            peer.flush()
+        while not carrier.closed:
+            assert time.monotonic() - started < 8
+            if mode == "drip" and not carrier.closed:
+                peer.tls.send(b"x")
+                peer.flush()
+            await asyncio.sleep(0.02)
+        elapsed = time.monotonic() - started
+        assert "replied" not in calls
+        if mode == "stalled-reader":
+            assert calls == ["dispatched", "worked"] and elapsed >= 1.7
+        else:
+            assert calls == [] and (mode == "late-end" or elapsed >= 0.7)
+        await _finish(owner, carrier)
+        work.close()
+
+    asyncio.run(asyncio.wait_for(exercise(), 20))
+
+
+def test_a_passed_deadline_cannot_be_extended():
+    # These modules import this one.
+    from server.tests.unit.test_native_stream import _finish, _idle, _stream
+
+    async def exercise():
+        owner, real, _transport, _client = _stream(_idle, request_receive_timeout=9)
+        carrier = cast(Any, real)
+        lease = carrier.lease
+        carrier.begin_stream()
+        assert 8 < lease.remaining_seconds <= 9
+        carrier.set_deadline(None)
+        assert lease.remaining_seconds == math.inf and carrier.timer.cancelled()
+        carrier.set_deadline(5)
+        assert 4 < lease.remaining_seconds <= 5 and not carrier.timer.cancelled()
+        lease.deadline = 0.0  # It has passed. The timer has not fired yet.
+        for seconds in (None, 60):
+            with pytest.raises(ValueError):
+                carrier.set_deadline(seconds)
+        await _finish(owner, carrier)
+
+    asyncio.run(asyncio.wait_for(exercise(), 10))
+
+
+def test_held_work_counts_once():
+    from arbiter_server.enrollment import EnrollmentRequests
+    from arbiter_server.limits import NativeTransportLimitsConfig
+    from arbiter_server.pairing import PairingResponder
+
+    owner = PairingResponder(EnrollmentRequests(), NativeTransportLimitsConfig())
+    lease = owner.reserve()
+    first, second = lease.hold(), lease.hold()
+    lease.close()
+    first()
+    first()
+    assert owner._leases == {lease}
+    second()
+    assert not owner._leases
+    owner.close()
 
 
 def test_private_connection_serves_no_second_request():
@@ -1790,7 +1971,7 @@ def test_private_continue_waits_for_the_application_to_read():
         seen.append(bytes(stream.sent))
         message = await receive()
         seen.append(bytes(stream.sent))
-        assert message["body"] == b"hello" and (await receive())["body"] == b""
+        assert message["body"] == b"hello" and not message["more_body"]
         await send({"type": "http.response.start", "status": 204, "headers": []})
         await send({"type": "http.response.body"})
 
@@ -1833,6 +2014,10 @@ def test_private_early_reply_marks_unread_input(unread):
     stream = PrivateStream(PRIVATE_HEAD + b"Content-Length: " + length + b"\r\n\r\n")
     serve_private(stream, Sink(read=False))
     assert stream.closed and stream.discard_input is unread and stream.reads == 1
+    # A client cannot leave the receipt deadline by provoking an early reply.
+    assert stream.deadlines == (
+        [7] if unread else [None, 300, None, 300, None, None, 300]
+    )
 
 
 @pytest.mark.parametrize("blocked", ["receive", "operation"])
@@ -1898,6 +2083,7 @@ def test_production_serves_no_private_requests(tmp_path):
         state = SimpleNamespace(connections=set(), tasks=set())
         carrier = protocol(None, state, {})
         assert carrier.continue_control is not None and carrier.continue_stream is None
+        assert carrier.limits.request_receive_timeout == 30
         # One carrier can lower its own limits. Others keep the configured ones.
         carrier.limits.max_handshake_bytes = 1
         assert protocol(None, state, {}).limits.max_handshake_bytes == 256 * 1024
