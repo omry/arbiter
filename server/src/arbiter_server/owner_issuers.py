@@ -55,9 +55,7 @@ def approve_portable(root: Path, advertisement: Advertisement) -> tuple[bytes, i
     if active is None:
         raise ValueError("No live enrollment authority")
     path = _database(root, active["active"])
-    with closing(
-        sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)
-    ) as db:
+    with a._reader(path) as db:
         return portable_issuer(db, advertisement, datetime.now(timezone.utc))
 
 
@@ -87,7 +85,7 @@ def upgrade(path: Path, record: a.AuthorityRecord) -> None:
     """Caller holds the instance owner, after publication/journal reconciliation."""
     with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as db:
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version == a.SCHEMA_VERSION:
+        if version in (4, a.SCHEMA_VERSION):
             return
         if version != 3:
             raise a.AuthorityError("unsupported authority database schema version")
@@ -116,7 +114,7 @@ def upgrade(path: Path, record: a.AuthorityRecord) -> None:
                     db.execute(
                         "INSERT INTO agent_enrollments VALUES (?, ?)", (ids[2], ids[3])
                     )
-            db.execute(f"PRAGMA user_version={a.SCHEMA_VERSION}")
+            db.execute("PRAGMA user_version=4")
             db.commit()
         except BaseException:
             db.rollback()
@@ -134,7 +132,7 @@ def fingerprint(value: object) -> str:
 
 
 def control(
-    root: Path, command: str, arguments: dict[str, object]
+    root: Path, command: str, arguments: dict[str, object], *, running: bool = False
 ) -> dict[str, object]:
     """Existing OS-authenticated worker owns all I/O and certificate work."""
     expected = {
@@ -175,18 +173,24 @@ def control(
     elif command in {"remove", "export"}:
         selected = fingerprint(arguments["issuer_sha256"])
     cursor = fingerprint(arguments["cursor"]) if "cursor" in arguments else ""
-    if a._current_record(root) is None:
+    if (a._running_record if running else a._current_record)(root) is None:
         raise a.AuthorityError("initialize server authority before managing issuers")
     active = _control(root / ACTIVE)
     assert active is not None
     path = _database(root, active["active"])
-    with closing(
-        sqlite3.connect(
-            path.as_uri() + "?mode=rw", uri=True, timeout=0, isolation_level=None
+    writes = command in {"register", "remove"}
+    with (
+        closing(
+            sqlite3.connect(
+                path.as_uri() + "?mode=rw", uri=True, timeout=0, isolation_level=None
+            )
         )
+        if writes
+        else a._reader(path)
     ) as db:
-        db.execute("PRAGMA synchronous=FULL")
-        db.execute("BEGIN IMMEDIATE" if command in {"register", "remove"} else "BEGIN")
+        if writes:
+            db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE" if writes else "BEGIN")
         if command == "register":
             row = db.execute(
                 "SELECT owner_id, certificate_der FROM owner_issuers WHERE issuer_sha256=?",

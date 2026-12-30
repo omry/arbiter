@@ -112,4 +112,28 @@ of an admitted carrier waits for a worker in arrival order, within the carrier's
 deadline, so a burst of new handshakes does not end an active exchange. This also
 applies to pairing and fixed control.
 
-These internal changes add no public API route or user command.
+These internal changes add no public API route.
+
+The authority database is now version 5. Each enrolled client has its live state
+there: when it was last seen, when it becomes inactive, a revision number, the
+digest of its access certificate and the accounts that the owner approved. The
+server upgrades a version 3 or 4 database when it starts, or when a stopped
+`authority` command opens it. The upgrade takes each value only from the saved
+result of that enrollment. It keeps every denial and every cutoff, and it gives
+no client more time or more accounts. If a record is damaged, the server does not
+start and no record is changed or lost. The upgrade from version 3 has two steps.
+If only the second one fails, the database stays at version 4. An older server
+refuses a newer version, so stop the server and back up its data directory first
+if you may need to go back.
+
+`arbiter-server enrollment list --enrolled --state-dir DIR` asks the running
+server for its enrolled clients. For each one it shows the enrollment ID, the
+agent ID, the selector that the client printed, whether it is denied, the
+cutoff, the last contact, the end date of its access certificate and its
+accounts. It shows no key. Times are in UTC. Today nothing refreshes the last
+contact, so it is the time of the enrollment. The existing API does not use this
+state yet. Without `--enrolled` the command lists pending requests, as before.
+
+A read of this database in a running server waits at most one second for another
+command that is writing. It then says that the state is busy. Only startup and
+the commands for a stopped server recover an interrupted write.

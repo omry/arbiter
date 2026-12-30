@@ -300,7 +300,7 @@ def test_local_dispatch_requires_initialized_authority_and_exact_shape(
     )
     with pytest.raises(a.AuthorityError, match="initialize"):
         control.dispatch(value)
-    monkeypatch.setattr(a, "_current_record", lambda _: object())
+    monkeypatch.setattr(a, "_running_record", lambda _: object())
     for bad in (
         dict(value, extra=True),
         dict(value, root="wrong"),

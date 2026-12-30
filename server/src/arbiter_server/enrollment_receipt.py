@@ -4,17 +4,15 @@ No table or activation is created here. Only the separate ready/activation
 transaction may register product enrollments.
 """
 
-from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
-import sqlite3
 from uuid import UUID
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
-from .authority import _read_record
+from .authority import _read_record, _reader
 from .credentials import Identity, Role, verify_certificate
 from .generations import ACTIVE, _control, _database
 from .pairing_proofs import _digest
@@ -68,9 +66,7 @@ def retrieve(root: Path, request: bytes, exporter: bytes, now: datetime) -> byte
     authority = _read_record(path)
     if server != authority.server_id:
         raise ValueError("Control unavailable")
-    with closing(
-        sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)
-    ) as db:
+    with _reader(path) as db:
         db.execute("BEGIN")
         row = db.execute(
             "SELECT prepared, denied, inactive_after FROM enrollments "
