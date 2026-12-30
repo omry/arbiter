@@ -1,9 +1,10 @@
 """Version 5 of the authority database: upgrade, live reads and the enrolled list."""
 
 import asyncio
-from contextlib import closing
+import base64
+from contextlib import asynccontextmanager, closing, nullcontext
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -13,7 +14,9 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
+from uuid import uuid4
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
@@ -22,16 +25,25 @@ import pytest
 
 from arbiter_server import authority as a, enrollment_receipt, generations as g
 from arbiter_server import live_authority as live, local_control, owner_issuers
+from arbiter_server import pairing_carrier
 from arbiter_server.credentials import Identity, Role, SigningCredential
-from arbiter_server.credentials import issue_certificate
+from arbiter_server.credentials import create_issuer, issue_certificate
+from arbiter_server import enrollment_activation as live_activation
 from arbiter_server.enrollment_activation import activate
 from arbiter_server.main import main
 from arbiter_server.pairing_identity import load_pairing_identity
 from arbiter_server.prepared import prepare
+from server.tests.unit.test_control_carrier import setup as control_carrier
+from server.tests.unit.test_control_tls import (
+    _client_recv,
+    _client_send,
+    _real_tls_pair,
+)
+from server.tests.unit.test_enrollment_activation import mark_ready
 from server.tests.unit.test_enrollment_receipt import request_for
 from server.tests.unit.test_owner_issuers import downgrade, setup
 from server.tests.unit.test_pairing_proofs import proof_setup
-from server.tests.unit.test_prepared import portable_approval
+from server.tests.unit.test_prepared import portable_approval, session_fixture
 
 pytestmark = pytest.mark.usefixtures("private_windows_test_parent")
 YEAR = 365 * 86400
@@ -43,6 +55,17 @@ def enroll(root, grants=()):
     raw = prepare(root, approval, int(now.timestamp()) + 300)
     activate(root, approval, raw, lambda: set(grants), lambda: None, now)
     return raw, keys, int(now.timestamp()), approval
+
+
+def active_generation(root):
+    active = g._control(root / g.ACTIVE)
+    assert active is not None
+    return active["active"]
+
+
+def owner_certificate():
+    issuer = create_issuer(Identity(Role.OWNER, str(uuid4())))
+    return base64.b64encode(issuer.certificate_der).decode()
 
 
 def ids_of(raw):
@@ -420,9 +443,6 @@ def test_local_commands_work_while_another_connection_commits(
     raw, *_ = enroll(root, [("imap", "personal")])
     state = ["--state-dir", str(root), "--json"]
 
-    def opened(_command: str, _arguments: dict[str, object]) -> dict[str, object]:
-        return {"initialized": True}
-
     async def exercise() -> dict[str, Any]:
         reply: dict[str, Any] = {}
         with a.running_instance(root):
@@ -543,3 +563,516 @@ def test_enrolled_list_refuses_other_arguments(tmp_path, arguments):
     with pytest.raises(a.AuthorityError, match="invalid enrolled list"):
         live.list_enrolled(root, arguments)
     assert live.list_enrolled(root, {})["enrollments"] == []
+
+
+async def deny(root, enrollment):
+    return await asyncio.to_thread(
+        local_control.enrollment_request, root, "deny", {"enrollment_id": enrollment}
+    )
+
+
+def opened(_command: str, _arguments: dict[str, object]) -> dict[str, object]:
+    return {"initialized": True}
+
+
+@asynccontextmanager
+async def serving(root, control: local_control.EnrollmentDispatch = opened):
+    with a.running_instance(root):
+        async with local_control.running(root, control):
+            yield live.coordinator(root)
+
+
+def state(path, enrollment):
+    (row,) = query(
+        path,
+        "SELECT denied, live_revision FROM enrollments WHERE enrollment_id=?",
+        enrollment,
+    )
+    return row
+
+
+async def until(condition):
+    async with asyncio.timeout(10):
+        while not condition():
+            await asyncio.sleep(0.005)
+
+
+def test_denial_changes_one_row_once_and_blocks_every_later_use(tmp_path):
+    root, _, path = setup(tmp_path)
+    raw, keys, _, approval = enroll(root)
+    other = ids_of(enroll(root)[0])[3]
+    ids = ids_of(raw)
+    kept = "prepared, inactive_after, last_contact, revision, access_sha256"
+    before = query(path, f"SELECT {kept} FROM enrollments ORDER BY enrollment_id")
+
+    async def run():
+        async with serving(root):
+            for changed in (True, False):
+                assert await deny(root, ids[3]) == {
+                    "initialized": True,
+                    "enrollment_id": ids[3],
+                    "agent_id": ids[2],
+                    "selector": approval.request.advertisement.selector,
+                    "denied": True,
+                    "changed": changed,
+                }
+                assert state(path, ids[3]) == (1, 2)
+            for wrong in (other.upper(), "selector"):
+                with pytest.raises(a.AuthorityError, match="exact enrollment ID"):
+                    await deny(root, wrong)
+            for wrong in (ids[2], str(uuid4())):
+                with pytest.raises(a.AuthorityError, match="no client has this"):
+                    await deny(root, wrong)
+
+    asyncio.run(run())
+    assert state(path, other) == (0, 1)
+    assert before == query(
+        path, f"SELECT {kept} FROM enrollments ORDER BY enrollment_id"
+    )
+    now = datetime.now(timezone.utc)
+    with pytest.raises(ValueError):
+        activate(root, approval, raw, set, lambda: None, now)
+    exporter = os.urandom(32)
+    with pytest.raises(ValueError):
+        enrollment_receipt.retrieve(
+            root, request_for(raw, exporter, keys[0]), exporter, now
+        )
+
+
+def test_denial_waits_for_running_work_and_goes_before_new_work(tmp_path):
+    root, _, path = setup(tmp_path)
+    enrollment = ids_of(enroll(root)[0])[3]
+    encoded = owner_certificate()
+    certificate: dict[str, object] = {"certificate_der": encoded}
+    started, release = threading.Event(), threading.Event()
+
+    def slow(_command: str, _arguments: dict[str, object]) -> dict[str, object]:
+        started.set()
+        assert release.wait(10)
+        return {"initialized": True}
+
+    async def run():
+        async with serving(root, slow) as owner:
+            running = asyncio.create_task(
+                asyncio.to_thread(local_control.enrollment_request, root, "open", {})
+            )
+            with owner.writer():
+                assert await asyncio.to_thread(started.wait, 10)
+                denial = asyncio.create_task(deny(root, enrollment))
+                await until(lambda: owner.denial_waits)
+                for refused in (
+                    lambda: local_control.request(root, "status", None, False),
+                    lambda: local_control.enrollment_request(
+                        root, "deny", {"enrollment_id": enrollment}
+                    ),
+                ):
+                    with pytest.raises(a.AuthorityError, match="busy|waiting"):
+                        await asyncio.to_thread(refused)
+                assert not denial.done() and state(path, enrollment) == (0, 1)
+            # Neither a new writer nor a local command can take the free place.
+            with pytest.raises(a.AuthorityBusy), owner.writer():
+                pass
+            with pytest.raises(a.AuthorityBusy):
+                owner_issuers.control(root, "register", certificate, running=True)
+            release.set()
+            await running
+            assert (await denial)["changed"] is True
+            with owner.writer():
+                pass
+            assert owner.barrier is None and not owner.denial_waits
+
+    asyncio.run(run())
+    assert state(path, enrollment) == (1, 2)
+
+
+@pytest.mark.parametrize("held", ["writer", "command", "commit"])
+def test_denial_that_runs_out_of_time_changes_nothing(tmp_path, monkeypatch, held):
+    root, _, path = setup(tmp_path)
+    enrollment = ids_of(enroll(root)[0])[3]
+    started_command, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(
+        local_control, "DENIAL_SECONDS", 3.0 if held == "writer" else 0.4
+    )
+
+    def slow(_command: str, _arguments: dict[str, object]) -> dict[str, object]:
+        started_command.set()
+        assert release.wait(10)
+        return {"initialized": True}
+
+    async def run():
+        async with serving(root, slow) as owner:
+            carrier = fake_carrier()
+            owner.admit(enrollment, owner.epoch(enrollment), carrier)
+            running = None
+            reader = sqlite3.connect(path, isolation_level=None)
+            try:
+                with owner.writer() if held == "writer" else nullcontext():
+                    if held == "command":
+                        running = asyncio.create_task(
+                            asyncio.to_thread(
+                                local_control.enrollment_request, root, "open", {}
+                            )
+                        )
+                        assert await asyncio.to_thread(started_command.wait, 10)
+                    if held == "commit":
+                        reader.execute("BEGIN")
+                        reader.execute("SELECT * FROM enrollments").fetchall()
+                    started = time.monotonic()
+                    denial = asyncio.create_task(deny(root, enrollment))
+                    if held == "writer":
+                        # No local command runs, but none may start either.
+                        await until(lambda: owner.denial_waits)
+                        with pytest.raises(a.AuthorityError, match="busy"):
+                            await asyncio.to_thread(
+                                local_control.request, root, "status", None, False
+                            )
+                    with pytest.raises(a.AuthorityError, match="was not changed"):
+                        await denial
+                    assert time.monotonic() - started < 9
+            finally:
+                reader.close()
+                release.set()
+            if running is not None:
+                await running
+            assert state(path, enrollment) == (0, 1)
+            assert owner.barrier is None and not owner.denial_waits
+            carrier.token.check()
+            assert not carrier.closed
+            monkeypatch.setattr(local_control, "DENIAL_SECONDS", 5.0)
+            assert (await deny(root, enrollment))["changed"] is True
+            assert carrier.closed
+
+    asyncio.run(run())
+
+
+class FakeCarrier:
+    closed = False
+    token: Any = None
+
+    def abort(self):
+        self.closed = True
+
+
+def test_one_deadline_covers_the_whole_denial(tmp_path, monkeypatch):
+    root, _, path = setup(tmp_path)
+    enrollment = ids_of(enroll(root)[0])[3]
+    times = iter([1.0, 5.5])
+    clock = SimpleNamespace(monotonic=lambda: next(times))
+    monkeypatch.setattr(live, "time", clock)
+    with pytest.raises(a.AuthorityBusy, match="access was not changed"):
+        live._deny(root, enrollment, 5.0)
+    assert state(path, enrollment) == (0, 1)
+
+
+def fake_carrier() -> Any:
+    return FakeCarrier()
+
+
+def test_only_a_snapshot_without_a_denial_in_between_permits_output(
+    tmp_path, committing
+):
+    root, _, path = setup(tmp_path)
+    denied, other = (ids_of(enroll(root)[0])[3] for _ in range(2))
+
+    async def run():
+        async with serving(root) as owner:
+            first, unrelated, stale, late, other_late = (
+                fake_carrier() for _ in range(5)
+            )
+            epoch = owner.epoch(denied)
+            assert owner.epoch(other) == epoch
+            owner.admit(denied, epoch, first)
+            owner.admit(other, epoch, unrelated)
+            release = committing(path)
+            denial = asyncio.create_task(deny(root, denied))
+            await until(lambda: owner.barrier == denied)
+            # The barrier already stops this client, before the commit.
+            with pytest.raises(ValueError):
+                first.token.check()
+            with pytest.raises(ValueError):
+                owner.admit(denied, epoch, late)
+            unrelated.token.check()
+            assert not first.closed
+            release.set()
+            await denial
+            assert first.closed and not unrelated.closed
+            with pytest.raises(ValueError):
+                first.token.check()
+            unrelated.token.check()
+            with pytest.raises(a.AuthorityBusy):
+                owner.admit(denied, epoch, stale)
+            assert stale.token is None and late.token is None
+            # A snapshot of another client from before the denial stays valid.
+            owner.admit(other, epoch, other_late)
+            other_late.token.check()
+            for carrier in (first, unrelated, other_late):
+                carrier.token.end()
+            assert owner.tokens == set()
+
+    asyncio.run(run())
+
+
+def test_denial_commits_against_continuous_reads_and_writes(tmp_path):
+    root, _, path = setup(tmp_path)
+    clients = [enroll(root)[:2] for _ in range(6)]
+    ids = [ids_of(raw)[3] for raw, _ in clients]
+    kept = ids.pop()
+    exporter = os.urandom(32)
+
+    def receipt(index):
+        raw, keys = clients[index]
+        request = request_for(raw, exporter, keys[0])
+        now = datetime.now(timezone.utc)
+        try:
+            assert enrollment_receipt.retrieve(root, request, exporter, now) == raw
+        except a.AuthorityBusy:
+            raise
+        except ValueError:
+            assert ids_of(raw)[3] in requested
+
+    requested: set[str] = set()
+    encoded = owner_certificate()
+    certificate: dict[str, object] = {"certificate_der": encoded}
+    fingerprint: dict[str, object] = {
+        "issuer_sha256": hashlib.sha256(base64.b64decode(encoded)).hexdigest()
+    }
+    stop = threading.Event()
+    failures = []
+
+    def repeat(*operations):
+        while not stop.is_set():
+            for operation in operations:
+                try:
+                    operation()
+                except a.AuthorityBusy:
+                    pass
+                except Exception as exc:
+                    failures.append(exc)
+
+    work: list[list[Any]] = [
+        [lambda index=index: receipt(index) for index in range(6)],
+        [lambda index=index: receipt(index) for index in range(6)],
+        [lambda: live.list_enrolled(root, {})],
+        [lambda: load_pairing_identity(root)],
+        [lambda: load_pairing_identity(root)],
+        [
+            lambda: owner_issuers.control(root, "register", certificate, running=True),
+            lambda: owner_issuers.control(root, "remove", fingerprint, running=True),
+        ],
+    ]
+    threads = [threading.Thread(target=repeat, args=operations) for operations in work]
+
+    async def run():
+        async with serving(root):
+            owner_issuers.control(root, "register", certificate, running=True)
+            for thread in threads:
+                thread.start()
+            try:
+                for enrollment in ids:
+                    requested.add(enrollment)
+                    assert (await deny(root, enrollment))["changed"] is True
+                    assert state(path, kept) == (0, 1)
+            finally:
+                stop.set()
+                for thread in threads:
+                    await asyncio.to_thread(thread.join, 10)
+
+    asyncio.run(run())
+    assert failures == []
+    assert query(path, "SELECT SUM(denied) FROM enrollments") == [(5,)]
+
+
+def test_activation_reserves_the_writer_only_inside_its_running_step(
+    tmp_path, monkeypatch
+):
+    """A step that waits behind four busy workers does not hold up a denial."""
+
+    async def run():
+        root, _, responder, lease, session, _, keys = await session_fixture(tmp_path)
+        enrollment = ids_of(enroll(root)[0])[3]
+        path = g._database(root, active_generation(root))
+        raw = await responder.prepare(session, root)
+        await mark_ready(responder, session, raw, keys)
+        full, entered, finish = (threading.Event() for _ in range(3))
+        leases = [responder.reserve() for _ in range(4)]
+        original = live.insert
+
+        def paused(*args, **kwargs):
+            entered.set()
+            assert finish.wait(10)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(live_activation, "insert", paused)
+        try:
+            async with serving(root) as owner:
+                blocked = [
+                    asyncio.create_task(responder._pool.run(lambda: full.wait(10)))
+                    for _ in leases
+                ]
+                await asyncio.sleep(0.05)
+                activation = asyncio.create_task(
+                    responder.activate(session, root, lambda: set())
+                )
+                await asyncio.sleep(0.05)
+                assert not entered.is_set()
+                assert (await deny(root, enrollment))["changed"] is True
+                # The running step does hold it, and the next denial waits.
+                full.set()
+                await asyncio.gather(*blocked)
+                assert await asyncio.to_thread(entered.wait, 10)
+                other = asyncio.create_task(deny(root, enrollment))
+                await until(lambda: owner.denial_waits)
+                assert owner.barrier is None
+                finish.set()
+                await activation
+                assert (await other)["changed"] is False
+            assert query(path, "SELECT COUNT(*) FROM enrollments") == [(2,)]
+        finally:
+            full.set()
+            finish.set()
+            for item in leases:
+                item.close()
+            lease.close()
+            responder.close()
+
+    asyncio.run(run())
+
+
+def test_damaged_enrollment_is_listed_and_can_be_denied(tmp_path):
+    root, _, path = setup(tmp_path)
+    ids = sorted(ids_of(enroll(root)[0])[3] for _ in range(3))
+    query(path, "UPDATE enrollments SET prepared=x'00' WHERE enrollment_id=?", ids[0])
+    query(path, "DELETE FROM agent_enrollments WHERE enrollment_id=?", ids[1])
+
+    async def run():
+        async with serving(root):
+            for enrollment in ids[:2]:
+                assert (await deny(root, enrollment))["changed"] is True
+            return live.list_enrolled(root, {})["enrollments"]
+
+    rows = cast(list[dict[str, Any]], asyncio.run(run()))
+    assert [row["enrollment_id"] for row in rows] == ids
+    assert [row.get("damaged", False) for row in rows] == [True, True, False]
+    assert [row["denied"] for row in rows] == [True, True, False]
+
+
+def test_denial_needs_a_running_server(tmp_path, monkeypatch, capsys):
+    root, _, path = setup(tmp_path)
+    enrollment = ids_of(enroll(root)[0])[3]
+    arguments = ["--state-dir", str(root), "--enrollment-id", enrollment]
+    assert main(["enrollment", "deny", *arguments]) == 1
+    assert "server is not running" in capsys.readouterr().err
+    assert state(path, enrollment) == (0, 1)
+
+    def slow(*_args):
+        raise TimeoutError("local control exchange timed out")
+
+    monkeypatch.setattr(local_control, "enrollment_request", slow)
+    assert main(["enrollment", "deny", *arguments]) == 1
+    assert "result is unknown" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main(["enrollment", "deny", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "permanent" in text and "cannot enroll again" in text
+    assert "does not restrict that API" in text
+
+
+@pytest.mark.parametrize("moment", ["snapshot", "output", "sent", "rollback"])
+def test_denial_stops_a_receipt_at_every_point(tmp_path, monkeypatch, moment):
+    """The real TLS stream, with a stopped transport and a real denial."""
+    root, _, path = setup(tmp_path)
+    raw, keys, *_ = enroll(root)
+    enrollment = ids_of(raw)[3]
+    entered, finish = threading.Event(), threading.Event()
+    original = enrollment_receipt.retrieve
+
+    def retrieve(*args):
+        result = original(*args)
+        entered.set()
+        assert finish.wait(10)
+        return result
+
+    async def run():
+        async with serving(root) as owner:
+            responder, carrier, stream, client = await _real_tls_pair(root, 1 << 20)
+            exporter = client.export_keying_material(
+                b"EXPORTER-Channel-Binding", 32, None
+            )
+            request = request_for(raw, exporter, keys[0])
+            _client_send(client, len(request).to_bytes(4, "big") + request)
+            monkeypatch.setattr(enrollment_receipt, "retrieve", retrieve)
+            try:
+                transport = cast(Any, carrier.transport)
+                if moment in {"output", "rollback"}:
+                    carrier.pause_writing()
+                receipt = asyncio.create_task(enrollment_receipt.dispatch(stream, root))
+                assert await asyncio.to_thread(entered.wait, 10)
+                if moment == "snapshot":
+                    await deny(root, enrollment)
+                    finish.set()
+                    with pytest.raises(a.AuthorityBusy):
+                        await receipt
+                    assert carrier.token is None and not transport.output
+                    return
+                finish.set()
+                if moment == "sent":
+                    await receipt
+                    assert _client_recv(client, len(raw) + 4)[4:] == raw
+                    # The transport may still hold it, so the token stays.
+                    assert not carrier.closed and len(owner.tokens) == 1
+                    await deny(root, enrollment)
+                    assert carrier.closed and transport.closed
+                else:
+                    await until(lambda: carrier.token is not None)
+                    if moment == "rollback":
+                        monkeypatch.setattr(local_control, "DENIAL_SECONDS", 0.0)
+                        with pytest.raises(a.AuthorityError, match="not changed"):
+                            await deny(root, enrollment)
+                        carrier.resume_writing()
+                        await receipt
+                        assert _client_recv(client, len(raw) + 4)[4:] == raw
+                        return
+                    await deny(root, enrollment)
+                    assert carrier.closed and transport.closed
+                    with pytest.raises(ValueError):
+                        await receipt
+                    assert not transport.output
+            finally:
+                finish.set()
+                carrier.connection_lost(None)
+                responder.close()
+                assert owner.tokens == set()
+                await until(lambda: not responder._leases)
+
+    asyncio.run(run())
+    assert state(path, enrollment) == ((0, 1) if moment == "rollback" else (1, 2))
+
+
+def test_barrier_stops_the_write_itself(tmp_path):
+    """Nothing can come between the last check and the transport."""
+
+    async def run():
+        async def waiting(_carrier):
+            await asyncio.Event().wait()
+
+        responder, carrier, transport, _ = control_carrier(waiting)
+        owner = live.Coordinator()
+        owner.admit("one", owner.epoch("one"), carrier)
+        try:
+            await carrier.send(b"before")
+            sent = bytes(transport.output)
+            assert sent
+            owner.barrier = "one"
+            for event in (
+                pairing_carrier.events.BytesMessage(data=b"after"),
+                pairing_carrier.events.CloseConnection(code=1000),
+            ):
+                with pytest.raises(ValueError, match="no longer permitted"):
+                    carrier._write(event)
+            assert bytes(transport.output) == sent
+        finally:
+            carrier.connection_lost(None)
+            responder.close()
+            await asyncio.sleep(0)
+
+    asyncio.run(run())

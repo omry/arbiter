@@ -10,12 +10,13 @@ import sqlite3
 
 from cryptography.hazmat.primitives import serialization
 
+from . import authority as a
 from .authority import _read_record
 from .credentials import Identity, Role, verify_certificate
 from .enrollment import ApprovedRequest
 from .enrollment_receipt import result_fields
 from .generations import ACTIVE, _control, _database
-from .live_authority import insert
+from .live_authority import coordinator, insert
 from .prepared import PREPARED_TAG
 from .owner_issuers import portable_issuer
 
@@ -83,7 +84,14 @@ def activate(
             != public
         ):
             raise ValueError("Enrollment activation unavailable")
-    with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as db:
+    # Take the accounts before the reservation, which a waiting denial needs.
+    configured = accounts()
+    with (
+        coordinator(root).writer(),
+        closing(
+            sqlite3.connect(path, timeout=a.READ_TIMEOUT, isolation_level=None)
+        ) as db,
+    ):
         db.execute("PRAGMA synchronous=FULL")
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -136,7 +144,7 @@ def activate(
                     approval.request.revision,
                     int(now.timestamp()),
                 )
-            if not set(approval.grants) <= accounts():
+            if not set(approval.grants) <= configured:
                 raise ValueError("An approved account is no longer configured")
             if (
                 claim is not None
