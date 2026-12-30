@@ -47,8 +47,7 @@ arbiter op run whatsapp:receive_updates --args '{
 }'
 ```
 
-To start an agent when a message arrives, see the provisional scripts for
-[T3 Code](./integration/t3-code) and [Vanilla Agents](./integration/vanilla-agents).
+To start an agent when a message arrives, see [Connect an agent](./integration).
 
 Reply to a message, using its `id` and `from` values:
 
@@ -64,7 +63,6 @@ arbiter op run whatsapp:send_message --args '{
 ## More
 
 - [Configure](./configure): account and policy setup, enrollment, and credentials.
-- Integration: connect [T3 Code](./integration/t3-code) or
-  [Vanilla Agents](./integration/vanilla-agents), such as Codex.
+- [Connect an agent](./integration): let T3 Code, Codex or another agent answer.
 - [Behavior](./behavior): receiving, replies, safe retries, history, and media.
 - [Reference](./reference): schemas, media limits, enforcement, and config checks.
