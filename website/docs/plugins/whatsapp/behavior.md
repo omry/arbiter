@@ -51,8 +51,7 @@ If another program receives updates for the same agent, WhatsApp stops one of th
 and Arbiter returns `poll_replaced`. Use each agent with only one Arbiter server.
 
 Arbiter cannot notify an agent about new messages yet. Until it can, use a script that
-starts the agent when a message arrives. See [T3 Code](./integration/t3-code) or
-[Vanilla Agents](./integration/vanilla-agents).
+starts the agent when a message arrives. See [Connect an agent](./integration).
 
 ### Reading messages again
 

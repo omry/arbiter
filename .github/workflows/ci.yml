@@ -8,9 +8,11 @@ on:
       - main
     paths-ignore:
       - website/**
+      - examples/whatsapp-agent/**
   pull_request:
     paths-ignore:
       - website/**
+      - examples/whatsapp-agent/**
 
 permissions:
   contents: read
