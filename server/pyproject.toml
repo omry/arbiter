@@ -40,7 +40,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-tui = ["textual>=8.0,<9"]
+tui = ["textual>=8.2.8,<9"]
 
 [project.urls]
 Homepage = "https://github.com/omry/arbiter"

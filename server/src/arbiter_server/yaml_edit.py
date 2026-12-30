@@ -7,8 +7,7 @@ requested value changed, the edit is refused and the text stays as it was.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
-from copy import deepcopy
+from collections.abc import Iterator, Mapping, Sequence
 import json
 from typing import cast
 
@@ -17,7 +16,8 @@ from omegaconf.errors import OmegaConfBaseException
 import yaml
 
 Scalar = str | int | float | bool | None
-YamlValue = Scalar | Sequence[Scalar]
+# An empty mapping adds an entry without settings.
+YamlValue = Scalar | Sequence[Scalar] | Mapping[str, Scalar]
 
 
 class YamlEditError(ValueError):
@@ -47,7 +47,12 @@ def set_yaml_value(text: str, keys: Sequence[str], value: YamlValue) -> str:
         if not isinstance(child, dict):
             raise YamlEditError(f"{'.'.join(keys)} is not inside a section")
         section = child
-    section[keys[-1]] = value if _is_scalar(value) else list(cast(Sequence, value))
+    if isinstance(value, Mapping):
+        if value or section.get(keys[-1]):
+            raise YamlEditError(f"cannot replace the section {'.'.join(keys)}")
+        section[keys[-1]] = {}
+    else:
+        section[keys[-1]] = value if _is_scalar(value) else list(cast(Sequence, value))
     return _verified(_set(text, keys, value), expected)
 
 
@@ -142,7 +147,7 @@ def _set(text: str, keys: Sequence[str], value: YamlValue) -> str:
 
 def _replace(text: str, node: yaml.Node, value: YamlValue) -> str:
     start, end = node.start_mark.index, _content_end(text, node)
-    if isinstance(node, yaml.MappingNode):
+    if isinstance(node, yaml.MappingNode) and node.value:
         raise YamlEditError("cannot replace a section with one value")
     if isinstance(node, yaml.SequenceNode) and not node.flow_style:
         if "#" in text[start:end]:
@@ -167,6 +172,8 @@ def _block(keys: Sequence[str], value: YamlValue, indent: int) -> str:
 def _value(value: YamlValue) -> str:
     if _is_scalar(value):
         return _scalar(cast(Scalar, value))
+    if isinstance(value, Mapping):
+        return "{}"
     items = [_scalar(item, flow=True) for item in cast(Sequence, value)]
     return f"[{', '.join(items)}]"
 
