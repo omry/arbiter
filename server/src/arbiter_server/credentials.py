@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+import hashlib
+import hmac
 import sqlite3
 from uuid import UUID
 
@@ -378,6 +380,75 @@ def verify_certificate(
             "certificate was not signed by the registered issuer"
         ) from exc
     return cert
+
+
+@dataclass(frozen=True)
+class AccessCandidate:
+    """The client that a verified access certificate names.
+
+    This is not an authorized caller. Live enrollment, denial, inactivity and
+    grants are separate checks. The hash covers the certificate's DER encoding.
+    """
+
+    server_id: str
+    agent_id: str
+    enrollment_id: str
+    certificate_sha256: str
+
+
+def issuing_authority(server_id: str, authority_der: bytes) -> tuple[bytes, str]:
+    """Select the authority that must have issued an access certificate.
+
+    This is the only place that makes the choice. Today it is always the
+    server's current authority.
+    """
+    return authority_der, server_id
+
+
+def is_accepted(candidate: AccessCandidate, access_sha256: str) -> bool:
+    """Compare the presented certificate with the enrollment's accepted one.
+
+    This is the only place that compares them. A new certificate for the same
+    key does not match.
+    """
+    return hmac.compare_digest(
+        candidate.certificate_sha256.encode(), access_sha256.encode()
+    )
+
+
+def verify_access_certificate(
+    data: bytes,
+    server_id: str,
+    authority_der: bytes,
+    *,
+    now: datetime | None = None,
+) -> AccessCandidate:
+    """Verify one access certificate of this server and read whom it names."""
+    try:
+        names = parse_certificate(data).extensions.get_extension_for_class(
+            x509.SubjectAlternativeName
+        )
+    except x509.ExtensionNotFound as exc:
+        raise CredentialError("missing credential profile extension") from exc
+    ids = []
+    for name, role in zip(names.value, (Role.ACCESS.value, "server", "enrollment")):
+        value = name.value if isinstance(name, x509.UniformResourceIdentifier) else ""
+        prefix = f"urn:arbiter:{role}:"
+        if not value.startswith(prefix):
+            raise CredentialError("wrong credential role, identity or key usage")
+        ids.append(value.removeprefix(prefix))
+    if len(ids) != 3:
+        raise CredentialError("wrong credential role, identity or key usage")
+    # The names only select what to expect. The complete profile is exact.
+    issuer_der, issuer_id = issuing_authority(server_id, authority_der)
+    verify_certificate(
+        data,
+        Identity(Role.ACCESS, ids[0], server_id, ids[2]),
+        issuer_der=issuer_der,
+        issuer_id=issuer_id,
+        now=now,
+    )
+    return AccessCandidate(server_id, ids[0], ids[2], hashlib.sha256(data).hexdigest())
 
 
 def _build(

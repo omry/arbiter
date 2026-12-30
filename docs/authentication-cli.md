@@ -23,6 +23,21 @@ outer TLS. A native request that only the ordinary HTTP parser recognizes, for
 example after an ordinary request on the same connection, gets a normal 400
 reply and close instead.
 
+Ordinary access has its own strict TLS handshake, for private test peers only.
+It uses TLS 1.3 and the protocol name `arbiter-native-v1`. The client must
+present exactly one certificate: the access certificate that this server issued
+at enrollment, valid now. A portable certificate, a certificate of another server
+or any other client certificate is refused. The server takes at most 32 KiB from
+the client in this handshake. The result names the server, agent and
+enrollment. It is not an authorization: the live enrollment, denial and grants are
+checked in a later cut. The server reads its own certificate for every
+connection. After that certificate expires, the server still starts, and health
+and local commands still answer, but every native handshake is refused.
+
+The Go client loads an identity for this handshake only from a completely
+enrolled record. It sends its access certificate only after the remembered server
+has proved its identity on the same connection.
+
 The carrier can also stream through the same TLS pump, for private test peers
 only. Each direction stages at most `max_buffered_bytes`. When input does not
 fit, the carrier stops reading, keeps the one delivery it already has and

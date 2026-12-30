@@ -1,0 +1,1 @@
+Add the strict ordinary TLS handshake for enrolled clients, for private test peers only. The server accepts exactly one current access certificate that it issued itself, and the client sends that certificate only after it has verified the remembered server. This adds no public native API route and authorizes no request yet.
