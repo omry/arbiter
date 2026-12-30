@@ -73,10 +73,7 @@ def test_live_artifact_tokens_are_absent_from_native_access_logs(
         if encoded_route
         else parsed.path
     )
-    metadata_url = (
-        f"{base_url}{request_path}?{parsed.query}&extra=synthetic-private-query"
-    )
-    content_url = f"{base_url}{request_path}/content?{parsed.query}"
+    content_url = f"{base_url}{request_path}?{parsed.query}"
     nonce = parsed.query.split("=", 1)[1]
     tls = ssl._create_unverified_context()
 
@@ -95,12 +92,12 @@ def test_live_artifact_tokens_are_absent_from_native_access_logs(
         while not running or not running[0].started:
             assert thread.is_alive() and time.monotonic() < deadline
             time.sleep(0.01)
-        assert request("GET", metadata_url)[0] == 200
-        assert request("HEAD", content_url) == (200, b"")
+        extra = "&extra=synthetic-private-query"
+        assert request("HEAD", content_url + extra) == (200, b"")
         assert request("GET", f"{base_url}{request_path}?nonce=invalid-token")[0] == 404
-        missing = f"{base_url}/api/v1/artifacts/missing/content?{parsed.query}"
+        missing = f"{base_url}/api/v1/artifacts/missing?{parsed.query}"
         assert request("HEAD", missing)[0] == 404
-        # Neither logging nor the metadata/HEAD requests consume the bearer.
+        # Neither logging nor HEAD requests consume the bearer.
         assert request("GET", content_url) == (200, b"test artifact content")
         assert request("GET", content_url)[0] == 410
     finally:
@@ -118,12 +115,11 @@ def test_live_artifact_tokens_are_absent_from_native_access_logs(
     assert "?nonce=" not in logs
     assert all(nonce not in repr(record.__dict__) for record in records)
     for method, path, status in (
-        ("GET", parsed.path, 200),
-        ("HEAD", parsed.path + "/content", 200),
+        ("HEAD", parsed.path, 200),
         ("GET", parsed.path, 404),
-        ("HEAD", "/api/v1/artifacts/missing/content", 404),
-        ("GET", parsed.path + "/content", 200),
-        ("GET", parsed.path + "/content", 410),
+        ("HEAD", "/api/v1/artifacts/missing", 404),
+        ("GET", parsed.path, 200),
+        ("GET", parsed.path, 410),
     ):
         # Uvicorn versions may serialize the decoded path or the raw request path.
         paths = {path, path.replace(parsed.path, request_path)}
