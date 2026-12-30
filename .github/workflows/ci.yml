@@ -12,10 +12,37 @@ permissions:
   id-token: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A new push replaces the run of a pull request. Every commit on main keeps its
+  # own run, so that a later website change cannot cancel the tests of a code change.
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Changed files
+    runs-on: ubuntu-latest
+    outputs:
+      tests: ${{ steps.changes.outputs.tests }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
+
+      - name: Decide whether the full test suite is needed
+        id: changes
+        env:
+          # The first parent of the merge commit of a pull request is its base.
+          BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
+        run: |
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            git fetch --quiet --depth=1 origin "$BASE" || true
+          fi
+          tests=$(python3 tools/ci_needs_tests "$BASE" HEAD)
+          echo "Full test suite: $tests"
+          echo "tests=$tests" >> "$GITHUB_OUTPUT"
+
   lint:
     name: Python lint
     runs-on: ubuntu-latest
@@ -39,6 +66,9 @@ jobs:
   tests:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
+    needs: changes
+    # If the job above failed, run the tests.
+    if: ${{ !cancelled() && needs.changes.outputs.tests != 'false' }}
 
     strategy:
       fail-fast: false
@@ -195,6 +225,16 @@ jobs:
         working-directory: website
         run: pnpm install --frozen-lockfile
 
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+
+      - name: Test website and WhatsApp example
+        run: |
+          python -m pip install "pytest>=7.4,<9.0"
+          python -m pytest website/tests examples/whatsapp-agent
+
       - name: Build website
         working-directory: website
         run: pnpm run build
@@ -209,16 +249,38 @@ jobs:
     name: Deploy website
     runs-on: ubuntu-latest
     needs:
+      - changes
       - lint
       - tests
       - website
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: >-
+      ${{ !cancelled()
+      && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && needs.lint.result == 'success'
+      && needs.website.result == 'success'
+      && (needs.tests.result == 'success'
+      || (needs.tests.result == 'skipped' && needs.changes.outputs.tests == 'false')) }}
+    # Runs on main can overlap. Deploy one at a time, and only the latest commit.
+    concurrency:
+      group: deploy-website
 
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
+      - name: Check that this is the latest commit
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          echo "Latest commit on main: $latest"
+          if [[ $latest == "$GITHUB_SHA" ]]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Deploy to GitHub Pages
         id: deployment
+        if: steps.latest.outputs.deploy == 'true'
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
