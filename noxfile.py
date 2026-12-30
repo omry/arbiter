@@ -93,7 +93,7 @@ def install_project(session: nox.Session, *, whatsapp: bool = True) -> None:
         "setuptools>=68",
         "wheel",
     )
-    session.install("-e", "server")
+    session.install("-e", "server[tui]")
     session.install("-e", "plugins/smtp")
     session.install("-e", "plugins/imap")
     if whatsapp:

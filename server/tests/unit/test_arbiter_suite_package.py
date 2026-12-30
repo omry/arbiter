@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from omegaconf import OmegaConf
+from packaging.requirements import Requirement
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -110,6 +111,27 @@ def test_server_wheel_contains_minimal_reploy_deployment_pack(tmp_path: Path) ->
             )
 
 
+def test_every_server_extra_is_in_the_suite_and_the_blueprint() -> None:
+    """The suite means everything, so a new optional part must be added to it."""
+    server = tomllib.loads((SERVER_ROOT / "pyproject.toml").read_text())["project"]
+    suite = tomllib.loads((SUITE_ROOT / "pyproject.toml").read_text())["project"]
+    extras = set(server["optional-dependencies"])
+    suite_extras = {
+        extra
+        for dependency in suite["dependencies"]
+        if (requirement := Requirement(dependency)).name == "arbiter-server"
+        for extra in requirement.extras
+    }
+    assert extras and suite_extras == extras
+
+    environment = _load_server_blueprint()["environment"]
+    options = environment["applications"]["application"]["options"]
+    for extra in extras:
+        assert options[extra]["packages"]["python"]["requirements"] == [
+            f"arbiter-server[{extra}]"
+        ]
+
+
 def test_reploy_blueprint_requires_current_environment_schema() -> None:
     blueprint = _load_server_blueprint()
 
@@ -194,7 +216,7 @@ def test_reploy_blueprint_makes_non_mutating_commands_read_only() -> None:
     blueprint = _load_server_blueprint()
     commands = blueprint["environment"]["commands"]
 
-    for name in ["config_show", "env_check", "version", "plugins_list"]:
+    for name in ["config_show", "env_check", "version", "plugins_list", "tui"]:
         assert commands[name]["mounts"] == {
             "deployment": {"writable": False},
             "data": {"writable": False},
@@ -336,6 +358,7 @@ def test_reploy_blueprint_exposes_deployed_operator_commands() -> None:
         "config_show",
         "env_check",
         "plugins_list",
+        "tui",
         "version",
     }
 
@@ -345,6 +368,8 @@ def test_reploy_blueprint_exposes_deployed_operator_commands() -> None:
     assert commands["env_bootstrap"]["trigger"] == ["env", "bootstrap"]
     assert commands["env_check"]["trigger"] == ["env", "check"]
     assert commands["plugins_list"]["trigger"] == ["plugins", "list"]
+    assert commands["tui"]["trigger"] == ["tui"]
+    assert commands["tui"]["argv"] == ["tui"]
     assert commands["version"]["trigger"] == ["version"]
     assert commands["config_show"]["argv"] == ["config", "show"]
     assert commands["env_check"]["argv"] == ["env", "check"]

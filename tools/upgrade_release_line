@@ -12,7 +12,11 @@ from typing import TextIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from release_packages import plugin_packages  # noqa: E402
+from release_packages import (  # noqa: E402
+    has_suite_pin,
+    plugin_packages,
+    set_suite_pin,
+)
 
 
 SUITE_PYPROJECT = Path("meta/arbiter-suite/pyproject.toml")
@@ -254,8 +258,8 @@ def _validate_current_state(root: Path) -> ReleaseLine:
     package_file_by_distribution = _package_file_by_distribution(root)
     for package_name in _meta_package_dependencies(root):
         package_version = versions[package_file_by_distribution[package_name]]
-        dependency = f'"{package_name}=={package_version}"'
-        if dependency not in suite_pyproject:
+        if not has_suite_pin(suite_pyproject, package_name, package_version):
+            dependency = f'"{package_name}=={package_version}"'
             raise ValueError(f"{SUITE_PYPROJECT} is missing dependency {dependency}")
 
     for path in _plugin_package_files(root):
@@ -322,12 +326,7 @@ def _update_pyproject(
     )
     if path == SUITE_PYPROJECT:
         for package_name in _meta_package_dependencies(root):
-            updated = re.sub(
-                rf'"{re.escape(package_name)}==[0-9]+\.[0-9]+\.[0-9]+'
-                r'(?:[.-]dev[0-9]+)?"',
-                f'"{package_name}=={target.version}"',
-                updated,
-            )
+            updated = set_suite_pin(updated, package_name, target.version)
     if path in _plugin_package_files(root):
         updated = re.sub(
             r'"arbiter-server>=[0-9]+\.[0-9]+\.[0-9]+'
