@@ -38,6 +38,31 @@ The Go client loads an identity for this handshake only from a completely
 enrolled record. It sends its access certificate only after the remembered server
 has proved its identity on the same connection.
 
+The Go client can now send ordinary HTTP over this handshake, for private test
+peers only. No command uses it yet. Each request opens its own connection:
+outer HTTPS, WebSocket upgrade, inner TLS. The outer server is not trusted, so
+its certificate is not checked. It sees the address and the path of the
+upgrade, but no client identity, operation or content. The server URL must use
+`https`. The client checks the dates of its own certificate for every
+connection, and it sends no request to a server that does not ask for that
+certificate. It uses no proxy from the environment, follows no redirect and
+never repeats a request. The connect timeout covers all steps until the
+enrolled server has proved its identity. The response and download timeouts
+start after that.
+
+The client keeps these failures apart:
+
+- The server or something in between refused the connection with an HTTP status,
+  or the connection ended early. Nobody proved an identity, so this says nothing
+  about access. The client reads at most 32 KiB of status and headers and
+  ignores the rest.
+- The server did not prove that it is the enrolled server. The client sent no
+  identity.
+- The enrolled server proved its identity, but no valid HTTP reply arrived. The
+  cause is unknown: the server can be busy, or this client may not be permitted.
+  The client says that the server closed the connection only after a TLS close
+  notification. If the request was sent, its result is uncertain.
+
 The carrier can also stream through the same TLS pump, for private test peers
 only. Each direction stages at most `max_buffered_bytes`. When input does not
 fit, the carrier stops reading, keeps the one delivery it already has and
