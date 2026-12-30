@@ -26,6 +26,7 @@ BLACK_TARGETS = [
     "skill/arbiter_skill_build.py",
     "tools/bump_release_version",
     "tools/build_release_dists",
+    "tools/ci_needs_tests",
     "tools/extract_release_notes",
     "tools/plan_pypi_publish",
     "tools/release_packages.py",

@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Decide whether a change needs the full test suite.
+
+Usage: ci_needs_tests BASE HEAD
+
+Print "true" or "false". Files in FAST_PATHS are checked by the Website job, so a
+change that has only such files does not need the full suite. If the changed files
+are not known, the answer is "true".
+"""
+
+import subprocess
+import sys
+
+FAST_PATHS = ("website/", "examples/whatsapp-agent/")
+
+
+def changed_files(base: str, head: str) -> list[str]:
+    # Without --no-renames, a file that moves out of the code shows only its new path.
+    command = ["git", "diff", "--name-only", "--no-renames", "-z", base, head, "--"]
+    output = subprocess.run(command, check=True, capture_output=True).stdout
+    return [name for name in output.decode(errors="replace").split("\0") if name]
+
+
+def needs_tests(files: list[str]) -> bool:
+    return not files or not all(name.startswith(FAST_PATHS) for name in files)
+
+
+def main() -> int:
+    try:
+        files = changed_files(sys.argv[1], sys.argv[2])
+    except (subprocess.CalledProcessError, OSError) as error:
+        print(f"Cannot read the changed files: {error}", file=sys.stderr)
+        files = []
+    print("true" if needs_tests(files) else "false")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
