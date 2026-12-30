@@ -14,9 +14,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from release_packages import (  # noqa: E402
     Package,
+    has_suite_pin,
     parse_package_keys,
     plugin_packages,
     release_packages,
+    set_suite_pin,
 )
 
 
@@ -293,8 +295,8 @@ def _validate_current_state(root: Path) -> dict[Path, str]:
     package_file_by_distribution = _package_file_by_distribution(root)
     for package_name in _meta_package_dependencies(root):
         package_version = versions[package_file_by_distribution[package_name]]
-        dependency = f'"{package_name}=={package_version}"'
-        if dependency not in suite_pyproject:
+        if not has_suite_pin(suite_pyproject, package_name, package_version):
+            dependency = f'"{package_name}=={package_version}"'
             raise ValueError(f"{SUITE_PYPROJECT} is missing dependency {dependency}")
 
     for path in _plugin_package_files(root):
@@ -341,12 +343,7 @@ def _update_pyproject(
         )
     if path == SUITE_PYPROJECT:
         for package_name, dependency_target in (dependency_targets or {}).items():
-            updated = re.sub(
-                rf'"{re.escape(package_name)}==[0-9]+\.[0-9]+\.[0-9]+'
-                r'(?:[.-]dev[0-9]+)?"',
-                f'"{package_name}=={dependency_target.text}"',
-                updated,
-            )
+            updated = set_suite_pin(updated, package_name, dependency_target.text)
     if path in _plugin_package_files(root) and server_dependency_target is not None:
         updated = re.sub(
             r'"arbiter-server>=[0-9]+\.[0-9]+\.[0-9]+'
@@ -497,8 +494,8 @@ def check_release_state(
         root,
         target_by_path,
     ).items():
-        dependency = f'"{package_name}=={dependency_target.text}"'
-        if dependency not in suite_pyproject:
+        if not has_suite_pin(suite_pyproject, package_name, dependency_target.text):
+            dependency = f'"{package_name}=={dependency_target.text}"'
             raise ValueError(f"{SUITE_PYPROJECT} is missing dependency {dependency}")
 
     if server_selected:
