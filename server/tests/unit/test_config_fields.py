@@ -36,9 +36,11 @@ class Account:
     anything: Any = None
     part: Part = field(default_factory=lambda: Part(size=7))
     maybe: Part | None = None
+    missing: Part = cast(Part, MISSING)
     parts: dict[str, Part] = field(default_factory=dict)
     colors: dict[str, Color] = field(default_factory=dict)
     rules: list[Part] = field(default_factory=list)
+    tokens: dict[str, str] = field(default_factory=dict, metadata={"secret": True})
 
 
 class _Plugin:
@@ -69,9 +71,11 @@ def test_fields_come_from_the_config_types() -> None:
         ("anything", "other", None),
         ("part", "section", None),
         ("maybe", "section", None),
+        ("missing", "section", None),
         ("parts", "map", None),
         ("colors", "map", None),
         ("rules", "other", ()),
+        ("tokens", "map", None),
     ]
     assert _find(root, "color").choices == ("red", "blue")
 
@@ -89,6 +93,8 @@ def test_nested_fields() -> None:
     assert _find(root, "colors", "any").kind == "choice"
     assert _find(root, "rules", "0", "size").name == "rules"
     assert root.find(["part", "missing"]) is None
+    assert _find(root, "missing", "size").default == 1
+    assert _find(root, "tokens", "any").secret
 
 
 def _all_fields(
