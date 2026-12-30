@@ -39,6 +39,9 @@ dependencies = [
   "wsproto>=1.2,<2",
 ]
 
+[project.optional-dependencies]
+tui = ["textual>=8.0,<9"]
+
 [project.urls]
 Homepage = "https://github.com/omry/arbiter"
 Repository = "https://github.com/omry/arbiter"

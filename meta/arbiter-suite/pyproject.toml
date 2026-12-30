@@ -30,7 +30,7 @@ classifiers = [
   "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-  "arbiter-server==0.9.4.dev6",
+  "arbiter-server[tui]==0.9.4.dev6",
   "arbiter-client==0.9.4.dev6",
   "arbiter-smtp==0.9.4.dev6",
   "arbiter-imap==0.9.4.dev6",

@@ -71,13 +71,14 @@ def test_reploy_stages_arbiter_from_local_blueprint(tmp_path: Path) -> None:
     )
     assert "application/imap\tReceive email through IMAP." in options.stdout
     assert "application/smtp\tSend email through SMTP." in options.stdout
+    assert "application/tui\tAdd the text interface for server setup." in options.stdout
 
     add_plugins = _run_reploy(
         "bundle",
         "add",
         "--dir",
         str(staging_dir),
-        "application/imap,smtp",
+        "application/imap,smtp,tui",
     )
 
     assert add_plugins.returncode == 0, add_plugins.stderr
@@ -94,4 +95,5 @@ def test_reploy_stages_arbiter_from_local_blueprint(tmp_path: Path) -> None:
     assert selected.stdout.splitlines() == [
         "option\tapplication/imap",
         "option\tapplication/smtp",
+        "option\tapplication/tui",
     ]

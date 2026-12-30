@@ -607,3 +607,19 @@ def test_bump_release_version_error_uses_ascii_status_for_limited_stream_encodin
 
     assert result.returncode == 1
     assert "\x1b[31mERROR\x1b[0m bump_release_version:" in result.stderr
+
+
+def test_bump_release_version_keeps_extras_on_suite_pins(tmp_path: Path) -> None:
+    _write_fixture(tmp_path)
+    suite = tmp_path / SUITE_PYPROJECT
+    text = suite.read_text(encoding="utf-8")
+    assert '"arbiter-server==' in text
+    suite.write_text(
+        text.replace('"arbiter-server==', '"arbiter-server[tui]=='),
+        encoding="utf-8",
+    )
+
+    result = _run_tool(tmp_path, "--bump", "patch")
+
+    assert result.returncode == 0, result.stderr
+    assert '"arbiter-server[tui]==0.9.1.dev1"' in suite.read_text(encoding="utf-8")

@@ -1,4 +1,4 @@
--e ./server
+-e ./server[tui]
 -e ./plugins/smtp
 -e ./plugins/imap
 

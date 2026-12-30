@@ -96,13 +96,14 @@ Choose the Arbiter service plugins for this deployment:
 reploy bundle options                    # show component-qualified options
 reploy bundle add application/imap,smtp  # IMAP receive + SMTP send support
 reploy bundle add application/whatsapp   # WhatsApp messages and media
+reploy bundle add application/tui        # text interface for server setup
 reploy bundle remove application/smtp    # remove SMTP if it is not needed
 reploy bundle list                       # show the current request overlay
 ```
 
 Use `bundle add application/arbiter-suite` or `bundle remove
-application/arbiter-suite` to add or remove all plugins in the suite meta
-package. `arbiter-server` is the Reploy blueprint; `arbiter-suite` is an
+application/arbiter-suite` to add or remove all plugins and optional parts in the
+suite meta package. `arbiter-server` is the Reploy blueprint; `arbiter-suite` is an
 Arbiter package bundle option.
 
 ### Build the environment

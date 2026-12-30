@@ -120,6 +120,29 @@ arbiter-server env check [override...]
 - `env check`: verify every referenced environment variable is available from
   the env file or process environment.
 
+## tui
+
+View the configured accounts in a text interface. It works locally and over SSH.
+
+```bash
+arbiter-server tui
+```
+
+The list shows each account, whether it is active, its policy, and any problem
+with its files, such as a missing policy file. Press `R` to read the files again
+and `Q` to quit. This version does not change any file and does not connect to
+any service. Use `config check` to validate the complete configuration.
+
+The interface is an optional part of the server. `arbiter-suite` includes it. To
+add it to a server that was installed without the suite, run:
+
+```bash
+python -m pip install "arbiter-server[tui]"
+```
+
+For a Docker deployment, run `reploy bundle add application/tui`, then build
+again.
+
 ## version
 
 Print server and plugin runtime versions. When the command is running from a
