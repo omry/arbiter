@@ -34,7 +34,7 @@
   width: 290px;
   position: absolute;
   top: 1rem;
-  right: clamp(-10rem, -8vw, -4rem);
+  right: 0;
 }
 
 .pluginEyebrow {

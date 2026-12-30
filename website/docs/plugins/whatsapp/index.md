@@ -2,6 +2,8 @@
 title: WhatsApp
 ---
 
+[![PyPI](https://img.shields.io/pypi/v/arbiter-whatsapp.svg?label=arbiter-whatsapp)](https://pypi.org/project/arbiter-whatsapp/) [![Python](https://img.shields.io/pypi/pyversions/arbiter-whatsapp.svg?label=python)](https://pypi.org/project/arbiter-whatsapp/)
+
 WhatsApp lets Arbiter exchange messages and media with the creator of a WhatsApp
 agent. Operators own the API token, account enrollment, policy, and message
 history. Agents can discover and use the allowed operations, but they do not
