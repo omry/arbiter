@@ -78,10 +78,8 @@ async def mark_ready(responder, session, raw, keys):
     )
 
 
-def enrollment_table(db):
-    return db.execute(
-        "SELECT name FROM sqlite_master WHERE name='enrollments'"
-    ).fetchone()
+def enrollment_row(db):
+    return db.execute("SELECT enrollment_id FROM enrollments").fetchone()
 
 
 @pytest.mark.parametrize(
@@ -128,7 +126,7 @@ def test_transaction_and_exact_idempotence(
             with pytest.raises(expected):
                 commit()
             with closing(sqlite3.connect(path)) as db:
-                assert enrollment_table(db) is None
+                assert enrollment_row(db) is None
                 assert db.execute("SELECT * FROM agent_enrollments").fetchall() == []
         else:
             assert commit() == raw
@@ -143,6 +141,15 @@ def test_transaction_and_exact_idempotence(
                     (ids[2], ids[3])
                 ]
                 assert row[0][3] == int(now.timestamp()) + 180 * 86400
+                assert row[0][6:] == (
+                    ids[0],
+                    hashlib.sha256(fields[4]).hexdigest(),
+                    int(now.timestamp()),
+                    1,
+                )
+                assert db.execute("SELECT * FROM enrollment_grants").fetchall() == [
+                    (ids[3], "imap", "personal")
+                ]
                 assert json.loads(fields[8]) == [["imap", "personal"]]
                 db.execute("UPDATE enrollments SET denied=1")
                 db.commit()
@@ -214,7 +221,7 @@ def test_ready_commit_and_pending_retirement(
                 with pytest.raises(ValueError):
                     await responder.activate(session, root, accounts)
                 with closing(sqlite3.connect(database(root))) as db:
-                    assert enrollment_table(db) is None
+                    assert enrollment_row(db) is None
             else:
                 assert peer.decrypt(await responder.activate(session, root, set)) == raw
                 assert not requests.pending() and not responder._attempts
@@ -296,7 +303,7 @@ def test_failed_authorized_write_restores_only_current_approval(
     assert requests.approval_is_current(approval) == (invalidate is None)
     assert not requests._committing
     with closing(connect(database(root))) as db:
-        assert enrollment_table(db) is None
+        assert enrollment_row(db) is None
 
 
 def test_decided_commit_outlives_reset_without_blocking_admission(
@@ -477,15 +484,15 @@ def test_lifespan_holds_instance_lock_until_cancelled_writer_settles(
             monkeypatch.setattr(sqlite3, "connect", original_connect)
             with running_instance(root):
                 with closing(original_connect(database(root))) as db:
-                    tables = db.execute(
-                        "SELECT name FROM sqlite_master WHERE name='enrollments'"
+                    rows = db.execute(
+                        "SELECT enrollment_id FROM enrollments"
                     ).fetchall()
                     if selected_phase == "after-decision":
                         assert db.execute(
                             "SELECT prepared FROM enrollments"
                         ).fetchall() == [(raw,)]
                     else:
-                        assert not tables
+                        assert not rows
         finally:
             release.set()
             monkeypatch.setattr(sqlite3, "connect", original_connect)
@@ -574,7 +581,7 @@ def test_reject_during_slow_accounts_keeps_admission_and_worker_owned(
                 await task
             assert not responder._leases and not requests._committing
             with closing(sqlite3.connect(database(root))) as db:
-                assert enrollment_table(db) is None
+                assert enrollment_row(db) is None
         finally:
             release.set()
             if task is not None:
@@ -648,12 +655,8 @@ with running_instance(Path(d['root'])):
         assert journal.exists() and journal.read_bytes()[:8] != bytes(8)
     with running_instance(root):
         with closing(sqlite3.connect(database(root))) as db:
-            tables = db.execute(
-                "SELECT name FROM sqlite_master WHERE name='enrollments'"
-            ).fetchall()
-            assert bool(tables) == (phase == "after-commit")
-            if tables:
-                assert db.execute("SELECT COUNT(*) FROM enrollments").fetchone() == (1,)
+            rows = db.execute("SELECT enrollment_id FROM enrollments").fetchall()
+            assert len(rows) == (phase == "after-commit")
         if phase == "after-commit":
             exporter = os.urandom(32)
             assert (
@@ -787,8 +790,6 @@ def test_portable_expiry_during_accounts_rolls_back(
             0 if expired else 1,
         )
         if expired:
-            assert not db.execute(
-                "SELECT name FROM sqlite_master WHERE name='enrollments'"
-            ).fetchall()
+            assert not db.execute("SELECT enrollment_id FROM enrollments").fetchall()
         else:
             assert db.execute("SELECT prepared FROM enrollments").fetchall() == [(raw,)]

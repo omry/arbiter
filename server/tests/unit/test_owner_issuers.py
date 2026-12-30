@@ -48,11 +48,28 @@ def commit(root):
     return approval, raw, now
 
 
-def downgrade(path):
+def downgrade(path, version=3, *, table=True):
+    """Restore the exact layout that the released version 3 or 4 wrote."""
     with closing(sqlite3.connect(path)) as db:
-        db.execute("DROP TABLE owner_issuers")
-        db.execute("DROP TABLE agent_enrollments")
-        db.execute("PRAGMA user_version=3")
+        db.execute("DROP TABLE enrollment_grants")
+        db.execute("ALTER TABLE enrollments RENAME TO live")
+        if table:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS enrollments (enrollment_id TEXT PRIMARY KEY, "
+                "prepared BLOB NOT NULL CHECK(length(prepared)<=65519), "
+                "denied INTEGER NOT NULL CHECK(denied IN (0,1)), "
+                "inactive_after INTEGER NOT NULL, selector TEXT NOT NULL UNIQUE, "
+                "revision TEXT NOT NULL)"
+            )
+            db.execute(
+                "INSERT INTO enrollments SELECT enrollment_id, prepared, denied, "
+                "inactive_after, selector, revision FROM live"
+            )
+        db.execute("DROP TABLE live")
+        if version == 3:
+            db.execute("DROP TABLE owner_issuers")
+            db.execute("DROP TABLE agent_enrollments")
+        db.execute(f"PRAGMA user_version={version}")
         db.commit()
 
 
@@ -179,7 +196,7 @@ def test_upgrade_backfills_real_results_without_mutating_history(tmp_path):
             (result_fields(results[1])[0][3],),
         )
         db.execute(
-            "UPDATE enrollments SET inactive_after=1 WHERE enrollment_id=?",
+            "UPDATE enrollments SET inactive_after=15552001, last_contact=1 WHERE enrollment_id=?",
             (result_fields(results[2])[0][3],),
         )
         db.commit()
@@ -200,7 +217,7 @@ def test_upgrade_backfills_real_results_without_mutating_history(tmp_path):
     assert a.authority_status(root) == record
     assert not (root / g._INTENT).exists()
     with closing(sqlite3.connect(path)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (4,)
+        assert db.execute("PRAGMA user_version").fetchone() == (5,)
         assert (
             db.execute("SELECT * FROM enrollments ORDER BY enrollment_id").fetchall()
             == before
@@ -280,16 +297,11 @@ def test_failed_upgrade_is_atomic_and_preserves_old_database(
 
 def test_empty_upgrade_creates_no_synthetic_enrollment(tmp_path):
     root, record, path = setup(tmp_path)
-    downgrade(path)
+    downgrade(path, table=False)
     assert a.authority_status(root) == record
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("SELECT * FROM agent_enrollments").fetchall() == []
-        assert (
-            db.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='enrollments'"
-            ).fetchone()
-            is None
-        )
+        assert db.execute("SELECT * FROM enrollments").fetchall() == []
 
 
 @pytest.mark.parametrize("state", ["active", "denied", "inactive"])

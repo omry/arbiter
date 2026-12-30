@@ -1,17 +1,15 @@
 """Uncommitted enrollment results. Issuing a certificate never activates access."""
 
-from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
-import sqlite3
 from uuid import uuid4
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from .authority import _read_record
+from .authority import _read_record, _reader
 from .credentials import Identity, Role, SigningCredential, issue_certificate
 from .enrollment import ApprovedRequest
 from .generations import ACTIVE, _control, _database
@@ -32,9 +30,7 @@ def prepare(root: Path, approval: ApprovedRequest, expires_at: int) -> bytes:
     claim = ad.portable_identity
     now = datetime.now(timezone.utc)
     source_issuer = None
-    with closing(
-        sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)
-    ) as db:
+    with _reader(path) as db:
         rows = dict(
             (role, (cert, key))
             for role, cert, key in db.execute(

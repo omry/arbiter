@@ -16,8 +16,9 @@ import pytest
 from arbiter_server import enrollment_receipt as r
 from arbiter_server.authority import initialize_authority
 from arbiter_server.generations import ACTIVE, _control, _database
+from arbiter_server.live_authority import insert
 from arbiter_server.pairing_proofs import _digest, _signature
-from arbiter_server.prepared import prepare
+from arbiter_server.prepared import PREPARED_TAG, prepare
 from server.tests.unit.test_pairing_proofs import proof_setup
 
 
@@ -26,17 +27,14 @@ def synthetic_commit(root: Path, raw: bytes) -> Path:
     active = _control(root / ACTIVE)
     assert active is not None
     path = _database(root, active["active"])
-    ids, _ = r.result_fields(raw)
+    offset = len(PREPARED_TAG) + 144
     with closing(sqlite3.connect(path)) as db:
-        db.execute(
-            "CREATE TABLE enrollments (enrollment_id TEXT PRIMARY KEY, "
-            "prepared BLOB NOT NULL CHECK(length(prepared)<=65519), "
-            "denied INTEGER NOT NULL CHECK(denied IN (0,1)), "
-            "inactive_after INTEGER NOT NULL)"
-        )
-        db.execute(
-            "INSERT INTO enrollments VALUES (?, ?, 0, ?)",
-            (ids[3], raw, int(datetime.now(timezone.utc).timestamp()) + 86400),
+        insert(
+            db,
+            raw,
+            raw[offset : offset + 22].decode(),
+            raw[offset + 54 : offset + 86].decode(),
+            int(datetime.now(timezone.utc).timestamp()),
         )
         db.commit()
     return path

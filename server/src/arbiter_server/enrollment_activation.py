@@ -15,6 +15,7 @@ from .credentials import Identity, Role, verify_certificate
 from .enrollment import ApprovedRequest
 from .enrollment_receipt import result_fields
 from .generations import ACTIVE, _control, _database
+from .live_authority import insert
 from .prepared import PREPARED_TAG
 from .owner_issuers import portable_issuer
 
@@ -93,13 +94,6 @@ def activate(
                 and fields[2] != stored[Role.OWNER.value]
             ):
                 raise ValueError("Enrollment activation unavailable")
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS enrollments (enrollment_id TEXT PRIMARY KEY, "
-                "prepared BLOB NOT NULL CHECK(length(prepared)<=65519), "
-                "denied INTEGER NOT NULL CHECK(denied IN (0,1)), "
-                "inactive_after INTEGER NOT NULL, selector TEXT NOT NULL UNIQUE, "
-                "revision TEXT NOT NULL)"
-            )
             existing = db.execute(
                 "SELECT prepared, denied, inactive_after FROM enrollments "
                 "WHERE enrollment_id=? OR selector=?",
@@ -135,15 +129,12 @@ def activate(
                 db.execute(
                     "INSERT INTO agent_enrollments VALUES (?, ?)", (ids[2], ids[3])
                 )
-                db.execute(
-                    "INSERT INTO enrollments VALUES (?, ?, 0, ?, ?, ?)",
-                    (
-                        ids[3],
-                        raw,
-                        int(now.timestamp()) + 180 * 86400,
-                        ad.selector,
-                        approval.request.revision,
-                    ),
+                insert(
+                    db,
+                    raw,
+                    ad.selector,
+                    approval.request.revision,
+                    int(now.timestamp()),
                 )
             if not set(approval.grants) <= accounts():
                 raise ValueError("An approved account is no longer configured")

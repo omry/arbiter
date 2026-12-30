@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import threading
@@ -25,13 +26,17 @@ import pytest
 from starlette.applications import Starlette
 from wsproto import ConnectionType, WSConnection, events
 
-from arbiter_server import authority, local_control
+from arbiter_server import authority, generations, local_control
 from arbiter_server.control_tls import ALPN as CONTROL_ALPN
 from arbiter_server.credentials import AccessCandidate, is_accepted
 from arbiter_server.limits import NativeTransportLimitsConfig
 from arbiter_server.blocking import BlockingOperationPool
 from arbiter_server.http_work import HTTPWork
-from arbiter_server.main import HEALTH_ROUTE, _generate_self_signed_tls_certificate
+from arbiter_server.main import (
+    HEALTH_ROUTE,
+    _generate_self_signed_tls_certificate,
+    main,
+)
 from arbiter_server import native_http
 from arbiter_server.native_http import private_requests
 from arbiter_server.native_stream import NATIVE_ALPN, NativeTLS
@@ -499,6 +504,7 @@ def test_enrolled_client_reaches_its_server_through_passthrough(
     private_windows_test_parent,
     packaged_arbiter_client_command: ClientCommand,
     monkeypatch,
+    capsys,
 ):
     """The installed client enrolls. Its saved record then opens the connection."""
     journey = installed_journey(
@@ -541,7 +547,26 @@ def test_enrolled_client_reaches_its_server_through_passthrough(
                 "Selector": journey["selector"],
             },
         )
+        capsys.readouterr()
+        command = ["enrollment", "list", "--enrolled", "--state-dir", str(root)]
+        assert main(command) == 0
+        (listed,) = json.loads(capsys.readouterr().out)["enrollments"]
     assert len(requests) == 2 and len(set(candidates)) == 1
+    # The operator finds this client by the selector that the client printed.
+    assert listed["selector"] == journey["selector"]
+    assert (listed["agent_id"], listed["enrollment_id"], listed["denied"]) == (
+        candidates[0].agent_id,
+        candidates[0].enrollment_id,
+        False,
+    )
+    active = generations._control(root / generations.ACTIVE)
+    assert active is not None
+    with contextlib.closing(
+        sqlite3.connect(generations._database(root, active["active"]))
+    ) as db:
+        assert db.execute(
+            "SELECT server_id, access_sha256 FROM enrollments"
+        ).fetchall() == [(candidates[0].server_id, candidates[0].certificate_sha256)]
 
 
 @pytest.mark.parametrize("outer_tls", [False, True], ids=["proxy", "outer-tls"])
