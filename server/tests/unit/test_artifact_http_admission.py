@@ -49,16 +49,12 @@ def artifact_fixture(tmp_path):
     return client._app, store, descriptor.url
 
 
-@pytest.mark.parametrize(
-    "method,content", [("GET", False), ("HEAD", True), ("GET", True)]
-)
+@pytest.mark.parametrize("method", ["HEAD", "GET"])
 @pytest.mark.parametrize("valid_nonce", [True, False])
 def test_artifact_lock_contention_keeps_health_responsive(
-    tmp_path, method, content, valid_nonce
+    tmp_path, method, valid_nonce
 ):
     app, store, target = artifact_fixture(tmp_path)
-    if content:
-        target = target.replace("?", "/content?", 1)
     if not valid_nonce:
         target = target.split("?", 1)[0] + "?nonce=invalid"
     held, release, entered = threading.Event(), threading.Event(), threading.Event()
@@ -122,7 +118,6 @@ def test_slow_artifact_read_is_bounded_and_closes_after_cancellation(
     tmp_path, monkeypatch, cancel
 ):
     app, _, target = artifact_fixture(tmp_path)
-    target = target.replace("?", "/content?", 1)
     entered, release, closed = threading.Event(), threading.Event(), threading.Event()
     original = Path.open
     loop_thread = threading.get_ident()
@@ -236,7 +231,6 @@ def test_stream_backpressure_retains_capacity_and_closes_file(
     tmp_path, monkeypatch, end
 ):
     app, _, target = artifact_fixture(tmp_path)
-    target = target.replace("?", "/content?", 1)
     original = Path.open
     closed = threading.Event()
     read_sizes = []
@@ -379,19 +373,15 @@ def wire_request(port, method, path):
         connection.close()
 
 
-@pytest.mark.parametrize(
-    "method,content", [("GET", False), ("HEAD", True), ("GET", True)]
-)
+@pytest.mark.parametrize("method", ["HEAD", "GET"])
 @pytest.mark.parametrize("valid_nonce", [False, True])
 @pytest.mark.usefixtures("private_windows_test_parent")
 def test_real_socket_artifact_contention_does_not_delay_health(
-    tmp_path, monkeypatch, method, content, valid_nonce
+    tmp_path, monkeypatch, method, valid_nonce
 ):
     import http.client
 
     app, store, target = artifact_fixture(tmp_path)
-    if content:
-        target = target.replace("?", "/content?", 1)
     if not valid_nonce:
         target = target.split("?", 1)[0] + "?nonce=invalid"
     held, entered, release = threading.Event(), threading.Event(), threading.Event()
@@ -483,7 +473,6 @@ def test_streaming_send_failure_does_not_send_second_response_headers(tmp_path):
     from arbiter_server.errors import OperationError
 
     app, _, target = artifact_fixture(tmp_path)
-    target = target.replace("?", "/content?", 1)
 
     async def exercise():
         starts = []
