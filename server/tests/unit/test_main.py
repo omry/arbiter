@@ -30,7 +30,7 @@ from arbiter_server.main import (
     ENV_FILE_MODE,
     _artifact_base_url,
     _config_check_output_width,
-    _display_config_path,
+    display_config_path,
     _display_command_option,
     _display_command_prefix,
     _config_check_tree_lines,
@@ -39,7 +39,7 @@ from arbiter_server.main import (
     _run_server,
     _live_account_test_result,
     _server_tls_files,
-    _write_text_with_mode,
+    write_text_with_mode,
     build_app,
     build_server,
     compose_config,
@@ -1406,9 +1406,9 @@ def test_write_text_with_mode_replaces_from_restricted_temp(
         observed["destination_mode_before"] = destination_path.stat().st_mode & 0o777
         real_replace(source, destination)
 
-    monkeypatch.setattr("arbiter_server.main.os.replace", replace)
+    monkeypatch.setattr("arbiter_server.config_files.os.replace", replace)
 
-    _write_text_with_mode(env_file, "NEW_SECRET=value\n", ENV_FILE_MODE)
+    write_text_with_mode(env_file, "NEW_SECRET=value\n", ENV_FILE_MODE)
 
     assert observed == {
         "source_mode": 0o600,
@@ -1433,9 +1433,9 @@ def test_write_text_with_mode_rewrites_existing_file_when_temp_dir_is_blocked(
     def blocked_mkstemp(*_args: object, **_kwargs: object) -> tuple[int, str]:
         raise PermissionError("permission denied")
 
-    monkeypatch.setattr("arbiter_server.main.mkstemp", blocked_mkstemp)
+    monkeypatch.setattr("arbiter_server.config_files.mkstemp", blocked_mkstemp)
 
-    _write_text_with_mode(env_file, "NEW_SECRET=value\n", ENV_FILE_MODE)
+    write_text_with_mode(env_file, "NEW_SECRET=value\n", ENV_FILE_MODE)
 
     assert env_file.read_text(encoding="utf-8") == "NEW_SECRET=value\n"
     _assert_posix_mode(env_file, 0o600)
@@ -2029,14 +2029,14 @@ def test_cli_config_activate_reports_reploy_display_path_for_unreadable_plugins_
     policy_file.write_text("allow: true\n", encoding="utf-8")
     monkeypatch.setenv("REPLOY_CONFIG_CONTAINER_DIR", str(config_dir))
     monkeypatch.setenv("REPLOY_CONFIG_DISPLAY_DIR", "deploy/conf")
-    real_exists = Path.exists
+    real_read_bytes = Path.read_bytes
 
-    def exists(path: Path) -> bool:
+    def read_bytes(path: Path) -> bytes:
         if path == plugins_config_file:
             raise PermissionError("permission denied")
-        return real_exists(path)
+        return real_read_bytes(path)
 
-    monkeypatch.setattr(Path, "exists", exists)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
 
     assert (
         main(
@@ -3079,14 +3079,14 @@ def test_reploy_config_display_dir_handles_windows_separators(
     monkeypatch.setenv("REPLOY_CONFIG_DISPLAY_DIR", "reploy-staging/conf")
 
     assert (
-        _display_config_path(Path(r"C:\reploy\conf\arbiter-server.yaml"))
+        display_config_path(Path(r"C:\reploy\conf\arbiter-server.yaml"))
         == "reploy-staging/conf/arbiter-server.yaml"
     )
 
 
 def test_display_config_path_normalizes_relative_windows_separators() -> None:
     assert (
-        _display_config_path(PureWindowsPath("conf/arbiter-server.yaml"))
+        display_config_path(PureWindowsPath("conf/arbiter-server.yaml"))
         == "conf/arbiter-server.yaml"
     )
 
