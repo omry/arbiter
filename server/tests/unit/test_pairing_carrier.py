@@ -1238,11 +1238,12 @@ def test_native_path_variants_never_reach_the_application(
                 reply += peer.recv(4096)
         peer.sendall(request)
         reply = peer.recv(4096)
-        # The guard aborts a TLS connection right after its reply so that it never
-        # waits for the peer. macOS can drop that one reply.
+        # The guard aborts a TLS connection right after its own reply so that it
+        # never waits for the peer. macOS can drop that one reply.
         dropped = (
             sys.platform == "darwin"
             and position == "first"
+            and request_line.split(" ")[1].startswith((NATIVE_PREFIX, PAIRING_PATH))
             and isinstance(peer, ssl.SSLSocket)
             and not reply
         )
