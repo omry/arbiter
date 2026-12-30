@@ -2265,27 +2265,10 @@ def _parse_operation_arguments(body: bytearray) -> Mapping[str, Any]:
     return cast(Mapping[str, Any], args)
 
 
-def _native_artifact_metadata(
-    *,
-    artifact_id: str,
-    artifact: object,
-    nonce: str,
-) -> dict[str, object]:
-    read = cast(Any, artifact)
-    return {
-        "id": artifact_id,
-        "name": read.filename,
-        "mime_type": read.content_type,
-        "size": read.size,
-        "sha256": read.sha256,
-        "content_url": _native_artifact_content_url(artifact_id, nonce),
-    }
-
-
 def _native_artifact_content_url(artifact_id: str, nonce: str) -> str:
     encoded_id = quote(artifact_id, safe="")
     encoded_nonce = quote(nonce, safe="")
-    return f"{ARTIFACT_ROUTE_PREFIX}/{encoded_id}/content?nonce={encoded_nonce}"
+    return f"{ARTIFACT_ROUTE_PREFIX}/{encoded_id}?nonce={encoded_nonce}"
 
 
 def _attachment_content_disposition(filename: str | None) -> str:
@@ -2608,31 +2591,6 @@ def _create_native_http_app(
         except Exception as exc:
             return _native_exception_response(exc, validation_status_code=422)
 
-    async def artifact_metadata(request: Request) -> object:
-        artifact_id = request.path_params["artifact_id"]
-        nonce = request.query_params.get("nonce", "")
-        if not nonce:
-            return _native_error_response(
-                status_code=404,
-                code="artifact_not_found",
-                message="Artifact was not found.",
-            )
-        try:
-
-            def inspect_metadata() -> object:
-                artifact = artifact_store.inspect(artifact_id, nonce)
-                return _native_response(
-                    _native_artifact_metadata(
-                        artifact_id=artifact_id,
-                        artifact=artifact,
-                        nonce=nonce,
-                    )
-                )
-
-            return await operation_pool.run(inspect_metadata)
-        except Exception as exc:
-            return _native_exception_response(exc)
-
     async def artifact_content(request: Request) -> object:
         artifact_id = request.path_params["artifact_id"]
         nonce = request.query_params.get("nonce", "")
@@ -2731,11 +2689,6 @@ def _create_native_http_app(
             ),
             Route(
                 f"{ARTIFACT_ROUTE_PREFIX}/{{artifact_id}}",
-                artifact_metadata,
-                methods=["GET"],
-            ),
-            Route(
-                f"{ARTIFACT_ROUTE_PREFIX}/{{artifact_id}}/content",
                 artifact_content,
                 methods=["GET", "HEAD"],
             ),
