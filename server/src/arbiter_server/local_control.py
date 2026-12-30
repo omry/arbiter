@@ -10,6 +10,7 @@ from errno import ECONNABORTED, EMFILE, ENFILE, ENOBUFS, ENOMEM
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import sqlite3
 import stat
@@ -19,10 +20,12 @@ import time
 from typing import Any, AsyncGenerator, cast
 
 from . import authority as a
+from .live_authority import DENIAL_SECONDS, coordinator
 
 MAX_MESSAGE = 64 * 1024
 MAX_CONNECTIONS = 16
 EXCHANGE_TIMEOUT = 10
+_UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _TRANSIENT = {ECONNABORTED, EMFILE, ENFILE, ENOBUFS, ENOMEM}
 EnrollmentDispatch = Callable[[str, dict[str, object]], dict[str, object]]
 
@@ -207,6 +210,7 @@ class AuthorityControl:
         self.root = a._root(root, create=False)
         self.work: asyncio.Task[dict[str, Any]] | None = None
         self.enrollment_control = enrollment_control
+        self.live = coordinator(self.root)
 
     def dispatch(self, value: dict[str, Any]) -> dict[str, Any]:
         action = value.get("action")
@@ -254,22 +258,33 @@ class AuthorityControl:
                 or type(value["reuse"]) is not bool
             ):
                 raise a.AuthorityError("invalid local setup arguments")
-            record = a._initialize_locked(
-                self.root, Path(value["recovery_file"]), value["reuse"]
-            )
+            with self.live.writer():
+                record = a._initialize_locked(
+                    self.root, Path(value["recovery_file"]), value["reuse"]
+                )
         elif action == "status":
             record = a._running_record(self.root)
         else:
             raise a.AuthorityError("unsupported local control action")
         return record.to_dict() if record else {"initialized": False}
 
+    @property
+    def busy(self) -> bool:
+        return self.work is not None and not self.work.done()
+
     async def response(self, value: dict[str, Any]) -> dict[str, object]:
-        if self.work is not None and not self.work.done():
+        if value.get("action") == "enrollment" and value.get("command") == "deny":
+            try:
+                self.work = await self._denial(value)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+        elif self.busy or self.live.denial_waits:
             return {
                 "ok": False,
                 "error": "local authority work is busy; try again later",
             }
-        self.work = asyncio.create_task(asyncio.to_thread(self.dispatch, value))
+        else:
+            self.work = asyncio.create_task(asyncio.to_thread(self.dispatch, value))
         self.work.add_done_callback(
             lambda done: done.exception() if not done.cancelled() else None
         )
@@ -277,6 +292,32 @@ class AuthorityControl:
             return {"ok": True, "result": await asyncio.shield(self.work)}
         except (OSError, ValueError, sqlite3.Error) as exc:
             return {"ok": False, "error": str(exc)}
+
+    async def _denial(self, value: dict[str, Any]) -> asyncio.Task[dict[str, Any]]:
+        """Wait only for work that already runs, then start before anything new."""
+        arguments = value.get("arguments")
+        if (
+            set(value) != {"root", "action", "command", "arguments"}
+            or value["root"] != str(self.root)
+            or not isinstance(arguments, dict)
+            or set(arguments) != {"enrollment_id"}
+        ):
+            raise a.AuthorityError("invalid enrollment control request")
+        enrollment = arguments["enrollment_id"]
+        if not isinstance(enrollment, str) or not _UUID.fullmatch(enrollment):
+            raise a.AuthorityError(
+                "give the exact enrollment ID from enrollment list --enrolled"
+            )
+        deadline = time.monotonic() + DENIAL_SECONDS
+        with self.live.denial_place():
+            while self.busy or not self.live.reserve_denial():
+                if time.monotonic() >= deadline:
+                    raise a.AuthorityBusy(
+                        "authority work is busy; access was not changed"
+                    )
+                await asyncio.sleep(0.01)
+            # No await between the reservation and its owner.
+            return asyncio.create_task(self.live.deny(self.root, enrollment, deadline))
 
     async def finish_work(self) -> bool:
         cancelled = False

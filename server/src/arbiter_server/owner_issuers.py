@@ -1,11 +1,12 @@
 """Exact public issuer trust and the authority's unique agent bindings."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 import base64
 import hashlib
 from pathlib import Path
 import sqlite3
+from typing import ContextManager
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
@@ -179,15 +180,26 @@ def control(
     assert active is not None
     path = _database(root, active["active"])
     writes = command in {"register", "remove"}
+    reservation: ContextManager[None] = nullcontext()
+    if running and writes:
+        from .live_authority import coordinator
+
+        reservation = coordinator(root).writer()
     with (
-        closing(
-            sqlite3.connect(
-                path.as_uri() + "?mode=rw", uri=True, timeout=0, isolation_level=None
+        reservation,
+        (
+            closing(
+                sqlite3.connect(
+                    path.as_uri() + "?mode=rw",
+                    uri=True,
+                    timeout=a.READ_TIMEOUT,
+                    isolation_level=None,
+                )
             )
-        )
-        if writes
-        else a._reader(path)
-    ) as db:
+            if writes
+            else a._reader(path)
+        ) as db,
+    ):
         if writes:
             db.execute("PRAGMA synchronous=FULL")
         db.execute("BEGIN IMMEDIATE" if writes else "BEGIN")

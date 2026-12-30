@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -26,7 +27,7 @@ import pytest
 from starlette.applications import Starlette
 from wsproto import ConnectionType, WSConnection, events
 
-from arbiter_server import authority, generations, local_control
+from arbiter_server import authority, enrollment_receipt, generations, local_control
 from arbiter_server.control_tls import ALPN as CONTROL_ALPN
 from arbiter_server.credentials import AccessCandidate, is_accepted
 from arbiter_server.limits import NativeTransportLimitsConfig
@@ -567,6 +568,54 @@ def test_enrolled_client_reaches_its_server_through_passthrough(
         assert db.execute(
             "SELECT server_id, access_sha256 FROM enrollments"
         ).fetchall() == [(candidates[0].server_id, candidates[0].certificate_sha256)]
+
+    # The same client fetches its receipt again and again, over real connections.
+    # Denied by its listed ID, it gets none any more.
+    retrieved = []
+    original = enrollment_receipt.retrieve
+
+    def retrieve(*args):
+        retrieved.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(enrollment_receipt, "retrieve", retrieve)
+    app = cast(Starlette, _client(tmp_path)._app)
+    with (
+        live_server(
+            app,
+            http=app.state.native_http_protocol,
+            ws=app.state.native_websocket_protocol,
+            ssl_certfile=str(cert),
+            ssl_keyfile=str(key),
+        ) as port,
+        fragmented_passthrough(port) as (outer, _),
+        ThreadPoolExecutor(1) as pool,
+    ):
+        client = pool.submit(
+            run_http_peer,
+            tmp_path,
+            {
+                "URL": f"https://127.0.0.1:{outer}",
+                "Mode": "receipts-until-denied",
+                "Directory": str(journey["directory"]),
+                "Selector": journey["selector"],
+            },
+        )
+        while len(retrieved) < 3 and not client.done():
+            time.sleep(0.01)
+        capsys.readouterr()
+        deny = ["enrollment", "deny", "--state-dir", str(root)]
+        assert main([*deny, "--enrollment-id", str(uuid4())]) == 1
+        assert "no client has this enrollment ID" in capsys.readouterr().err
+        assert main([*deny, "--enrollment-id", listed["enrollment_id"]]) == 0
+        reply = json.loads(capsys.readouterr().out)
+        assert reply["selector"] == journey["selector"] and reply["changed"] is True
+        assert "permanent" in reply["notice"] and "existing API" in reply["notice"]
+        assert main(command) == 0
+        assert json.loads(capsys.readouterr().out)["enrollments"] == [
+            {**listed, "denied": True}
+        ]
+        client.result()
 
 
 @pytest.mark.parametrize("outer_tls", [False, True], ids=["proxy", "outer-tls"])
