@@ -10,7 +10,7 @@ components into a validated environment image.
 ## Request overlay
 
 The blueprint declares the base `arbiter-server` requirement and optional
-`arbiter-suite`, `imap`, `smtp`, and `whatsapp` package contributions. A staging
+`arbiter-suite`, `imap`, `smtp`, `whatsapp`, and `tui` package contributions. A staging
 deployment's request overlay records which options and direct package additions
 the operator selected; it does not store a hand-maintained requirements file or
 wheelhouse.

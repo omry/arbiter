@@ -35,6 +35,11 @@ environment:
           packages:
             python:
               requirements: [arbiter-whatsapp]
+        tui:
+          description: Add the text interface for server setup.
+          packages:
+            python:
+              requirements: ["arbiter-server[tui]"]
       executables:
         server:
           source: python
@@ -180,6 +185,19 @@ environment:
       native_command: true
       deployed_command: true
       argv: [env, check]
+      mounts:
+        deployment:
+          writable: false
+        data:
+          writable: false
+    tui:
+      executable: application.server
+      trigger: [tui]
+      native_command: true
+      deployed_command: true
+      argv: [tui]
+      order: [binary, prefix, command, forwarded]
+      # The text interface is view-only for now.
       mounts:
         deployment:
           writable: false

@@ -36,6 +36,7 @@ from hydra.errors import CompactHydraException
 from omegaconf import DictConfig, ListConfig, OmegaConf
 from omegaconf.errors import InterpolationResolutionError
 
+from .account_listing import AccountListing, list_accounts
 from .app import ArbiterApp
 from .artifacts import (
     ArtifactConsumed,
@@ -98,6 +99,7 @@ CLI_COMMANDS = {
     "env",
     "version",
     "authority",
+    "tui",
 }
 BOOTSTRAP_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -3865,39 +3867,33 @@ def _plugins_config_file_path(config_dir: Path) -> Path:
     return config_dir / "plugins.yaml"
 
 
+def _read_defaults_config_lines(config_file: Path, *, config_label: str) -> list[str]:
+    if not _display_path_exists(config_file, label="config file"):
+        raise ValueError(
+            f"{config_label} not found: "
+            f"{_display_config_path(config_file)}; run bootstrap --server first"
+        )
+    lines = _read_display_path_text(config_file, label="config file").splitlines(
+        keepends=True
+    )
+    if "defaults:\n" not in lines:
+        raise ValueError(
+            f"{config_label} does not contain a defaults list: "
+            f"{_display_config_path(config_file)}"
+        )
+    return lines
+
+
 def _load_defaults_config_lines(
     config_file: Path,
     *,
     config_label: str,
 ) -> list[str] | None:
     try:
-        config_exists = _display_path_exists(config_file, label="config file")
+        return _read_defaults_config_lines(config_file, config_label=config_label)
     except ValueError as exc:
         print_cli_error(str(exc), area="config")
         return None
-    if not config_exists:
-        print_cli_error(
-            f"{config_label} not found: "
-            f"{_display_config_path(config_file)}; run bootstrap --server first",
-            area="config",
-        )
-        return None
-    try:
-        lines = _read_display_path_text(
-            config_file,
-            label="config file",
-        ).splitlines(keepends=True)
-    except ValueError as exc:
-        print_cli_error(str(exc), area="config")
-        return None
-    if "defaults:\n" not in lines:
-        print_cli_error(
-            f"{config_label} does not contain a defaults list: "
-            f"{_display_config_path(config_file)}",
-            area="config",
-        )
-        return None
-    return lines
 
 
 def _load_main_config_lines(config_file: Path) -> list[str] | None:
@@ -4329,19 +4325,19 @@ def _run_config_activation_summary(*, config_dir: str, config_name: str) -> int:
 
     installed_plugins = service_plugin_names()
     active_plugins_by_account: dict[str, list[str]] = {}
-    for item in _active_group_items(lines, _config_group_for_kind("account")):
-        plugin, separator, account = item.partition("/")
-        if separator and plugin and account:
-            active_plugins_by_account.setdefault(account, []).append(plugin)
-
     configured_plugins_by_account: dict[str, list[str]] = {}
-    for plugin in installed_plugins:
-        account_dir = config_dir_path / "arbiter" / "account" / plugin
-        if not account_dir.is_dir():
-            continue
-        for account_file in sorted(account_dir.glob("*.yaml")):
-            configured_plugins_by_account.setdefault(account_file.stem, []).append(
-                plugin
+    for listing in list_accounts(
+        config_dir_path,
+        active_items=_active_group_items(lines, _config_group_for_kind("account")),
+        installed_plugins=installed_plugins,
+    ):
+        if listing.active:
+            active_plugins_by_account.setdefault(listing.name, []).append(
+                listing.plugin
+            )
+        if listing.configured:
+            configured_plugins_by_account.setdefault(listing.name, []).append(
+                listing.plugin
             )
 
     command_prefix = _display_command_prefix(config_dir=config_dir_path)
@@ -4430,6 +4426,47 @@ def _run_config_activation_summary(*, config_dir: str, config_name: str) -> int:
                     f"{plugin_option} {account_option}"
                 )
     return 0
+
+
+def _run_tui(*, config_dir: str) -> int:
+    from .tui import tui_available
+
+    if not tui_available():
+        print_cli_error(
+            "the text interface is not installed",
+            area="tui",
+            details=(
+                'Python: pip install "arbiter-server[tui]"',
+                "Reploy: reploy bundle add application/tui, then reploy build",
+            ),
+        )
+        return 1
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print_cli_error("the text interface needs an interactive terminal", area="tui")
+        return 1
+    config_dir_path = Path(config_dir).expanduser()
+
+    def load_accounts() -> list[AccountListing]:
+        lines = _read_defaults_config_lines(
+            _plugins_config_file_path(config_dir_path),
+            config_label="plugins config",
+        )
+        return list_accounts(
+            config_dir_path,
+            active_items=_active_group_items(lines, _config_group_for_kind("account")),
+            installed_plugins=service_plugin_names(),
+        )
+
+    try:
+        load_accounts()
+    except (OSError, ValueError) as exc:
+        print_cli_error(str(exc), area="config")
+        return 1
+    from .tui.app import run_setup_app
+
+    return run_setup_app(
+        location=_display_config_path(config_dir_path), load_accounts=load_accounts
+    )
 
 
 def _run_config_account_activation(
@@ -5205,6 +5242,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help_text="Hydra-style config overrides applied before bootstrapping env",
     )
 
+    subcommands.add_parser(
+        "tui",
+        help="view configured accounts in a text interface",
+        description=(
+            "View configured accounts in a text interface. This version does not "
+            'change any file. It needs the optional "tui" extra.'
+        ),
+    )
+
     version_command = subcommands.add_parser(
         "version",
         help="print Arbiter server and plugin versions",
@@ -5327,6 +5373,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             config_name=namespace.config_name,
             overrides=namespace.overrides,
         )
+    if namespace.command == "tui":
+        return _run_tui(config_dir=namespace.config_dir)
     if namespace.command == "version":
         _print_runtime_version_info(as_json=namespace.json)
         return 0
