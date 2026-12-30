@@ -15,6 +15,7 @@ from dataclasses import asdict
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -22,8 +23,17 @@ from typing import Any
 from omegaconf import DictConfig, ListConfig, OmegaConf
 from omegaconf.errors import OmegaConfBaseException
 
-from .config_draft import Account, ConfigDraft, LiveResult, Problem
+from .config_draft import (
+    MIN_HIDDEN_LENGTH,
+    Account,
+    ConfigDraft,
+    LiveResult,
+    Problem,
+    file_fields,
+    is_reference,
+)
 from .config_files import (
+    ENV_REFERENCE_PATTERN,
     configured_env_file,
     env_text_values,
     parse_env_value,
@@ -38,18 +48,16 @@ from .main import (
     scope_config_check,
 )
 from .services import ConfigCheckIssue
-
-# A shorter value is not a useful secret, and hiding it would garble messages.
-_MIN_HIDDEN_LENGTH = 4
+from .yaml_edit import parse_yaml, yaml_leaves
 
 
 class _Redactor:
-    """Hide every env file value. Nothing here knows which ones are secret."""
+    """Hide secrets in messages."""
 
     def __init__(self, values: Sequence[str]) -> None:
         texts = {text for value in values for text in (value, repr(value)[1:-1])}
         self._texts = sorted(
-            (text for text in texts if len(text) >= _MIN_HIDDEN_LENGTH),
+            (text for text in texts if len(text) >= MIN_HIDDEN_LENGTH),
             key=len,
             reverse=True,
         )
@@ -74,7 +82,6 @@ def run_check(request: Mapping[str, Any]) -> dict[str, object]:
     )
     if saved_env_file is not None:
         saved_env = _parsed(read_env_file_values(saved_env_file, missing_ok=True))
-    redact = _Redactor([*new_env.values(), *saved_env.values()])
     accounts = _accounts(request["edited_accounts"])
     policies = _accounts(request["edited_policies"])
 
@@ -86,6 +93,12 @@ def run_check(request: Mapping[str, Any]) -> dict[str, object]:
             path = candidate / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
+        redact = _Redactor(
+            [
+                *_secret_values(candidate, new_env),
+                *_secret_values(original, saved_env),
+            ]
+        )
         with _environment(new_env):
             check = _Check(request, candidate, config_dir, env_file, redact)
             check.run(accounts, policies)
@@ -213,6 +226,7 @@ class _Check:
                 plugin=plugin,
                 account=issue.account,
                 policy=issue.policy,
+                setting=issue.setting,
             )
 
         self.problems.extend(problem(issue) for issue in component.errors)
@@ -336,6 +350,39 @@ def _live_test(cfg: DictConfig, target: Account, redact: _Redactor) -> LiveResul
                     plugin, account, result.status, redact(result.message)
                 )
     return LiveResult(plugin, account, "warn", "this plugin has no live test")
+
+
+def _secret_values(config_dir: Path, env: Mapping[str, str]) -> list[str]:
+    """Collect the values to hide.
+
+    An env file value can be shown only if every use of it is a setting that
+    the plugin describes and does not mark as secret.
+    """
+    public: set[str] = set()
+    private: set[str] = set()
+    literals: list[str] = []
+    for path in config_dir.rglob("*.yaml"):
+        text = path.read_text(encoding="utf-8")
+        used = {match["name"] for match in ENV_REFERENCE_PATTERN.finditer(text)}
+        try:
+            root = file_fields(config_dir, path)
+            values = parse_yaml(text)
+        except Exception:
+            private |= used  # The check reports a broken file or plugin itself.
+            continue
+        for keys, value in yaml_leaves(values):
+            field = root.find(keys) if root is not None else None
+            names = {match["name"] for match in ENV_REFERENCE_PATTERN.finditer(value)}
+            if field is not None and field.help and not field.secret:
+                public |= names
+                continue
+            private |= names
+            if field is not None and field.secret and not is_reference(value):
+                literals.append(value)
+                # A reference can have a literal default: ${oc.env:NAME,default}
+                literals.extend(re.findall(r",([^{}]*)\}", value))
+    shown = public - private
+    return literals + [value for name, value in env.items() if name not in shown]
 
 
 def _accounts(items: Sequence[Sequence[str]]) -> list[Account]:

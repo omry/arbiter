@@ -395,6 +395,33 @@ def test_invalid_config_is_safe_and_unavailable(accounts, policies):
     assert "synthetic" not in str(error.value)
 
 
+def test_config_errors_name_every_wrong_setting_and_no_value():
+    with pytest.raises(ConfigCheckError) as error:
+        validate_config(
+            {
+                "a": {"credential": "synthetic", "history_days": "synthetic"},
+                "b": {"credential": "whatsapp/x", "policy": "synthetic"},
+                "c": {"credential": "whatsapp/x", "synthetic": 1},
+            },
+            {"default": {"typing": "synthetic", "updates": 1}},
+        )
+    issues = error.value.issues
+    assert "synthetic" not in repr(issues)
+    assert {(item.account, item.policy, item.setting) for item in issues} == {
+        ("a", None, "credential"),
+        ("a", None, "history_days"),
+        ("b", None, "policy"),
+        ("c", None, None),
+        ("c", None, "credential"),
+        (None, "default", "typing"),
+        (None, "default", "updates"),
+    }
+    with pytest.raises(ConfigCheckError, match="whole number from 1 to 3650"):
+        validate_config(
+            {"a": {"credential": "whatsapp/x", "history_days": 0}}, {"default": {}}
+        )
+
+
 def test_unimplemented_operations_reject_without_storage_or_provider_effect(tmp_path):
     clock = Clock()
     provider = Provider(clock, [])

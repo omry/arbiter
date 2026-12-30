@@ -56,21 +56,34 @@ class IMAPOperationDecision(str, Enum):
 
 @dataclass
 class IMAPFolderConfig:
-    description: str = ""
-    kind: IMAPFolderKind | None = None
+    description: str = field(
+        default="", metadata={"help": "Summary that agents see in the folder list."}
+    )
+    kind: IMAPFolderKind | None = field(
+        default=None, metadata={"help": "Special purpose of the folder, if any."}
+    )
 
 
 @dataclass
 class IMAPUpstreamServerLimitsConfig:
-    max_response_bytes: int = 64 * 1024 * 1024
+    max_response_bytes: int = field(
+        default=64 * 1024 * 1024,
+        metadata={"help": "Largest response to accept from the mail server."},
+    )
 
 
 @dataclass
 class IMAPLimitsConfig:
-    max_message_bytes: int = 50 * 1024 * 1024
-    max_preview_bytes: int = 16 * 1024
+    max_message_bytes: int = field(
+        default=50 * 1024 * 1024,
+        metadata={"help": "Largest message that agents can read."},
+    )
+    max_preview_bytes: int = field(
+        default=16 * 1024, metadata={"help": "Largest message preview."}
+    )
     upstream_server: IMAPUpstreamServerLimitsConfig = field(
-        default_factory=IMAPUpstreamServerLimitsConfig
+        default_factory=IMAPUpstreamServerLimitsConfig,
+        metadata={"help": "Limits for the connection to the mail server."},
     )
 
 
@@ -88,29 +101,83 @@ def validate_imap_limits(limits: IMAPLimitsConfig) -> None:
 
 @dataclass
 class IMAPConfig(Policy):
-    policy: str = "bot"
-    description: str = ""
-    guidance: str = ""
-    host: str = "localhost"
-    port: int = 993
-    username: str = ""
-    password: str = ""
-    tls: MailTlsMode = MailTlsMode.implicit
-    verify_peer: bool = True
-    timeout_seconds: float = 30.0
-    limits: IMAPLimitsConfig = field(default_factory=IMAPLimitsConfig)
-    quarantine_undo_seconds: int = 120
-    default_folder: str | None = None
-    folders: dict[str, IMAPFolderConfig] = field(default_factory=dict)
+    policy: str = field(
+        default="bot",
+        metadata={"help": "Policy that limits what agents can do with this account."},
+    )
+    description: str = field(
+        default="", metadata={"help": "Summary that agents see in the account list."}
+    )
+    guidance: str = field(
+        default="", metadata={"help": "Instructions for agents that use this account."}
+    )
+    host: str = field(
+        default="localhost", metadata={"help": "Name or address of the mail server."}
+    )
+    port: int = field(
+        default=993,
+        metadata={"help": "Usually 993 with implicit and 143 with starttls."},
+    )
+    username: str = field(
+        default="", metadata={"help": "Login name on the mail server."}
+    )
+    password: str = field(
+        default="",
+        metadata={"help": "Login password on the mail server.", "secret": True},
+    )
+    tls: MailTlsMode = field(
+        default=MailTlsMode.implicit,
+        metadata={
+            "help": "How the connection is encrypted. none sends the password in clear text."
+        },
+    )
+    verify_peer: bool = field(
+        default=True,
+        metadata={"help": "Refuse a mail server whose certificate is not valid."},
+    )
+    timeout_seconds: float = field(
+        default=30.0, metadata={"help": "Seconds to wait for the mail server."}
+    )
+    limits: IMAPLimitsConfig = field(
+        default_factory=IMAPLimitsConfig, metadata={"help": "Largest sizes to accept."}
+    )
+    quarantine_undo_seconds: int = field(
+        default=120,
+        metadata={
+            "help": "Seconds during which an agent can undo a move to quarantine."
+        },
+    )
+    default_folder: str | None = field(
+        default=None,
+        metadata={"help": "Folder to use when an agent does not name one."},
+    )
+    folders: dict[str, IMAPFolderConfig] = field(
+        default_factory=dict,
+        metadata={"help": "Descriptions and special purposes of folders."},
+    )
 
 
 @dataclass
 class IMAPSystemFlagsPolicyConfig:
-    SEEN: IMAPFlagMode = cast(IMAPFlagMode, MISSING)
-    FLAGGED: IMAPFlagMode = cast(IMAPFlagMode, MISSING)
-    ANSWERED: IMAPFlagMode = cast(IMAPFlagMode, MISSING)
-    DELETED: IMAPFlagMode = cast(IMAPFlagMode, MISSING)
-    DRAFT: IMAPFlagMode = cast(IMAPFlagMode, MISSING)
+    SEEN: IMAPFlagMode = field(
+        default=cast(IMAPFlagMode, MISSING), metadata={"help": "The message was read."}
+    )
+    FLAGGED: IMAPFlagMode = field(
+        default=cast(IMAPFlagMode, MISSING),
+        metadata={"help": "The message is starred."},
+    )
+    ANSWERED: IMAPFlagMode = field(
+        default=cast(IMAPFlagMode, MISSING),
+        metadata={"help": "The message was answered."},
+    )
+    DELETED: IMAPFlagMode = field(
+        default=cast(IMAPFlagMode, MISSING),
+        metadata={"help": "The message is marked for deletion."},
+    )
+    DRAFT: IMAPFlagMode = field(
+        default=cast(IMAPFlagMode, MISSING),
+        metadata={"help": "The message is a draft."},
+    )
 
 
 def default_imap_system_flags_policy() -> IMAPSystemFlagsPolicyConfig:
@@ -125,94 +192,214 @@ def default_imap_system_flags_policy() -> IMAPSystemFlagsPolicyConfig:
 
 @dataclass
 class IMAPFolderAccessRuleConfig:
-    allow_exact: str | None = None
-    deny_exact: str | None = None
-    allow_glob: str | None = None
-    deny_glob: str | None = None
-    allow_regex: str | None = None
-    deny_regex: str | None = None
-    allow_kind: IMAPFolderKind | None = None
-    deny_kind: IMAPFolderKind | None = None
+    allow_exact: str | None = field(
+        default=None, metadata={"help": "Allow the folder with this name."}
+    )
+    deny_exact: str | None = field(
+        default=None, metadata={"help": "Deny the folder with this name."}
+    )
+    allow_glob: str | None = field(
+        default=None,
+        metadata={"help": "Allow folders that match this pattern, such as Work/*."},
+    )
+    deny_glob: str | None = field(
+        default=None,
+        metadata={"help": "Deny folders that match this pattern, such as Private/*."},
+    )
+    allow_regex: str | None = field(
+        default=None,
+        metadata={"help": "Allow folders that match this regular expression."},
+    )
+    deny_regex: str | None = field(
+        default=None,
+        metadata={"help": "Deny folders that match this regular expression."},
+    )
+    allow_kind: IMAPFolderKind | None = field(
+        default=None, metadata={"help": "Allow folders with this purpose."}
+    )
+    deny_kind: IMAPFolderKind | None = field(
+        default=None, metadata={"help": "Deny folders with this purpose."}
+    )
 
 
 @dataclass
 class IMAPFolderNameRuleConfig:
-    allow_exact: str | None = None
-    allow_regex: str | None = None
+    allow_exact: str | None = field(
+        default=None, metadata={"help": "Allow this folder name."}
+    )
+    allow_regex: str | None = field(
+        default=None,
+        metadata={"help": "Allow folder names that match this regular expression."},
+    )
 
 
 @dataclass
 class IMAPFolderRenameRuleConfig:
-    source: IMAPFolderNameRuleConfig = field(default_factory=IMAPFolderNameRuleConfig)
+    source: IMAPFolderNameRuleConfig = field(
+        default_factory=IMAPFolderNameRuleConfig,
+        metadata={"help": "Folders that agents can rename."},
+    )
     destination: IMAPFolderNameRuleConfig = field(
-        default_factory=IMAPFolderNameRuleConfig
+        default_factory=IMAPFolderNameRuleConfig,
+        metadata={"help": "New names that agents can use."},
     )
 
 
 @dataclass
 class IMAPFolderAccessConfig:
-    rules: list[IMAPFolderAccessRuleConfig] = field(default_factory=list)
+    rules: list[IMAPFolderAccessRuleConfig] = field(
+        default_factory=list,
+        metadata={"help": "Rules in order. They decide which folders agents can see."},
+    )
 
 
 @dataclass
 class IMAPMovePolicyConfig:
-    allowed: bool = False
-    to_exact: Any = None
-    to_glob: Any = None
-    to_regex: Any = None
-    to_kind: Any = None
+    allowed: bool = field(
+        default=False, metadata={"help": "Whether agents can move messages."}
+    )
+    to_exact: Any = field(
+        default=None, metadata={"help": "Allowed destination folder names."}
+    )
+    to_glob: Any = field(
+        default=None, metadata={"help": "Patterns for allowed destination folders."}
+    )
+    to_regex: Any = field(
+        default=None,
+        metadata={"help": "Regular expressions for allowed destination folders."},
+    )
+    to_kind: Any = field(
+        default=None, metadata={"help": "Purposes of allowed destination folders."}
+    )
 
 
 @dataclass
 class IMAPFolderOperationPolicyConfig:
-    read: IMAPOperationDecision | None = None
-    search: IMAPOperationDecision | None = None
-    move: Any = None
-    archive: IMAPOperationDecision | None = None
-    unarchive: IMAPOperationDecision | None = None
-    undelete: IMAPOperationDecision | None = None
-    quarantine: IMAPOperationDecision | None = None
-    mark_read: IMAPOperationDecision | None = None
-    delete: IMAPOperationDecision | None = None
-    update_draft: IMAPOperationDecision | None = None
-    delete_draft: IMAPOperationDecision | None = None
-    folder_append: IMAPOperationDecision | None = None
-    system_flags: IMAPSystemFlagsPolicyConfig | None = None
-    user_flags: dict[str, IMAPFlagMode] | None = None
+    read: IMAPOperationDecision | None = field(
+        default=None, metadata={"help": "Read messages."}
+    )
+    search: IMAPOperationDecision | None = field(
+        default=None, metadata={"help": "List and search messages."}
+    )
+    move: Any = field(
+        default=None, metadata={"help": "Move messages to other folders."}
+    )
+    archive: IMAPOperationDecision | None = field(
+        default=None, metadata={"help": "Archive messages."}
+    )
+    unarchive: IMAPOperationDecision | None = field(
+        default=None, metadata={"help": "Move messages back from the archive."}
+    )
+    undelete: IMAPOperationDecision | None = field(
+        default=None, metadata={"help": "Restore deleted messages."}
+    )
+    quarantine: IMAPOperationDecision | None = field(
+        default=None, metadata={"help": "Move suspicious messages to quarantine."}
+    )
+    mark_read: IMAPOperationDecision | None = field(
+        default=None, metadata={"help": "Mark messages as read or unread."}
+    )
+    delete: IMAPOperationDecision | None = field(
+        default=None, metadata={"help": "Delete messages."}
+    )
+    update_draft: IMAPOperationDecision | None = field(
+        default=None, metadata={"help": "Change drafts that Arbiter saved."}
+    )
+    delete_draft: IMAPOperationDecision | None = field(
+        default=None, metadata={"help": "Delete drafts that Arbiter saved."}
+    )
+    folder_append: IMAPOperationDecision | None = field(
+        default=None, metadata={"help": "Add messages to a folder."}
+    )
+    system_flags: IMAPSystemFlagsPolicyConfig | None = field(
+        default=None, metadata={"help": "Access to the standard message flags."}
+    )
+    user_flags: dict[str, IMAPFlagMode] | None = field(
+        default=None, metadata={"help": "Access to other message flags, by name."}
+    )
 
 
 @dataclass
 class IMAPFolderPolicyDefaultsConfig:
-    read: IMAPOperationDecision = IMAPOperationDecision.allow
-    search: IMAPOperationDecision = IMAPOperationDecision.allow
-    move: Any = False
-    archive: IMAPOperationDecision = IMAPOperationDecision.deny
-    unarchive: IMAPOperationDecision = IMAPOperationDecision.deny
-    undelete: IMAPOperationDecision = IMAPOperationDecision.deny
-    quarantine: IMAPOperationDecision = IMAPOperationDecision.deny
-    mark_read: IMAPOperationDecision = IMAPOperationDecision.deny
-    delete: IMAPOperationDecision = IMAPOperationDecision.deny
-    update_draft: IMAPOperationDecision = IMAPOperationDecision.deny
-    delete_draft: IMAPOperationDecision = IMAPOperationDecision.deny
-    folder_append: IMAPOperationDecision = IMAPOperationDecision.deny
-    system_flags: IMAPSystemFlagsPolicyConfig = field(
-        default_factory=default_imap_system_flags_policy
+    read: IMAPOperationDecision = field(
+        default=IMAPOperationDecision.allow, metadata={"help": "Read messages."}
     )
-    user_flags: dict[str, IMAPFlagMode] = field(default_factory=dict)
+    search: IMAPOperationDecision = field(
+        default=IMAPOperationDecision.allow,
+        metadata={"help": "List and search messages."},
+    )
+    move: Any = field(
+        default=False, metadata={"help": "Move messages to other folders."}
+    )
+    archive: IMAPOperationDecision = field(
+        default=IMAPOperationDecision.deny, metadata={"help": "Archive messages."}
+    )
+    unarchive: IMAPOperationDecision = field(
+        default=IMAPOperationDecision.deny,
+        metadata={"help": "Move messages back from the archive."},
+    )
+    undelete: IMAPOperationDecision = field(
+        default=IMAPOperationDecision.deny,
+        metadata={"help": "Restore deleted messages."},
+    )
+    quarantine: IMAPOperationDecision = field(
+        default=IMAPOperationDecision.deny,
+        metadata={"help": "Move suspicious messages to quarantine."},
+    )
+    mark_read: IMAPOperationDecision = field(
+        default=IMAPOperationDecision.deny,
+        metadata={"help": "Mark messages as read or unread."},
+    )
+    delete: IMAPOperationDecision = field(
+        default=IMAPOperationDecision.deny, metadata={"help": "Delete messages."}
+    )
+    update_draft: IMAPOperationDecision = field(
+        default=IMAPOperationDecision.deny,
+        metadata={"help": "Change drafts that Arbiter saved."},
+    )
+    delete_draft: IMAPOperationDecision = field(
+        default=IMAPOperationDecision.deny,
+        metadata={"help": "Delete drafts that Arbiter saved."},
+    )
+    folder_append: IMAPOperationDecision = field(
+        default=IMAPOperationDecision.deny,
+        metadata={"help": "Add messages to a folder."},
+    )
+    system_flags: IMAPSystemFlagsPolicyConfig = field(
+        default_factory=default_imap_system_flags_policy,
+        metadata={"help": "Access to the standard message flags."},
+    )
+    user_flags: dict[str, IMAPFlagMode] = field(
+        default_factory=dict,
+        metadata={"help": "Access to other message flags, by name."},
+    )
 
 
 @dataclass
 class IMAPAccessPolicyConfig(Policy):
     folder_access: IMAPFolderAccessConfig = field(
-        default_factory=IMAPFolderAccessConfig
+        default_factory=IMAPFolderAccessConfig,
+        metadata={"help": "Which folders agents can see."},
     )
     operation_defaults: IMAPFolderPolicyDefaultsConfig = field(
-        default_factory=IMAPFolderPolicyDefaultsConfig
+        default_factory=IMAPFolderPolicyDefaultsConfig,
+        metadata={
+            "help": "What agents can do in every folder, unless the folder has a different rule."
+        },
     )
-    folders: dict[str, IMAPFolderOperationPolicyConfig] = field(default_factory=dict)
-    create_folders: list[IMAPFolderNameRuleConfig] = field(default_factory=list)
-    rename_folders: list[IMAPFolderRenameRuleConfig] = field(default_factory=list)
-    delete_folders: list[IMAPFolderNameRuleConfig] = field(default_factory=list)
+    folders: dict[str, IMAPFolderOperationPolicyConfig] = field(
+        default_factory=dict, metadata={"help": "Different rules for single folders."}
+    )
+    create_folders: list[IMAPFolderNameRuleConfig] = field(
+        default_factory=list, metadata={"help": "Folder names that agents can create."}
+    )
+    rename_folders: list[IMAPFolderRenameRuleConfig] = field(
+        default_factory=list,
+        metadata={"help": "Folders that agents can rename, and the new names."},
+    )
+    delete_folders: list[IMAPFolderNameRuleConfig] = field(
+        default_factory=list, metadata={"help": "Folders that agents can delete."}
+    )
 
 
 USER_FLAG_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")

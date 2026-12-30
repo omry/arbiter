@@ -13,6 +13,7 @@ import difflib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from typing import Literal, cast
 from omegaconf import DictConfig, OmegaConf
 from omegaconf.errors import OmegaConfBaseException
 
+from .config_fields import ConfigField, installed_config_fields
 from .config_files import (
     CONFIG_FILE_MODE,
     ENV_FILE_MODE,
@@ -47,11 +49,21 @@ from .config_files import (
     write_bytes_with_mode,
     write_text_with_mode,
 )
-from .yaml_edit import YamlValue, parse_yaml, set_yaml_value, unset_yaml_value
+from .yaml_edit import (
+    YamlValue,
+    parse_yaml,
+    set_yaml_value,
+    unset_yaml_value,
+    yaml_leaves,
+)
 
 STATIC_CHECK_TIMEOUT_SECONDS = 60.0
 LIVE_TEST_TIMEOUT_SECONDS = 300.0
+# A shorter value is not a useful secret, and hiding it would garble messages.
+MIN_HIDDEN_LENGTH = 4
 Account = tuple[str, str]
+_ENV_ONLY = re.compile(r"\$\{oc\.env:(?P<name>[^,{}\s]+)\}")
+_REFERENCE_ONLY = re.compile(r"\$\{[^,{}]+\}")
 
 
 @dataclass(frozen=True)
@@ -61,6 +73,8 @@ class FileChange:
     lines: tuple[str, ...] = ()
     # The env file shows only which variables change, never a value.
     env_names: tuple[str, ...] = ()
+    # The change cannot be shown, because it is not clear which part is secret.
+    hidden: bool = False
 
 
 @dataclass(frozen=True)
@@ -202,6 +216,41 @@ class ConfigDraft:
         content.text = set_env_text_value(
             content.text or "", name, value, env_file=env_file
         )
+
+    def secret_state(self, plugin: str, account: str, keys: Sequence[str]) -> str:
+        """Return "set", "not set", or "in the config file" for a literal value."""
+        value = get_value(
+            parse_yaml(self.text(self.account_file(plugin, account))), keys
+        )
+        reference = _ENV_ONLY.fullmatch(value) if isinstance(value, str) else None
+        if reference is not None:
+            return "set" if self.env_is_set(reference["name"]) else "not set"
+        if value in (None, ""):
+            return "not set"
+        return "set" if is_reference(value) else "in the config file"
+
+    def set_secret(
+        self, plugin: str, account: str, keys: Sequence[str], value: str
+    ) -> str:
+        """Store a secret in the env file and return the name of its variable.
+
+        The variable that the account already uses stays. Other accounts that
+        use the same variable get the new value too.
+        """
+        path = self.account_file(plugin, account)
+        current = get_value(parse_yaml(self.text(path)), keys)
+        reference = _ENV_ONLY.fullmatch(current) if isinstance(current, str) else None
+        if reference is not None:
+            name = reference["name"]
+        else:
+            # Use the same names as the generated account files.
+            suffix = re.sub(r"[^A-Z0-9]", "_", account.upper())
+            if not suffix.endswith("_ACCOUNT"):
+                suffix += "_ACCOUNT"
+            name = "_".join([plugin.upper(), suffix, *(key.upper() for key in keys)])
+            self.set_value(path, keys, f"${{oc.env:{name}}}")
+        self.set_env(name, value)
+        return name
 
     def _open_env_file(self) -> Path | None:
         text = self._text(config_file_path(self.config_dir, self.config_name))
@@ -383,15 +432,47 @@ class ConfigDraft:
                 )
                 result.append(FileChange(path, env_names=tuple(names)))
                 continue
+            try:
+                old_text, new_text = self._without_secrets(
+                    path, before or "", content.text or ""
+                )
+            except ValueError:
+                result.append(FileChange(path, hidden=True))
+                continue
             diff = difflib.unified_diff(
-                (before or "").splitlines(),
-                (content.text or "").splitlines(),
+                old_text.splitlines(),
+                new_text.splitlines(),
                 n=0,
                 lineterm="",
             )
             lines = tuple(line for line in list(diff)[2:] if not line.startswith("@@"))
             result.append(FileChange(path, lines=lines))
         return tuple(result)
+
+    def _without_secrets(self, path: Path, before: str, after: str) -> list[str]:
+        """Hide secrets that are written directly in the file."""
+        root = file_fields(self.config_dir, path)
+        if root is None:
+            return [before, after]
+        result = [before, after]
+        found: list[dict[tuple[str, ...], str]] = []
+        for text in result:
+            literals: dict[tuple[str, ...], str] = {}
+            for keys, value in yaml_leaves(parse_yaml(text)):
+                item = root.find(keys)
+                if item and item.secret and value and not is_reference(value):
+                    literals[keys] = value
+            found.append(literals)
+        for index, literals in enumerate(found):
+            for keys, value in literals.items():
+                changed = index == 1 and found[0].get(keys) != value
+                label = "<hidden, changed>" if changed else "<hidden>"
+                result[index] = set_yaml_value(result[index], keys, label)
+        # The same text can also be in a comment or in another setting.
+        for value in {value for literals in found for value in literals.values()}:
+            if len(value) >= MIN_HIDDEN_LENGTH:
+                result = [text.replace(value, "<hidden>") for text in result]
+        return result
 
     def check(
         self,
@@ -527,6 +608,26 @@ class ConfigDraft:
         elif mode is not None:
             path.chmod(mode)
         return True
+
+
+def file_fields(config_dir: Path, path: Path) -> ConfigField | None:
+    """Describe an account or policy file. Fail if its plugin is not available."""
+    match path.relative_to(config_dir).parts:
+        case ("arbiter", ("account" | "policy") as kind, plugin, _name):
+            fields = installed_config_fields(plugin)
+            return fields[cast(BootstrapObjectKind, kind)]
+    return None
+
+
+def get_value(values: object, keys: Sequence[str]) -> object:
+    for key in keys:
+        values = values.get(key) if isinstance(values, dict) else None
+    return values
+
+
+def is_reference(value: object) -> bool:
+    """Return whether the text is only a reference, without a literal default."""
+    return isinstance(value, str) and _REFERENCE_ONLY.fullmatch(value) is not None
 
 
 def _read_bytes(path: Path) -> bytes | None:
