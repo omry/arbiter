@@ -104,17 +104,19 @@ Static WhatsApp checks:
 
 | Check | Failure |
 | --- | --- |
-| `credential` has the form `whatsapp/<name>` and is not shared between accounts | `Invalid WhatsApp account or policy configuration.` |
-| `policy` names a configured policy | Same message |
-| `history_days` is a whole number from 1 to 3650 | Same message |
-| policy fields are known and are `true` or `false` | Same message |
+| `credential` has the form `whatsapp/<name>` and is not shared between accounts | `credential must have the form whatsapp/<name>` or `another account uses this credential` |
+| `policy` names a configured policy | `policy must name a configured policy` |
+| `history_days` is a whole number from 1 to 3650 | `history_days must be a whole number from 1 to 3650` |
+| policy fields are known and are `true` or `false` | `<field> must be true or false` or `unknown setting` |
+
+The check reports all errors at once. It names the setting but not its value.
 
 Live WhatsApp checks:
 
 | Check | Notes |
 | --- | --- |
 | Enrollment | Verifies that the account is enrolled and its private data is intact. |
-| Updates | Reads updates once with the stored token. Needs `updates: true` in the policy. |
+| Updates | Reads updates once with the stored token, even if the policy denies `updates` to agents. |
 | Identity | Verifies that returned updates belong to the enrolled agent. |
 
 The live check is read-only. It does not send messages, change the receiving position,

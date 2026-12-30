@@ -7,7 +7,7 @@ requested value changed, the edit is refused and the text stays as it was.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from copy import deepcopy
 import json
 from typing import cast
@@ -207,3 +207,15 @@ def _line_end(text: str, index: int) -> int:
 
 def _newline(text: str) -> str:
     return "" if not text or text.endswith("\n") else "\n"
+
+
+def yaml_leaves(
+    value: object, prefix: tuple[str, ...] = ()
+) -> Iterator[tuple[tuple[str, ...], str]]:
+    """List every value, except null, as text with its path."""
+    if isinstance(value, dict | list):
+        items = value.items() if isinstance(value, dict) else enumerate(value)
+        for key, child in items:
+            yield from yaml_leaves(child, (*prefix, str(key)))
+    elif value is not None:
+        yield prefix, str(value)

@@ -157,6 +157,33 @@ def register_configs(config_store: ConfigStore) -> None:
     )
 ```
 
+Describe each field next to its definition. A setup interface builds its forms
+from the config types, so a plugin needs no code for the interface:
+
+```python
+@dataclass
+class ExampleConfig(Policy):
+    host: str = field(
+        default="localhost",
+        metadata={"help": "Name or address of the server."},
+    )
+    token: str = field(
+        default="",
+        metadata={"help": "Access token.", "secret": True},
+    )
+```
+
+- `help` is a short text for the operator.
+- `secret: True` means that the value belongs in the env file. The interface can
+  set or replace it, but never shows it. Mark every secret. The interface does
+  not guess.
+- `type` gives the real type of a field that is declared as `Any`.
+
+A nested dataclass becomes a section. `dict[str, SomeDataclass]` becomes a list
+of named entries with one form for each entry. Lists of dataclasses, and `Any`
+fields without a `type`, can only be edited as text. Do not put a secret in a
+list of dataclasses, because a preview cannot hide it there.
+
 The server passes only service-owned config to the plugin:
 
 - `arbiter.account.<service>`
@@ -333,6 +360,9 @@ a key-name blacklist to guess which fields are private. New schema fields must
 remain private until deliberately added to a projection. SMTP and IMAP publish
 sender/folder metadata and operation policy while withholding connection settings
 and credentials.
+
+Set `setting` on a `ConfigCheckIssue` to name the wrong field, such as
+`"limits.max_messages"`. Never put a secret value in the message.
 
 Use warnings for questionable but allowed config. Raise a config-check error
 for config that cannot work.

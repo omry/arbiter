@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import socket
@@ -14,12 +15,25 @@ from arbiter_server.config_draft import (
     DraftConflict,
     DraftRejected,
 )
+from arbiter_server.config_fields import _schema_field
 from arbiter_server.config_files import (
     env_text_values,
     parse_env_value,
     set_env_text_value,
 )
 from arbiter_server.main import main
+
+
+@dataclass
+class _Entry:
+    key: str = field(default="", metadata={"secret": True})
+
+
+@dataclass
+class _Account:
+    entries: dict[str, _Entry] = field(default_factory=dict)
+    keys: list[str] = field(default_factory=list, metadata={"secret": True})
+
 
 SECRET = "correct horse battery"
 ENV = """# mail
@@ -431,18 +445,105 @@ def test_check_uses_new_secrets_and_never_returns_them(
 ) -> None:
     _activate(config_dir)
     draft = _draft(config_dir)
-    draft.set_env("SMTP_BOT_ACCOUNT_PORT", SECRET)
+    account = draft.account_file("smtp", "bot")
+    draft.set_env("SMTP_BOT_ACCOUNT_PASSWORD", SECRET)
+    # A form shows a port, so the message can repeat a wrong one.
+    draft.set_env("SMTP_BOT_ACCOUNT_PORT", "wrong port")
+    assert "'wrong port'" in draft.check().problems[0].message
+    # An unknown setting also uses this variable, so its value can be a secret.
+    draft.set_env("SHARED", SECRET)
+    draft.set_value(account, ["port"], "${oc.env:SHARED}")
+    draft.set_text(draft.policy_file("smtp", "x"), "unknown: ${oc.env:SHARED}\n")
     check = draft.check()
-    assert "<hidden>" in check.problems[0].message
-    assert SECRET not in repr(check) and SECRET not in repr(draft._files)
+    assert check.problems and SECRET not in repr(check)
+    assert SECRET not in repr(draft._files)
     with pytest.raises(ValueError, match="never displayed"):
         draft.text(config_dir.parent / ".arbiter.env")
 
     # A variable outside the env file wins, as it does in the server.
+    draft = _draft(config_dir)
+    draft.set_env("SMTP_BOT_ACCOUNT_PORT", "wrong port")
     assert not draft.env_overridden("SMTP_BOT_ACCOUNT_PORT")
+    assert draft.check().problems
     monkeypatch.setenv("SMTP_BOT_ACCOUNT_PORT", "587")
     assert draft.env_overridden("SMTP_BOT_ACCOUNT_PORT")
     assert not draft.check().problems
+
+
+def test_secret_is_hidden_when_a_setting_shows_it(config_dir: Path) -> None:
+    _activate(config_dir)
+    draft = _draft(config_dir)
+    account = draft.account_file("smtp", "bot")
+    draft.set_env("SMTP_BOT_ACCOUNT_PASSWORD", SECRET)
+    draft.set_value(account, ["port"], "${oc.env:SMTP_BOT_ACCOUNT_PASSWORD}")
+    (problem,) = draft.check().problems
+    assert problem.setting == "port" and "'<hidden>'" in problem.message
+    # The same applies to a password that is written in the config file.
+    draft.set_value(account, ["password"], "another password")
+    draft.set_value(account, ["port"], "${.password}")
+    (problem,) = draft.check().problems
+    assert problem.setting == "port" and "'<hidden>'" in problem.message
+
+
+def test_set_secret_uses_the_variable_of_the_account(config_dir: Path) -> None:
+    draft = _draft(config_dir)
+    account = draft.account_file("smtp", "bot")
+    before = draft.text(account)
+    keys = ["password"]
+    assert draft.secret_state("smtp", "bot", keys) == "not set"
+    name = draft.set_secret("smtp", "bot", keys, SECRET)
+    assert name == "SMTP_BOT_ACCOUNT_PASSWORD"
+    assert draft.secret_state("smtp", "bot", keys) == "set"
+    assert draft.text(account) == before
+
+    draft.set_value(account, keys, "old password")
+    assert draft.secret_state("smtp", "bot", keys) == "in the config file"
+    assert draft.set_secret("smtp", "bot", keys, SECRET) == name
+    assert draft.text(account) == before
+
+    draft.set_value(account, keys, "${oc.env:SHARED}")
+    assert draft.set_secret("smtp", "bot", keys, SECRET) == "SHARED"
+    draft.set_value(account, keys, "${secret_file:/run/secret}")
+    assert draft.secret_state("smtp", "bot", keys) == "set"
+
+
+def test_preview_hides_a_password_in_the_config_file(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    draft = _draft(config_dir)
+    account = draft.account_file("smtp", "bot")
+    draft.set_value(account, ["password"], "first password")
+    draft.write_unchecked()
+    draft.set_value(account, ["password"], "second password")
+    draft.set_value(account, ["from_name"], "not first password")
+    (change,) = draft.changes()
+    assert change.lines == (
+        "-password: <hidden>",
+        "+password: <hidden, changed>",
+        "-from_name: Arbiter",
+        "+from_name: not <hidden>",
+    )
+    assert 'password"' not in repr(change)
+    draft.set_text(account, "password: [\n")
+    (change,) = draft.changes()
+    assert change.hidden and not change.lines
+
+    fields = {"account": _schema_field(_Account)}
+    monkeypatch.setattr(config_draft, "installed_config_fields", lambda _name: fields)
+    nested = _draft(config_dir)
+    path = nested.account_file("sample", "x")
+    nested.set_text(path, "entries:\n  a.b:\n    key: abcdef\n")
+    (change,) = nested.changes()
+    assert "+    key: <hidden, changed>" in change.lines
+    nested.set_text(path, "keys: [abcdef]\n")
+    (change,) = nested.changes()
+    assert change.hidden and "abcdef" not in repr(change)
+    monkeypatch.undo()
+
+    unknown = _draft(config_dir)
+    unknown.set_text(unknown.account_file("missing", "x"), "token: abcdef\n")
+    (change,) = unknown.changes()
+    assert change.hidden and "abcdef" not in repr(change)
 
 
 def test_live_test_uses_the_draft_and_only_the_changed_account(
