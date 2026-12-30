@@ -8,7 +8,7 @@ import pytest
 from arbiter_server.config import config_for_display, display_config_yaml
 from arbiter_server.main import (
     _compose_config_for_env_command,
-    _configured_env_file,
+    configured_env_file,
     _plugin_data_root,
     _server_data_root,
     _server_tls_configured_files,
@@ -135,7 +135,7 @@ def test_env_file_uses_directory_resolvers_before_composition(
     env = tmp_path / "local.env"
     _write(env, "ARBITER_TEST_ENV_FILE=loaded\n")
     monkeypatch.delenv("ARBITER_TEST_ENV_FILE", raising=False)
-    assert _configured_env_file(config_dir=config, config_name="main") == env
+    assert configured_env_file(config_dir=config, config_name="main") == env
     _, selected, env_cfg, references = _compose_config_for_env_command(
         config_dir=str(config), config_name="main", overrides=[]
     )

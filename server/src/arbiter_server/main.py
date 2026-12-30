@@ -27,7 +27,6 @@ from dataclasses import asdict, dataclass, is_dataclass
 from contextlib import ExitStack, asynccontextmanager
 from ipaddress import ip_address
 from pathlib import Path, PurePath
-from tempfile import mkstemp
 from typing import Any, Literal, TextIO, cast
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
@@ -45,6 +44,31 @@ from .artifacts import (
     ArtifactStore,
 )
 from .cli_errors import print_cli_error
+from .config_draft import ConfigDraft
+from .config_files import (
+    CONFIG_FILE_MODE,
+    DEFAULT_ENV_FILE_NAME,
+    ENV_FILE_MODE,
+    ENV_NAME_PATTERN,
+    ENV_REFERENCE_PATTERN,
+    BootstrapObjectKind,
+    active_group_items,
+    add_env_file_setting,
+    bootstrap_object_path,
+    config_file_path,
+    config_group_for_kind,
+    config_group_item,
+    configured_env_file,
+    display_config_path,
+    display_path_exists,
+    parse_env_value,
+    plugins_config_file_path,
+    read_defaults_config_lines,
+    read_display_path_text,
+    read_env_file_values,
+    write_bytes_with_mode,
+    write_text_with_mode,
+)
 from .blocking import BlockingOperationPool, validate_worker_limit
 from .http_work import BlockingStreamingResponse, HTTPWork, LoopBridge
 from .config import (
@@ -90,7 +114,6 @@ from .version import arbiter_server_version, source_info
 LOGGER = logging.getLogger(__name__)
 TransportMode = Literal["https"]
 HydraConfig = AppConfig | DictConfig
-BootstrapObjectKind = Literal["account", "policy"]
 CLI_COMMANDS = {
     "serve",
     "config",
@@ -102,26 +125,17 @@ CLI_COMMANDS = {
     "tui",
 }
 BOOTSTRAP_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
-ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-ENV_FILE_CONFIG_KEY = "arbiter.env_file"
-ENV_REFERENCE_PATTERN = re.compile(r"\$\{oc\.env:(?P<name>[^,}\s]+)(?:,[^}]*)?\}")
 ENV_REFERENCE_FULL_VALUE_PATTERN = re.compile(
     r"^\$\{oc\.env:(?P<name>[^,}\s]+)(?:,[^}]*)?\}$"
 )
-DEFAULT_ENV_FILE_NAME = "../.arbiter.env"
 DEFAULT_CONFIG_DIR = "conf"
 DEFAULT_SERVER_CONFIG_NAME = "arbiter-server"
-CONFIG_FILE_MODE = 0o640
-ENV_FILE_MODE = 0o600
 API_ROUTE_PREFIX = "/api/v1"
 ARTIFACT_ROUTE_PREFIX = f"{API_ROUTE_PREFIX}/artifacts"
 _ARTIFACT_ACCESS_PATH = re.compile(re.escape(ARTIFACT_ROUTE_PREFIX) + r"(?:/|$)")
 HEALTH_ROUTE = "/_health_"
 INLINE_ARTIFACT_MAX_BYTES = 5 * 1024
 BUILD_TIME_ENV_VAR = "ARBITER_BUILD_TIME"
-GROUP_SELECTION_PATTERN = re.compile(
-    r"^\s*-\s*(?P<item>[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?)\s*(?:#.*)?$"
-)
 MISC_ENV_BLOCK = "miscellaneous"
 MAIN_CONFIG_TEMPLATE = """defaults:
 # Arbiter composes runtime config from these defaults.
@@ -1171,32 +1185,8 @@ def _generate_self_signed_tls_certificate(
         encryption_algorithm=serialization.NoEncryption(),
     )
     cert_bytes = certificate.public_bytes(serialization.Encoding.PEM)
-    _write_bytes_with_mode(key_path, key_bytes, 0o600)
-    _write_bytes_with_mode(cert_path, cert_bytes, 0o644)
-
-
-def _write_bytes_with_mode(path: Path, content: bytes, mode: int) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    file_descriptor, temporary_name = mkstemp(
-        prefix=f".{path.name}.",
-        dir=path.parent,
-    )
-    temporary_path = Path(temporary_name)
-    try:
-        os.fchmod(file_descriptor, mode)
-        with os.fdopen(file_descriptor, "wb") as handle:
-            file_descriptor = -1
-            handle.write(content)
-        os.replace(temporary_path, path)
-        path.chmod(mode)
-    except BaseException:
-        if file_descriptor != -1:
-            os.close(file_descriptor)
-        try:
-            temporary_path.unlink()
-        except FileNotFoundError:
-            pass
-        raise
+    write_bytes_with_mode(key_path, key_bytes, 0o600)
+    write_bytes_with_mode(cert_path, cert_bytes, 0o644)
 
 
 def _server_tls_files(
@@ -2869,171 +2859,35 @@ def _strip_arg_separator(args: Sequence[str]) -> list[str]:
     return list(args)
 
 
-def _strip_env_comment(value: str) -> str:
-    in_single_quotes = False
-    in_double_quotes = False
-    escaped = False
-    for index, char in enumerate(value):
-        if escaped:
-            escaped = False
-            continue
-        if char == "\\" and in_double_quotes:
-            escaped = True
-            continue
-        if char == "'" and not in_double_quotes:
-            in_single_quotes = not in_single_quotes
-            continue
-        if char == '"' and not in_single_quotes:
-            in_double_quotes = not in_double_quotes
-            continue
-        if (
-            char == "#"
-            and not in_single_quotes
-            and not in_double_quotes
-            and (index == 0 or value[index - 1].isspace())
-        ):
-            return value[:index].rstrip()
-    return value
-
-
-def _decode_double_quoted_env_value(value: str) -> str:
-    replacements = {
-        "\\n": "\n",
-        "\\r": "\r",
-        "\\t": "\t",
-        '\\"': '"',
-        "\\\\": "\\",
-    }
-    for escaped, replacement in replacements.items():
-        value = value.replace(escaped, replacement)
-    return value
-
-
-def _parse_env_value(value: str) -> str:
-    stripped = _strip_env_comment(value.strip()).strip()
-    if len(stripped) >= 2 and stripped[0] == stripped[-1] == "'":
-        return stripped[1:-1]
-    if len(stripped) >= 2 and stripped[0] == stripped[-1] == '"':
-        return _decode_double_quoted_env_value(stripped[1:-1])
-    return stripped
-
-
-def _read_env_file_values(
-    env_file: Path, *, missing_ok: bool = False
-) -> dict[str, str]:
-    env_file_path = env_file.expanduser()
-    if not _display_path_exists(env_file_path, label="env file"):
-        if missing_ok:
-            return {}
-        raise ValueError(f"env file not found: {_display_config_path(env_file_path)}")
-    values: dict[str, str] = {}
-    env_text = _read_display_path_text(env_file_path, label="env file")
-    for line_number, raw_line in enumerate(env_text.splitlines(), start=1):
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line.removeprefix("export ").lstrip()
-        if "=" not in line:
-            raise ValueError(
-                f"invalid env file line {line_number} in "
-                f"{_display_config_path(env_file_path)}: expected KEY=VALUE"
-            )
-        key, raw_value = line.split("=", 1)
-        key = key.strip()
-        if not ENV_NAME_PATTERN.fullmatch(key):
-            raise ValueError(
-                f"invalid env variable name on line {line_number} in "
-                f"{_display_config_path(env_file_path)}: {key}"
-            )
-        values[key] = _strip_env_comment(raw_value.strip()).strip()
-    return values
-
-
-def _write_text_with_mode(path: Path, content: str, mode: int) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        file_descriptor, temporary_name = mkstemp(
-            prefix=f".{path.name}.",
-            dir=path.parent,
-        )
-    except PermissionError:
-        if not path.exists() or path.is_symlink() or not path.is_file():
-            raise
-        path.chmod(mode)
-        path.write_text(content, encoding="utf-8")
-        path.chmod(mode)
-        return
-    temporary_path = Path(temporary_name)
-    try:
-        os.fchmod(file_descriptor, mode)
-        with os.fdopen(file_descriptor, "w", encoding="utf-8") as handle:
-            file_descriptor = -1
-            handle.write(content)
-        os.replace(temporary_path, path)
-        path.chmod(mode)
-    except BaseException:
-        if file_descriptor != -1:
-            os.close(file_descriptor)
-        try:
-            temporary_path.unlink()
-        except FileNotFoundError:
-            pass
-        raise
-
-
 def load_env_file(env_file: str | Path) -> None:
     env_file_path = Path(env_file).expanduser()
-    for key, raw_value in _read_env_file_values(env_file_path).items():
-        os.environ.setdefault(key, _parse_env_value(raw_value))
+    for key, raw_value in read_env_file_values(env_file_path).items():
+        os.environ.setdefault(key, parse_env_value(raw_value))
 
 
-def _configured_env_file(
+def compose_config_files(
     *,
     config_dir: Path,
     config_name: str,
-) -> Path | None:
-    config_file = config_dir / f"{config_name}.yaml"
-    if not _display_path_exists(config_file, label="config file"):
-        return None
-    root = _load_config_file(config_file)
-    set_config_dir(root, config_dir)
-    env_file = OmegaConf.select(root, ENV_FILE_CONFIG_KEY)
-    if env_file in (None, ""):
-        return None
-    if not isinstance(env_file, str):
-        raise ValueError(f"{ENV_FILE_CONFIG_KEY} must be a string path")
-    env_file_path = Path(env_file).expanduser()
-    if env_file_path.is_absolute():
-        return env_file_path
-    return (config_dir / env_file_path).resolve(strict=False)
-
-
-def _configure_default_env_file(
-    *,
-    config_dir: Path,
-    config_name: str,
-) -> Path:
-    config_file = config_dir / f"{config_name}.yaml"
-    if not _display_path_exists(config_file, label="config file"):
-        raise ValueError(f"main config not found: {_display_config_path(config_file)}")
-    lines = _read_display_path_text(
-        config_file,
-        label="config file",
-    ).splitlines(keepends=True)
-    env_line = f"  env_file: {DEFAULT_ENV_FILE_NAME}\n"
-    for index, line in enumerate(lines):
-        if line.strip() == "arbiter:":
-            lines[index + 1 : index + 1] = [env_line]
-            _write_text_with_mode(config_file, "".join(lines), CONFIG_FILE_MODE)
-            return (config_dir / DEFAULT_ENV_FILE_NAME).resolve(strict=False)
-    if lines and not lines[-1].endswith("\n"):
-        lines[-1] = f"{lines[-1]}\n"
-    if lines and lines[-1].strip():
-        lines.append("\n")
-    lines.extend(["arbiter:\n", env_line])
-    _write_text_with_mode(config_file, "".join(lines), CONFIG_FILE_MODE)
-    return (config_dir / DEFAULT_ENV_FILE_NAME).resolve(strict=False)
+    overrides: Sequence[str] = (),
+    source_dir: Path | None = None,
+    job_name: str = "arbiter-server",
+) -> DictConfig:
+    """Compose the files in ``source_dir`` as if they were in ``config_dir``."""
+    register_configs()
+    with initialize_config_dir(
+        config_dir=str(source_dir or config_dir),
+        job_name=job_name,
+    ):
+        selected_service_names(
+            config_name=config_name, overrides=_strip_arg_separator(overrides)
+        )
+        cfg = compose(
+            config_name=config_name,
+            overrides=list(_strip_arg_separator(overrides)),
+        )
+    set_config_dir(cfg, config_dir)
+    return cfg
 
 
 def compose_config(
@@ -3044,7 +2898,7 @@ def compose_config(
     enforce_runtime_permissions: bool = False,
 ) -> DictConfig:
     config_dir_path = Path(config_dir).expanduser().resolve()
-    env_file = _configured_env_file(
+    env_file = configured_env_file(
         config_dir=config_dir_path,
         config_name=config_name,
     )
@@ -3055,20 +2909,11 @@ def compose_config(
         )
     if env_file is not None:
         load_env_file(env_file)
-    register_configs()
-    with initialize_config_dir(
-        config_dir=str(config_dir_path),
-        job_name="arbiter-server",
-    ):
-        selected_service_names(
-            config_name=config_name, overrides=_strip_arg_separator(overrides)
-        )
-        cfg = compose(
-            config_name=config_name,
-            overrides=list(_strip_arg_separator(overrides)),
-        )
-    set_config_dir(cfg, config_dir_path)
-    return cfg
+    return compose_config_files(
+        config_dir=config_dir_path,
+        config_name=config_name,
+        overrides=overrides,
+    )
 
 
 def _env_block_for_path(path: Sequence[str]) -> str:
@@ -3171,23 +3016,16 @@ def _compose_config_for_env_command(
     overrides: Sequence[str],
 ) -> tuple[Path, Path | None, DictConfig, dict[str, EnvReference]]:
     config_dir_path = Path(config_dir).expanduser().resolve()
-    env_file = _configured_env_file(
+    env_file = configured_env_file(
         config_dir=config_dir_path,
         config_name=config_name,
     )
-    register_configs()
-    with initialize_config_dir(
-        config_dir=str(config_dir_path),
+    cfg = compose_config_files(
+        config_dir=config_dir_path,
+        config_name=config_name,
+        overrides=overrides,
         job_name="arbiter-server-env",
-    ):
-        selected_service_names(
-            config_name=config_name, overrides=_strip_arg_separator(overrides)
-        )
-        cfg = compose(
-            config_name=config_name,
-            overrides=list(_strip_arg_separator(overrides)),
-        )
-    set_config_dir(cfg, config_dir_path)
+    )
     return config_dir_path, env_file, cfg, collect_env_references(cfg)
 
 
@@ -3205,7 +3043,7 @@ def _run_env_check(
         )
         env_file_values: dict[str, str] = {}
         if env_file is not None:
-            env_file_values = _read_env_file_values(env_file)
+            env_file_values = read_env_file_values(env_file)
         satisfied = set(env_file_values) | set(os.environ)
         missing = [
             reference
@@ -3276,11 +3114,13 @@ def _run_env_bootstrap(
             overrides=overrides,
         )
         if env_file is None:
-            env_file = _configure_default_env_file(
-                config_dir=Path(config_dir).expanduser().resolve(),
-                config_name=config_name,
-            )
-        existing_values = _read_env_file_values(env_file, missing_ok=True)
+            main_config_dir = Path(config_dir).expanduser().resolve()
+            draft = ConfigDraft(main_config_dir, config_name)
+            main_file = config_file_path(main_config_dir, config_name)
+            draft.set_text(main_file, add_env_file_setting(draft.text(main_file)))
+            draft.write_unchecked()
+            env_file = (main_config_dir / DEFAULT_ENV_FILE_NAME).resolve()
+        existing_values = read_env_file_values(env_file, missing_ok=True)
     except ValueError as exc:
         print_cli_error(str(exc), area="env")
         return 1
@@ -3308,9 +3148,9 @@ def _run_env_bootstrap(
         commented_defaults=commented_defaults,
     )
     try:
-        env_file_exists = _display_path_exists(env_file, label="env file")
+        env_file_exists = display_path_exists(env_file, label="env file")
         existing_env_text = (
-            _read_display_path_text(env_file, label="env file")
+            read_display_path_text(env_file, label="env file")
             if env_file_exists
             else None
         )
@@ -3319,11 +3159,11 @@ def _run_env_bootstrap(
         return 1
     if env_file_exists and existing_env_text == content:
         env_file.chmod(ENV_FILE_MODE)
-        print(f"env file already up to date: {_display_config_path(env_file)}")
+        print(f"env file already up to date: {display_config_path(env_file)}")
         return 0
     env_file.parent.mkdir(parents=True, exist_ok=True)
-    _write_text_with_mode(env_file, content, ENV_FILE_MODE)
-    print(f"wrote {_display_config_path(env_file)}")
+    write_text_with_mode(env_file, content, ENV_FILE_MODE)
+    print(f"wrote {display_config_path(env_file)}")
     return 0
 
 
@@ -3354,7 +3194,7 @@ def _run_serve(
     return 0
 
 
-def _scope_config_check(
+def scope_config_check(
     cfg: DictConfig, plugin: str | None, account: str | None, *, live: bool
 ) -> HydraConfig:
     """Keep selected nodes attached to their original interpolation context."""
@@ -3463,7 +3303,7 @@ def _run_config_check(
             overrides=overrides,
             enforce_runtime_permissions=True,
         )
-        cfg = _scope_config_check(cfg, plugin, account, live=live)
+        cfg = scope_config_check(cfg, plugin, account, live=live)
 
         def check() -> bool:
             failed = False
@@ -3576,80 +3416,9 @@ def _ensure_config_dir(config_dir: str | None) -> Path | None:
     return Path(DEFAULT_CONFIG_DIR if config_dir is None else config_dir).expanduser()
 
 
-def _display_config_path(path: PurePath) -> str:
-    display_dir = os.environ.get("REPLOY_CONFIG_DISPLAY_DIR")
-    if not display_dir:
-        if not path.is_absolute():
-            return str(path).replace("\\", "/")
-        return str(path)
-    container_dir = os.environ.get("REPLOY_CONFIG_CONTAINER_DIR", "/config")
-    container_dir = container_dir.replace("\\", "/").rstrip("/") or "/"
-    path_text = str(path).replace("\\", "/")
-    if path_text == container_dir:
-        return display_dir
-    prefix = container_dir + "/"
-    if path_text.startswith(prefix):
-        display_dir = display_dir.rstrip("/\\")
-        if not display_dir:
-            return path_text[len(prefix) :]
-        return display_dir + "/" + path_text[len(prefix) :]
-    container_parent, container_name = container_dir.rsplit("/", 1)
-    display_dir_normalized = display_dir.replace("\\", "/").rstrip("/")
-    if "/" in display_dir_normalized:
-        display_parent, display_name = display_dir_normalized.rsplit("/", 1)
-    else:
-        display_parent, display_name = "", display_dir_normalized
-    if container_parent and display_name == container_name:
-        parent_prefix = container_parent.rstrip("/") + "/"
-        if path_text.startswith(parent_prefix):
-            relative_path = path_text[len(parent_prefix) :]
-            if display_parent in ("", "."):
-                return relative_path
-            return display_parent + "/" + relative_path
-    return str(path)
-
-
-def _file_access_reason(exc: OSError) -> str:
-    return exc.strerror or str(exc) or exc.__class__.__name__
-
-
-def _display_path_access_error(
-    path: Path,
-    exc: OSError,
-    *,
-    label: str,
-) -> ValueError:
-    return ValueError(
-        f"cannot read {label}: {_display_config_path(path)}: "
-        f"{_file_access_reason(exc)}"
-    )
-
-
-def _display_path_exists(path: Path, *, label: str) -> bool:
-    try:
-        return path.exists()
-    except OSError as exc:
-        raise _display_path_access_error(path, exc, label=label) from exc
-
-
-def _read_display_path_text(path: Path, *, label: str) -> str:
-    try:
-        return path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise _display_path_access_error(path, exc, label=label) from exc
-
-
-def _load_config_file(path: Path) -> DictConfig:
-    try:
-        return cast(DictConfig, OmegaConf.load(path))
-    except OSError as exc:
-        raise _display_path_access_error(path, exc, label="config file") from exc
-
-
 def _print_bootstrap_overwrite_error(path: Path) -> None:
     print_cli_error(
-        "refusing to overwrite changed bootstrap file: "
-        f"{_display_config_path(path)}",
+        "refusing to overwrite changed bootstrap file: " f"{display_config_path(path)}",
         area="bootstrap",
         details=[
             "file differs from the generated bootstrap template",
@@ -3660,9 +3429,9 @@ def _print_bootstrap_overwrite_error(path: Path) -> None:
 
 def _write_bootstrap_file(path: Path, content: str, *, force: bool) -> int:
     try:
-        path_exists = _display_path_exists(path, label="bootstrap file")
+        path_exists = display_path_exists(path, label="bootstrap file")
         existing_content = (
-            _read_display_path_text(path, label="bootstrap file")
+            read_display_path_text(path, label="bootstrap file")
             if path_exists
             else None
         )
@@ -3671,13 +3440,13 @@ def _write_bootstrap_file(path: Path, content: str, *, force: bool) -> int:
         return 1
     if path_exists and not force:
         if existing_content == content:
-            print(f"unchanged {_display_config_path(path)}")
+            print(f"unchanged {display_config_path(path)}")
             return 0
         _print_bootstrap_overwrite_error(path)
         return 1
     path.parent.mkdir(parents=True, exist_ok=True)
-    _write_text_with_mode(path, content, CONFIG_FILE_MODE)
-    print(f"wrote {_display_config_path(path)}")
+    write_text_with_mode(path, content, CONFIG_FILE_MODE)
+    print(f"wrote {display_config_path(path)}")
     return 0
 
 
@@ -3688,9 +3457,9 @@ def _write_bootstrap_files(
 ) -> int:
     for path, content in files:
         try:
-            path_exists = _display_path_exists(path, label="bootstrap file")
+            path_exists = display_path_exists(path, label="bootstrap file")
             existing_content = (
-                _read_display_path_text(path, label="bootstrap file")
+                read_display_path_text(path, label="bootstrap file")
                 if path_exists
                 else None
             )
@@ -3703,9 +3472,9 @@ def _write_bootstrap_files(
     for path, content in files:
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            path_exists = _display_path_exists(path, label="bootstrap file")
+            path_exists = display_path_exists(path, label="bootstrap file")
             existing_content = (
-                _read_display_path_text(path, label="bootstrap file")
+                read_display_path_text(path, label="bootstrap file")
                 if path_exists
                 else None
             )
@@ -3713,10 +3482,10 @@ def _write_bootstrap_files(
             print_cli_error(str(exc), area="bootstrap")
             return 1
         if path_exists and not force and existing_content == content:
-            print(f"unchanged {_display_config_path(path)}")
+            print(f"unchanged {display_config_path(path)}")
         else:
-            _write_text_with_mode(path, content, CONFIG_FILE_MODE)
-            print(f"wrote {_display_config_path(path)}")
+            write_text_with_mode(path, content, CONFIG_FILE_MODE)
+            print(f"wrote {display_config_path(path)}")
     return 0
 
 
@@ -3727,15 +3496,15 @@ def _print_bootstrap_file_plan(
 ) -> None:
     print("dry mode; no files changed")
     for path, content in files:
-        if not _display_path_exists(path, label="bootstrap file"):
+        if not display_path_exists(path, label="bootstrap file"):
             action = "would create"
-        elif _read_display_path_text(path, label="bootstrap file") == content:
+        elif read_display_path_text(path, label="bootstrap file") == content:
             action = "would leave unchanged"
         elif force:
             action = "would overwrite"
         else:
             action = "would refuse to overwrite changed"
-        print(f"{action} {_display_config_path(path)}")
+        print(f"{action} {display_config_path(path)}")
 
 
 def _run_bootstrap_server(
@@ -3761,16 +3530,6 @@ def _run_bootstrap_server(
         ],
         force=force,
     )
-
-
-def _bootstrap_object_path(
-    *,
-    config_dir: Path,
-    plugin: str,
-    kind: BootstrapObjectKind,
-    name: str,
-) -> Path:
-    return config_dir / "arbiter" / kind / plugin / f"{name}.yaml"
 
 
 def _validate_bootstrap_object_args(plugin: str, name: str) -> bool:
@@ -3851,271 +3610,20 @@ def _bootstrap_account_policy_name(account_name: str) -> str:
     return f"{account_name}_policy"
 
 
-def _config_group_for_kind(kind: BootstrapObjectKind) -> str:
-    return f"arbiter/{kind}"
-
-
-def _config_group_item(plugin: str, name: str) -> str:
-    return f"{plugin}/{name}"
-
-
-def _config_file_path(config_dir: Path, config_name: str) -> Path:
-    return config_dir / f"{config_name}.yaml"
-
-
-def _plugins_config_file_path(config_dir: Path) -> Path:
-    return config_dir / "plugins.yaml"
-
-
-def _read_defaults_config_lines(config_file: Path, *, config_label: str) -> list[str]:
-    if not _display_path_exists(config_file, label="config file"):
-        raise ValueError(
-            f"{config_label} not found: "
-            f"{_display_config_path(config_file)}; run bootstrap --server first"
-        )
-    lines = _read_display_path_text(config_file, label="config file").splitlines(
-        keepends=True
-    )
-    if "defaults:\n" not in lines:
-        raise ValueError(
-            f"{config_label} does not contain a defaults list: "
-            f"{_display_config_path(config_file)}"
-        )
-    return lines
-
-
 def _load_defaults_config_lines(
     config_file: Path,
     *,
     config_label: str,
 ) -> list[str] | None:
     try:
-        return _read_defaults_config_lines(config_file, config_label=config_label)
+        return read_defaults_config_lines(config_file, config_label=config_label)
     except ValueError as exc:
         print_cli_error(str(exc), area="config")
         return None
-
-
-def _load_main_config_lines(config_file: Path) -> list[str] | None:
-    return _load_defaults_config_lines(config_file, config_label="main config")
-
-
-def _find_defaults_group(lines: Sequence[str], group: str) -> tuple[int, int] | None:
-    start_index = None
-    for index, line in enumerate(lines):
-        if line == f"  - {group}: []\n" or line == f"  - {group}:\n":
-            start_index = index
-            break
-    if start_index is None:
-        return None
-    end_index = len(lines)
-    for index in range(start_index + 1, len(lines)):
-        if lines[index].startswith("  - "):
-            end_index = index
-            break
-    return start_index, end_index
-
-
-def _insert_defaults_group(lines: list[str], group: str, items: Sequence[str]) -> None:
-    if "  - _self_\n" not in lines:
-        raise ValueError("defaults list must contain _self_")
-    self_index = lines.index("  - _self_\n")
-    lines[self_index:self_index] = [
-        f"  - {group}:\n",
-        *[f"    - {item}\n" for item in items],
-    ]
-
-
-def _active_group_items(lines: Sequence[str], group: str) -> list[str]:
-    group_span = _find_defaults_group(lines, group)
-    if group_span is None:
-        return []
-    start_index, end_index = group_span
-    if lines[start_index] == f"  - {group}: []\n":
-        return []
-    items: list[str] = []
-    for line in lines[start_index + 1 : end_index]:
-        match = GROUP_SELECTION_PATTERN.match(line.strip())
-        if match is not None:
-            items.append(match.group("item"))
-    return items
-
-
-def _set_group_items(lines: list[str], group: str, items: Sequence[str]) -> bool:
-    group_span = _find_defaults_group(lines, group)
-    unique_items = list(dict.fromkeys(items))
-    if group_span is None:
-        if not unique_items:
-            return False
-        _insert_defaults_group(lines, group, unique_items)
-        return True
-    start_index, end_index = group_span
-    replacement = (
-        []
-        if not unique_items
-        else [f"  - {group}:\n", *[f"    - {item}\n" for item in unique_items]]
-    )
-    if lines[start_index:end_index] == replacement:
-        return False
-    lines[start_index:end_index] = replacement
-    return True
-
-
-def _add_group_item(lines: list[str], group: str, item: str) -> bool:
-    items = _active_group_items(lines, group)
-    if item in items:
-        return False
-    items.append(item)
-    return _set_group_items(lines, group, items)
-
-
-def _remove_group_item(lines: list[str], group: str, item: str) -> bool:
-    items = _active_group_items(lines, group)
-    if item not in items:
-        return False
-    return _set_group_items(
-        lines, group, [existing for existing in items if existing != item]
-    )
-
-
-def _active_default_configs(
-    lines: Sequence[str],
-    *,
-    plugin: str,
-    kind: BootstrapObjectKind,
-) -> list[str]:
-    prefix = f"{plugin}/"
-    return [
-        item.removeprefix(prefix)
-        for item in _active_group_items(lines, _config_group_for_kind(kind))
-        if item.startswith(prefix)
-    ]
-
-
-def _read_account_policy(
-    *,
-    config_dir: Path,
-    plugin: str,
-    account_name: str,
-) -> str | None:
-    account_file = _bootstrap_object_path(
-        config_dir=config_dir,
-        plugin=plugin,
-        kind="account",
-        name=account_name,
-    )
-    try:
-        account_exists = _display_path_exists(account_file, label="config file")
-    except ValueError as exc:
-        print_cli_error(str(exc), area="config")
-        return None
-    if not account_exists:
-        print_cli_error(
-            f"account config not found: {_display_config_path(account_file)}",
-            area="config",
-        )
-        return None
-    try:
-        cfg = _load_config_file(account_file)
-    except ValueError as exc:
-        print_cli_error(str(exc), area="config")
-        return None
-    policy = OmegaConf.select(cfg, "policy")
-    if not isinstance(policy, str) or not policy:
-        print_cli_error(
-            "account config must define a non-empty policy: "
-            f"{_display_config_path(account_file)}",
-            area="config",
-        )
-        return None
-    return policy
-
-
-def _ensure_config_object_file(
-    *,
-    config_dir: Path,
-    plugin: str,
-    kind: BootstrapObjectKind,
-    name: str,
-) -> bool:
-    object_file = _bootstrap_object_path(
-        config_dir=config_dir,
-        plugin=plugin,
-        kind=kind,
-        name=name,
-    )
-    try:
-        object_exists = _display_path_exists(object_file, label="config file")
-    except ValueError as exc:
-        print_cli_error(str(exc), area="config")
-        return False
-    if not object_exists:
-        print_cli_error(
-            f"{kind} config not found: {_display_config_path(object_file)}",
-            area="config",
-        )
-        return False
-    return True
-
-
-def _config_object_exists(
-    *,
-    config_dir: Path,
-    plugin: str,
-    kind: BootstrapObjectKind,
-    name: str,
-) -> bool:
-    return _display_path_exists(
-        _bootstrap_object_path(
-            config_dir=config_dir,
-            plugin=plugin,
-            kind=kind,
-            name=name,
-        ),
-        label="config file",
-    )
-
-
-def _resolve_policy_config_name(
-    *,
-    config_dir: Path,
-    plugin: str,
-    account_name: str,
-    policy_name: str,
-) -> str | None:
-    for candidate in (policy_name, account_name):
-        try:
-            config_exists = _config_object_exists(
-                config_dir=config_dir,
-                plugin=plugin,
-                kind="policy",
-                name=candidate,
-            )
-        except ValueError as exc:
-            print_cli_error(str(exc), area="config")
-            return None
-        if config_exists:
-            return candidate
-    policy_path = config_dir / "arbiter" / "policy" / plugin / f"{policy_name}.yaml"
-    account_policy_path = (
-        config_dir / "arbiter" / "policy" / plugin / f"{account_name}.yaml"
-    )
-    print_cli_error(
-        "policy config not found for account policy "
-        f"{policy_name}: expected "
-        f"{_display_config_path(policy_path)} or "
-        f"{_display_config_path(account_policy_path)}",
-        area="config",
-    )
-    return None
-
-
-def _write_main_config_lines(config_file: Path, lines: Sequence[str]) -> None:
-    _write_text_with_mode(config_file, "".join(lines), CONFIG_FILE_MODE)
 
 
 def _load_plugins_config_lines(config_dir: Path) -> tuple[Path, list[str]] | None:
-    plugins_config_file = _plugins_config_file_path(config_dir)
+    plugins_config_file = plugins_config_file_path(config_dir)
     lines = _load_defaults_config_lines(
         plugins_config_file,
         config_label="plugins config",
@@ -4153,62 +3661,18 @@ def _run_config_activate_account(
     name: str,
 ) -> int:
     config_dir_path = Path(config_dir).expanduser()
-    selections = []
-    for plugin in plugins:
-        if not _validate_bootstrap_object_args(plugin, name):
-            return 2
-        if not _ensure_config_object_file(
-            config_dir=config_dir_path,
-            plugin=plugin,
-            kind="account",
-            name=name,
-        ):
-            return 1
-        policy_name = _read_account_policy(
-            config_dir=config_dir_path,
-            plugin=plugin,
-            account_name=name,
-        )
-        if policy_name is None:
-            return 1
-        policy_config_name = _resolve_policy_config_name(
-            config_dir=config_dir_path,
-            plugin=plugin,
-            account_name=name,
-            policy_name=policy_name,
-        )
-        if policy_config_name is None:
-            return 1
-        selections.append((plugin, policy_config_name))
-    plugins_config = _load_plugins_config_lines(config_dir_path)
-    if plugins_config is None:
-        return 1
-    plugins_config_file, lines = plugins_config
+    if not all(_validate_bootstrap_object_args(plugin, name) for plugin in plugins):
+        return 2
+    draft = ConfigDraft(config_dir_path, config_name)
     try:
-        changed = False
-        for plugin, policy_config_name in selections:
-            changed = (
-                _add_group_item(
-                    lines,
-                    _config_group_for_kind("account"),
-                    _config_group_item(plugin, name),
-                )
-                or changed
-            )
-            changed = (
-                _add_group_item(
-                    lines,
-                    _config_group_for_kind("policy"),
-                    _config_group_item(plugin, policy_config_name),
-                )
-                or changed
-            )
+        changed = draft.activate(plugins, name)
+        draft.write_unchecked()
     except ValueError as exc:
         print_cli_error(str(exc), area="config")
         return 1
     if changed:
-        _write_main_config_lines(plugins_config_file, lines)
-        print(f"updated {_display_config_path(plugins_config_file)}")
+        updated = display_config_path(plugins_config_file_path(config_dir_path))
+        print(f"updated {updated}")
     elif len(plugins) == 1:
         print(f"account already active: {plugins[0]}/{name}")
     else:
@@ -4245,69 +3709,18 @@ def _run_config_deactivate_account(
     name: str,
 ) -> int:
     config_dir_path = Path(config_dir).expanduser()
-    selections = []
-    for plugin in plugins:
-        if not _validate_bootstrap_object_args(plugin, name):
-            return 2
-        policy_name = _read_account_policy(
-            config_dir=config_dir_path,
-            plugin=plugin,
-            account_name=name,
-        )
-        if policy_name is None:
-            return 1
-        policy_config_name = _resolve_policy_config_name(
-            config_dir=config_dir_path,
-            plugin=plugin,
-            account_name=name,
-            policy_name=policy_name,
-        )
-        if policy_config_name is None:
-            return 1
-        selections.append((plugin, policy_name, policy_config_name))
-    plugins_config = _load_plugins_config_lines(config_dir_path)
-    if plugins_config is None:
+    if not all(_validate_bootstrap_object_args(plugin, name) for plugin in plugins):
+        return 2
+    draft = ConfigDraft(config_dir_path, config_name)
+    try:
+        changed = draft.deactivate(plugins, name)
+        draft.write_unchecked()
+    except ValueError as exc:
+        print_cli_error(str(exc), area="config")
         return 1
-    plugins_config_file, lines = plugins_config
-    changed = False
-    for plugin, policy_name, policy_config_name in selections:
-        changed = (
-            _remove_group_item(
-                lines,
-                _config_group_for_kind("account"),
-                _config_group_item(plugin, name),
-            )
-            or changed
-        )
-        remaining_account_names = _active_default_configs(
-            lines,
-            plugin=plugin,
-            kind="account",
-        )
-        policy_still_used = False
-        for remaining_account_name in remaining_account_names:
-            remaining_policy = _read_account_policy(
-                config_dir=config_dir_path,
-                plugin=plugin,
-                account_name=remaining_account_name,
-            )
-            if remaining_policy is None:
-                return 1
-            if remaining_policy == policy_name:
-                policy_still_used = True
-                break
-        if not policy_still_used:
-            changed = (
-                _remove_group_item(
-                    lines,
-                    _config_group_for_kind("policy"),
-                    _config_group_item(plugin, policy_config_name),
-                )
-                or changed
-            )
     if changed:
-        _write_main_config_lines(plugins_config_file, lines)
-        print(f"updated {_display_config_path(plugins_config_file)}")
+        updated = display_config_path(plugins_config_file_path(config_dir_path))
+        print(f"updated {updated}")
     elif len(plugins) == 1:
         print(f"account already inactive: {plugins[0]}/{name}")
     else:
@@ -4328,7 +3741,7 @@ def _run_config_activation_summary(*, config_dir: str, config_name: str) -> int:
     configured_plugins_by_account: dict[str, list[str]] = {}
     for listing in list_accounts(
         config_dir_path,
-        active_items=_active_group_items(lines, _config_group_for_kind("account")),
+        active_items=active_group_items(lines, config_group_for_kind("account")),
         installed_plugins=installed_plugins,
     ):
         if listing.active:
@@ -4447,13 +3860,13 @@ def _run_tui(*, config_dir: str) -> int:
     config_dir_path = Path(config_dir).expanduser()
 
     def load_accounts() -> list[AccountListing]:
-        lines = _read_defaults_config_lines(
-            _plugins_config_file_path(config_dir_path),
+        lines = read_defaults_config_lines(
+            plugins_config_file_path(config_dir_path),
             config_label="plugins config",
         )
         return list_accounts(
             config_dir_path,
-            active_items=_active_group_items(lines, _config_group_for_kind("account")),
+            active_items=active_group_items(lines, config_group_for_kind("account")),
             installed_plugins=service_plugin_names(),
         )
 
@@ -4465,7 +3878,7 @@ def _run_tui(*, config_dir: str) -> int:
     from .tui.app import run_setup_app
 
     return run_setup_app(
-        location=_display_config_path(config_dir_path), load_accounts=load_accounts
+        location=display_config_path(config_dir_path), load_accounts=load_accounts
     )
 
 
@@ -4715,7 +4128,7 @@ def _print_bootstrap_activation_hint(
     kind: BootstrapObjectKind,
     name: str,
 ) -> None:
-    plugins_config_file = _plugins_config_file_path(config_dir)
+    plugins_config_file = plugins_config_file_path(config_dir)
     print("")
     if kind == "account":
         command_prefix = _display_command_prefix(config_dir=config_dir)
@@ -4767,9 +4180,9 @@ def _print_bootstrap_activation_hint(
             "To activate the generated policies, add this to " f"{plugins_config_file}:"
         )
     print("defaults:")
-    print(f"  - {_config_group_for_kind('policy')}:")
+    print(f"  - {config_group_for_kind('policy')}:")
     for plugin in plugins:
-        print(f"    - {_config_group_item(plugin, name)}")
+        print(f"    - {config_group_item(plugin, name)}")
     print("")
     print("Then inspect the composed config with:")
     print(f"  {_display_command_prefix(config_dir=config_dir)} config show")
@@ -4854,7 +4267,7 @@ def _plugin_bootstrap_files(
         return None
     files = [
         (
-            _bootstrap_object_path(
+            bootstrap_object_path(
                 config_dir=config_dir,
                 plugin=plugin,
                 kind=kind,
@@ -4875,7 +4288,7 @@ def _plugin_bootstrap_files(
             return None
         files.append(
             (
-                _bootstrap_object_path(
+                bootstrap_object_path(
                     config_dir=config_dir,
                     plugin=plugin,
                     kind="policy",
