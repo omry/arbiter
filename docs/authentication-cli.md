@@ -72,6 +72,22 @@ so one stream cannot hold up other connections. A successful stream ends with a
 TLS close notification after all its data. Failure, cancellation or disconnect
 ends the carrier without one.
 
+The server can also read one HTTP request from such a stream and run an
+application for it, for private test peers only. It uses the installed HTTP
+parser and accepts one HTTP/1.1 request with a plain path, a header of at most
+32 KiB and a body of at most the limit that its caller sets. It reserves an
+operation worker right after the header, before it answers `100 Continue` or
+reads the body, and the request keeps that one worker. Upgrades, `CONNECT`, full
+URLs, trailers, a request with both a length and a transfer encoding, and more
+bytes behind the request are refused. A refused request, a broken body and a full
+worker pool end the connection without a reply, because no check of the client's
+live enrollment has allowed one yet. Only `100 Continue` can come before a body
+that then breaks. After a disconnect the worker and the native
+connection slot stay taken until the worker has really ended. If the application
+answers before it has read the whole body, the client still gets the complete
+reply: the server ignores the rest until the client hangs up or the existing
+10-second limit ends the connection.
+
 When every crypto worker is busy, only a new handshake is refused. A later step
 of an admitted carrier waits for a worker in arrival order, within the carrier's
 deadline, so a burst of new handshakes does not end an active exchange. This also

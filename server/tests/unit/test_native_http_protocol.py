@@ -2,21 +2,28 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 import json
 import logging
 import threading
 import pytest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from urllib.parse import quote, urlparse
 
+from h11 import RemoteProtocolError
 from omegaconf import OmegaConf
+from OpenSSL import SSL
 
 from arbiter_server.artifacts import PluginArtifactStore
+from arbiter_server.blocking import BlockingOperationPool
 from arbiter_server.config import AppConfig
+from arbiter_server.http_work import HTTPWork
 from arbiter_server.main import build_server
 from arbiter_server.errors import OperationError, OperationValidationError
+from arbiter_server.native_http import serve_request
 from arbiter_server.services import (
     CapabilityDescriptor,
     OperationDescriptor,
@@ -1436,3 +1443,463 @@ def test_native_http_protocol_escapes_artifact_content_disposition_filename(
     assert "\n" not in content_disposition
     assert 'filename="weird \\"name\\"\\\\ __snowman _.txt"' in (content_disposition)
     assert f"filename*=UTF-8''{quote(filename, safe='')}" in content_disposition
+
+
+class PrivateStream:
+    """The two ends of a verified private stream, in memory."""
+
+    def __init__(self, *parts, hang=False):
+        self.parts, self.hang = list(parts), hang
+        self.sent, self.reads, self.closed = bytearray(), 0, False
+        self.holds, self.carrier = 0, self
+        self.discard_input = False
+
+    def hold(self):
+        self.holds += 1
+
+        def release():
+            self.holds -= 1
+
+        return release
+
+    async def read(self):
+        self.reads += 1
+        if self.parts:
+            return self.parts.pop(0)
+        if self.hang:
+            await asyncio.Event().wait()
+        return b""
+
+    async def write(self, data):
+        assert not self.closed
+        self.sent += data
+
+    async def close(self):
+        self.closed = True
+
+
+class Sink:
+    """An isolated application. It cannot reach a plugin."""
+
+    def __init__(self, read=True):
+        self.read, self.scopes, self.bodies = read, [], []
+
+    async def __call__(self, scope, receive, send):
+        self.scopes.append(scope)
+
+        def step(bridge):
+            body = b""
+            while self.read:
+                message = bridge.call(receive())
+                body += message["body"]
+                if not message["more_body"]:
+                    self.bodies.append(body)
+                    break
+            return threading.get_ident()
+
+        first = await scope["arbiter.work"].run(step)
+        second = await scope["arbiter.work"].run(lambda _: threading.get_ident())
+        assert first == second != threading.get_ident()
+        headers = [(b"content-length", b"4"), (b"connection", b"keep-alive")]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": b"done"})
+        assert (await receive())["type"] == "http.disconnect"
+
+
+def serve_private(stream, sink, *, workers=1, max_body=64, max_headers=1024):
+    async def exercise():
+        work = HTTPWork(BlockingOperationPool(workers))
+        try:
+            await asyncio.wait_for(
+                serve_request(
+                    cast(Any, stream),
+                    sink,
+                    work,
+                    max_headers=max_headers,
+                    max_body=max_body,
+                ),
+                5,
+            )
+        finally:
+            work.close()
+        assert not stream.holds
+
+    asyncio.run(exercise())
+
+
+PRIVATE_HEAD = b"POST /api/v1/x%20y?q=1 HTTP/1.1\r\nHost: a\r\n"
+PRIVATE_FAILURES: Any = (ValueError, RemoteProtocolError)
+PRIVATE_CHUNKED = PRIVATE_HEAD + b"Transfer-Encoding: chunked\r\n\r\n"
+
+
+@pytest.mark.parametrize("piece", [1, 7, 10_000])
+@pytest.mark.parametrize(
+    "request_bytes, body",
+    [
+        (b"GET /api/v1/x%20y?q=1 HTTP/1.1\r\nHost: a\r\n\r\n", b""),
+        (PRIVATE_HEAD + b"Content-Length: 0\r\n\r\n", b""),
+        (PRIVATE_HEAD + b"Content-Length: 5\r\n\r\nhello", b"hello"),
+        (PRIVATE_HEAD + b"Content-Length: 64\r\n\r\n" + b"x" * 64, b"x" * 64),
+        (PRIVATE_CHUNKED + b"2\r\nhe\r\n3;a=b\r\nllo\r\n0\r\n\r\n", b"hello"),
+    ],
+    ids=["get", "empty", "length", "largest", "chunked"],
+)
+def test_private_request_reaches_the_application_once(request_bytes, body, piece):
+    parts = [
+        request_bytes[at : at + piece] for at in range(0, len(request_bytes), piece)
+    ]
+    stream, sink = PrivateStream(*parts), Sink()
+    serve_private(stream, sink)
+    assert sink.bodies == [body] and len(sink.scopes) == 1
+    scope = sink.scopes[0]
+    assert scope["path"] == "/api/v1/x y" and scope["query_string"] == b"q=1"
+    assert not any(key.startswith("arbiter.") for key in scope if key != "arbiter.work")
+    head, _, reply = bytes(stream.sent).partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 200 ") and reply == b"done"
+    assert head.lower().count(b"connection:") == 1 and b"connection: close" in head
+    assert stream.closed and not stream.discard_input
+
+
+@pytest.mark.parametrize(
+    "request_bytes",
+    [
+        b"",
+        b"GET / HTTP/1.1\r\nHost: a\r\n",
+        b"\x16\x03\x01\r\n\r\n",
+        b"GET / HTTP/1.0\r\n\r\n",
+        b"GET / HTTP/1.1\r\n\r\n",
+        b"GET https://a/ HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"CONNECT a:1 HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n",
+        PRIVATE_HEAD + b"Content-Length: 65\r\n\r\n",
+        PRIVATE_HEAD + b"Content-Length: 1\r\nContent-Length: 2\r\n\r\nab",
+        PRIVATE_HEAD + b"Content-Length: -1\r\n\r\n",
+        PRIVATE_HEAD + b"Transfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+        PRIVATE_HEAD
+        + b"Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        PRIVATE_HEAD + b"X: " + b"x" * 1024 + b"\r\n\r\n",
+    ],
+)
+def test_private_request_header_is_refused_before_any_work(request_bytes):
+    for parts in ([request_bytes], [bytes([byte]) for byte in request_bytes]):
+        stream, sink = PrivateStream(*parts), Sink()
+        with pytest.raises(PRIVATE_FAILURES):
+            serve_private(stream, sink)
+        assert not sink.scopes and not stream.sent and not stream.closed
+
+
+@pytest.mark.parametrize(
+    "request_bytes",
+    [
+        PRIVATE_HEAD + b"Content-Length: 5\r\n\r\nhelloGET / HTTP/1.1\r\n",
+        PRIVATE_CHUNKED + b"41\r\n" + b"x" * 65 + b"\r\n0\r\n\r\n",
+        PRIVATE_CHUNKED + b"zz\r\n",
+        PRIVATE_CHUNKED + b"1\r\na\r\n0\r\nX-Route: b\r\n\r\n",
+    ],
+    ids=["second", "oversize", "bad-chunk", "trailer"],
+)
+@pytest.mark.parametrize("swallow", [False, True])
+def test_private_request_with_a_broken_body_gets_no_reply(request_bytes, swallow):
+    failures = []
+
+    async def app(scope, receive, send):
+        try:
+            while (await receive())["more_body"]:
+                pass
+        except Exception as error:
+            failures.append(error)
+            if not swallow:
+                raise
+        # An application that answers anyway must not be heard.
+        with pytest.raises(ValueError, match="failed"):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    stream = PrivateStream(request_bytes)
+    with pytest.raises(PRIVATE_FAILURES):
+        serve_private(stream, app)
+    assert failures and not stream.sent and not stream.closed
+
+
+@pytest.mark.parametrize("end", ["tls-close", "lost"])
+def test_private_client_that_hangs_up_is_a_disconnect(end):
+    seen = []
+
+    async def app(scope, receive, send):
+        for _ in range(3):
+            seen.append(await receive())
+        # What the operation route does after a disconnect.
+        await send({"type": "http.response.start", "status": 400, "headers": []})
+        await send({"type": "http.response.body", "body": b"nobody hears this"})
+
+    class Lost(PrivateStream):
+        async def read(self):
+            if end == "lost" and not self.parts:
+                self.closed = True
+                raise ValueError("Pairing carrier is closed")
+            return await super().read()
+
+    stream = Lost(PRIVATE_HEAD + b"Content-Length: 5\r\n\r\nhell")
+    with pytest.raises(ValueError, match="no complete reply"):
+        serve_private(stream, app)
+    assert seen[0]["body"] == b"hell"
+    assert seen[1:] == [{"type": "http.disconnect"}] * 2 and not stream.sent
+
+
+def test_private_receive_waits_for_the_end_of_a_started_reply():
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        listening = asyncio.create_task(receive())
+        await asyncio.sleep(0)
+        await send({"type": "http.response.body", "body": b"early"})
+        assert await listening == {"type": "http.disconnect"}
+
+    stream = PrivateStream(PRIVATE_HEAD + b"Content-Length: 5\r\n\r\n")
+    serve_private(stream, app)
+    assert b"early" in stream.sent and stream.reads == 1 and stream.discard_input
+
+
+def test_private_continue_is_only_for_a_body():
+    stream = PrivateStream(PRIVATE_HEAD + b"Expect: 100-continue\r\n\r\n")
+    serve_private(stream, Sink())
+    assert stream.sent.startswith(b"HTTP/1.1 200 ")
+
+
+def test_admission_cancelled_before_it_starts_still_ends_once():
+    async def exercise():
+        pool, ended = BlockingOperationPool(1), []
+        work = HTTPWork(pool)
+
+        async def request():
+            async with work.admit(on_finished=lambda: ended.append(True)):
+                raise AssertionError("not reached")
+
+        before = asyncio.all_tasks()
+        task = asyncio.create_task(request())
+        await asyncio.sleep(0)
+        # As at a forced shutdown: every task is cancelled at once.
+        for other in asyncio.all_tasks() - before:
+            other.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert ended == [True] and await pool.run(lambda: "free") == "free"
+        work.close()
+
+    asyncio.run(asyncio.wait_for(exercise(), 5))
+
+
+@pytest.mark.parametrize("mode", ["early-reply", "shutdown"])
+def test_private_request_on_a_real_carrier(mode):
+    """The discard phase and a shutdown, without a Go client."""
+    # These modules import this one.
+    from server.tests.unit.test_native_stream import Peer, _accept, _finish, _stream
+
+    async def exercise():
+        pool = BlockingOperationPool(1)
+        work, entered, release = HTTPWork(pool), asyncio.Event(), threading.Event()
+        loop: Any = asyncio.get_running_loop()
+
+        async def app(scope, receive, send):
+            def step(bridge):
+                loop.call_soon_threadsafe(entered.set)
+                if mode == "shutdown":
+                    release.wait(5)
+
+            await scope["arbiter.work"].run(step)
+            await send({"type": "http.response.start", "status": 404, "headers": []})
+            await send({"type": "http.response.body", "body": b"n" * 1000})
+
+        async def handler(carrier):
+            stream = await _accept(carrier)
+            await serve_request(stream, app, work, max_headers=1024, max_body=1 << 20)
+
+        owner, carrier, transport, client = _stream(handler)
+        peer = Peer(carrier, transport, client)
+        with suppress(SSL.WantReadError):
+            peer.tls.do_handshake()
+        peer.flush()
+
+        def connected():
+            try:
+                peer.tls.do_handshake()
+            except SSL.WantReadError:
+                return False
+            return True
+
+        await peer.until(connected)
+        peer.tls.send(PRIVATE_HEAD + b"Content-Length: 900000\r\n\r\n" + b"x" * 9000)
+        peer.flush()
+        if mode == "early-reply":
+            await peer.until(lambda: peer.closed)
+            assert peer.ended and peer.data.count(b"n") >= 1000
+            while not carrier.discarding:
+                await asyncio.sleep(0)
+            for junk in (b"x" * 200_000, b"\x89\x80aaaa" * 100, b"\xff" * 50):
+                carrier.data_received(junk)
+            assert not transport.output and not carrier.staged and not carrier.held
+            assert not carrier.closed and owner._leases
+            carrier.eof_received()
+        else:
+            await asyncio.wait_for(entered.wait(), 5)
+            transport.output.clear()  # What TLS itself sent after its handshake.
+            carrier.shutdown()
+            work.close()
+            owner.close()
+            task = cast(Any, carrier.task)
+            await asyncio.gather(task, return_exceptions=True)
+            # The worker cannot be stopped. Its slot returns when it ends.
+            assert carrier.closed and carrier.holds == 1 and pool._pending
+            assert not transport.output
+            release.set()
+        await _finish(owner, carrier)
+        while pool._pending or carrier.holds:
+            await asyncio.sleep(0.001)
+        work.close()
+
+    asyncio.run(asyncio.wait_for(exercise(), 15))
+
+
+def test_private_connection_serves_no_second_request():
+    one = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+    # Sent together it is a broken request. Sent later nobody reads it.
+    together, later, sink = PrivateStream(one + one), PrivateStream(one, one), Sink()
+    with pytest.raises(PRIVATE_FAILURES):
+        serve_private(together, sink)
+    assert not sink.scopes
+    serve_private(later, sink)
+    assert len(sink.scopes) == 1 and later.parts == [one]
+
+
+def test_private_header_limit_is_exact():
+    for extra in (0, 1):
+        head = b"GET / HTTP/1.1\r\nHost: a\r\nX: "
+        head += b"x" * (1024 - len(head) - 4 + extra) + b"\r\n\r\n"
+        sink = Sink()
+        if extra:
+            with pytest.raises(PRIVATE_FAILURES):
+                serve_private(PrivateStream(head), sink)
+        else:
+            serve_private(PrivateStream(head), sink)
+        assert len(sink.scopes) == 1 - extra
+
+
+def test_private_continue_waits_for_the_application_to_read():
+    seen = []
+
+    async def app(scope, receive, send):
+        seen.append(bytes(stream.sent))
+        message = await receive()
+        seen.append(bytes(stream.sent))
+        assert message["body"] == b"hello" and (await receive())["body"] == b""
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body"})
+
+    stream = PrivateStream(
+        PRIVATE_HEAD + b"Expect: 100-continue\r\nContent-Length: 5\r\n\r\n", b"hello"
+    )
+    serve_private(stream, app)
+    assert seen[0] == b"" and seen[1].startswith(b"HTTP/1.1 100 ")
+
+
+def test_private_request_without_a_free_worker_gets_nothing():
+    async def exercise():
+        pool = BlockingOperationPool(1)
+        work, release = HTTPWork(pool), threading.Event()
+        busy = asyncio.create_task(pool.run(release.wait))
+        await asyncio.sleep(0)
+        sink = Sink()
+        stream = PrivateStream(
+            PRIVATE_HEAD + b"Expect: 100-continue\r\nContent-Length: 5\r\n\r\n",
+            b"hello",
+        )
+        try:
+            with pytest.raises(OperationError, match="capacity is full"):
+                await serve_request(
+                    cast(Any, stream), sink, work, max_headers=1024, max_body=64
+                )
+            assert stream.reads == 1 and not stream.sent and not stream.closed
+            assert not sink.scopes and not stream.holds
+        finally:
+            release.set()
+            await busy
+            work.close()
+
+    asyncio.run(asyncio.wait_for(exercise(), 5))
+
+
+@pytest.mark.parametrize("unread", [False, True])
+def test_private_early_reply_marks_unread_input(unread):
+    length = b"5" if unread else b"0"
+    stream = PrivateStream(PRIVATE_HEAD + b"Content-Length: " + length + b"\r\n\r\n")
+    serve_private(stream, Sink(read=False))
+    assert stream.closed and stream.discard_input is unread and stream.reads == 1
+
+
+@pytest.mark.parametrize("blocked", ["receive", "operation"])
+def test_cancelled_private_request_keeps_its_worker_until_it_ends(blocked):
+    async def exercise():
+        pool = BlockingOperationPool(1)
+        work, entered, release = HTTPWork(pool), asyncio.Event(), threading.Event()
+        loop: Any = asyncio.get_running_loop()
+
+        async def app(scope, receive, send):
+            def step(bridge):
+                loop.call_soon_threadsafe(entered.set)
+                if blocked == "receive":
+                    bridge.call(receive())
+                else:
+                    release.wait()
+
+            await scope["arbiter.work"].run(step)
+
+        stream = PrivateStream(PRIVATE_HEAD + b"Content-Length: 5\r\n\r\n", hang=True)
+        task = asyncio.create_task(
+            serve_request(cast(Any, stream), app, work, max_headers=1024, max_body=64)
+        )
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        if blocked == "operation":
+            assert stream.holds == 1
+            with pytest.raises(OperationError, match="capacity is full"):
+                await pool.run(lambda: None)
+            release.set()
+        while stream.holds:
+            await asyncio.sleep(0.001)
+        while pool._pending:
+            await asyncio.sleep(0.001)
+        assert await pool.run(lambda: "free") == "free" and not stream.sent
+        work.close()
+
+    asyncio.run(asyncio.wait_for(exercise(), 5))
+
+
+def test_private_request_without_a_complete_reply_fails():
+    async def silent(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    stream = PrivateStream(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    with pytest.raises(ValueError, match="no complete reply"):
+        serve_private(stream, silent)
+    assert not stream.closed
+
+
+def test_private_head_reply_has_no_body():
+    stream = PrivateStream(b"HEAD / HTTP/1.1\r\nHost: a\r\n\r\n")
+    serve_private(stream, Sink())
+    assert stream.sent.endswith(b"\r\n\r\n") and b"done" not in stream.sent
+
+
+def test_production_serves_no_private_requests(tmp_path):
+    protocol = cast(Any, _client(tmp_path)._app).state.native_websocket_protocol
+
+    async def exercise():
+        state = SimpleNamespace(connections=set(), tasks=set())
+        carrier = protocol(None, state, {})
+        assert carrier.continue_control is not None and carrier.continue_stream is None
+        # One carrier can lower its own limits. Others keep the configured ones.
+        carrier.limits.max_handshake_bytes = 1
+        assert protocol(None, state, {}).limits.max_handshake_bytes == 256 * 1024
+
+    asyncio.run(exercise())

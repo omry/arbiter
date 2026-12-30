@@ -1,0 +1,1 @@
+Read one strictly framed HTTP request from an enrolled client's private connection and run it on one reserved operation worker, for private test peers only. The worker is reserved before the request body is read. Invalid requests and a full worker pool end the connection without a reply. This adds no public native API route.
