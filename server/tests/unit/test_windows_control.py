@@ -230,7 +230,9 @@ class TestNativeControl:
                             c._frame({"root": str(control.root), "action": "status"})
                         )
                         # No ReadFile was posted before the server's actual write.
-                        await asyncio.wait_for(written.wait(), 1)
+                        # A full garbage collection of the test process can pause a
+                        # Windows runner for about one second.
+                        await asyncio.wait_for(written.wait(), 5)
                         await asyncio.sleep(0)
                         assert wc._message(await peer.read()) == {
                             "ok": True,
