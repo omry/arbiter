@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import socket
 import stat
+from threading import Event
 
 import pytest
 
@@ -301,9 +302,27 @@ def test_change_on_disk_during_a_save_is_kept(
     assert env_file.read_text(encoding="utf-8") == ENV
 
 
+def test_check_follows_directory_links(config_dir: Path) -> None:
+    _activate(config_dir)
+    smtp = config_dir / "arbiter" / "account" / "smtp"
+    target = config_dir / "shared"
+    smtp.rename(target)
+    try:
+        smtp.symlink_to(target, target_is_directory=True)
+        (target / "loop").symlink_to(config_dir, target_is_directory=True)
+    except OSError:
+        pytest.skip("symbolic links are not available")
+    draft = _draft(config_dir)
+    draft.set_value(
+        draft.policy_file("smtp", "bot_policy"), ["idempotency", "expiration_days"], 3
+    )
+    assert draft.check().problems == ()
+
+
+@pytest.mark.parametrize("edit", ["MINE=1\n", "# m"])
 @pytest.mark.parametrize("conflict", [False, True])
 def test_rollback_keeps_an_edit_made_after_the_write(
-    config_dir: Path, monkeypatch: pytest.MonkeyPatch, conflict: bool
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, conflict: bool, edit: str
 ) -> None:
     draft = _draft(config_dir)
     draft.set_env("SMTP_BOT_ACCOUNT_PASSWORD", SECRET)
@@ -313,11 +332,11 @@ def test_rollback_keeps_an_edit_made_after_the_write(
 
     def edit_then_fail(path: Path, content: str, mode: int) -> None:
         if path.name == "plugins.yaml":
-            env_file.write_text("MINE=1\n", encoding="utf-8")
+            env_file.write_text(edit, encoding="utf-8")
             raise OSError(28, "No space left on device")
         write(path, content, mode)
         if conflict:
-            env_file.write_text("MINE=1\n", encoding="utf-8")
+            env_file.write_text(edit, encoding="utf-8")
             plugins.write_text("# mine\n", encoding="utf-8")
 
     monkeypatch.setattr(config_draft, "write_text_with_mode", edit_then_fail)
@@ -329,7 +348,7 @@ def test_rollback_keeps_an_edit_made_after_the_write(
     else:
         assert "cannot restore" in str(error.value)
         assert ".arbiter.env" in str(error.value)
-    assert env_file.read_text(encoding="utf-8") == "MINE=1\n"
+    assert env_file.read_text(encoding="utf-8") == edit
 
 
 @pytest.mark.parametrize("partial", [b"", b"# m"])
@@ -470,7 +489,9 @@ def test_check_uses_new_secrets_and_never_returns_them(
     assert not draft.check().problems
 
 
-def test_secret_is_hidden_when_a_setting_shows_it(config_dir: Path) -> None:
+def test_secret_is_hidden_when_a_setting_shows_it(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _activate(config_dir)
     draft = _draft(config_dir)
     account = draft.account_file("smtp", "bot")
@@ -478,6 +499,19 @@ def test_secret_is_hidden_when_a_setting_shows_it(config_dir: Path) -> None:
     draft.set_value(account, ["port"], "${oc.env:SMTP_BOT_ACCOUNT_PASSWORD}")
     (problem,) = draft.check().problems
     assert problem.setting == "port" and "'<hidden>'" in problem.message
+    # A password from the environment of this process, or from a secret file.
+    monkeypatch.setenv("SMTP_BOT_ACCOUNT_PASSWORD", "process password")
+    (problem,) = draft.check().problems
+    assert "'<hidden>'" in problem.message
+    secret_file = config_dir / "secret.txt"
+    secret_file.write_text("file password\n", encoding="utf-8")
+    draft.set_value(
+        account, ["password"], "${secret_file:${arbiter.config_dir:}/secret.txt}"
+    )
+    for reference in ("${.password}", draft.text(account).split("password: ")[1]):
+        draft.set_value(account, ["port"], reference.splitlines()[0])
+        (problem,) = draft.check().problems
+        assert problem.setting == "port" and "'<hidden>'" in problem.message
     # The same applies to a password that is written in the config file.
     draft.set_value(account, ["password"], "another password")
     draft.set_value(account, ["port"], "${.password}")
@@ -485,26 +519,52 @@ def test_secret_is_hidden_when_a_setting_shows_it(config_dir: Path) -> None:
     assert problem.setting == "port" and "'<hidden>'" in problem.message
 
 
-def test_set_secret_uses_the_variable_of_the_account(config_dir: Path) -> None:
+def test_set_secret_uses_the_variable_of_the_account(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     draft = _draft(config_dir)
     account = draft.account_file("smtp", "bot")
     before = draft.text(account)
     keys = ["password"]
-    assert draft.secret_state("smtp", "bot", keys) == "not set"
-    name = draft.set_secret("smtp", "bot", keys, SECRET)
+    assert draft.secret_state(account, keys) == "not set"
+    name = draft.set_secret(account, keys, SECRET)
     assert name == "SMTP_BOT_ACCOUNT_PASSWORD"
-    assert draft.secret_state("smtp", "bot", keys) == "set"
+    assert draft.secret_state(account, keys) == "set"
     assert draft.text(account) == before
 
     draft.set_value(account, keys, "old password")
-    assert draft.secret_state("smtp", "bot", keys) == "in the config file"
-    assert draft.set_secret("smtp", "bot", keys, SECRET) == name
+    assert draft.secret_state(account, keys) == "in the config file"
+    assert draft.set_secret(account, keys, SECRET) == name
     assert draft.text(account) == before
 
     draft.set_value(account, keys, "${oc.env:SHARED}")
-    assert draft.set_secret("smtp", "bot", keys, SECRET) == "SHARED"
+    assert draft.set_secret(account, keys, SECRET) == "SHARED"
     draft.set_value(account, keys, "${secret_file:/run/secret}")
-    assert draft.secret_state("smtp", "bot", keys) == "set"
+    assert draft.secret_state(account, keys) == "set"
+
+    # Another setting already uses the usual name.
+    draft.set_value(account, ["guidance"], f"${{oc.env:{name}}}")
+    assert draft.set_secret(account, keys, SECRET) == f"{name}_2"
+    monkeypatch.setenv(f"{name}_3", "process value")
+    draft.set_value(account, ["guidance"], f"${{oc.env:{name}}} ${{oc.env:{name}_2}}")
+    draft.set_value(account, keys, "literal")
+    assert draft.set_secret(account, keys, SECRET) == f"{name}_4"
+    policy = draft.policy_file("smtp", "bot_policy")
+    name = draft.set_secret(policy, ["keys", "a.b", "token"], SECRET)
+    assert name == "SMTP_BOT_POLICY_KEYS_A_B_TOKEN"
+
+
+def test_policy_names_are_the_names_that_an_account_can_use(config_dir: Path) -> None:
+    draft = _draft(config_dir)
+    text = draft.text(draft.policy_file("smtp", "bot_policy"))
+    draft.set_text(draft.policy_file("smtp", "new"), "limits: {}\n")
+    # A file with the name of the account can give its policy another name.
+    draft.set_text(draft.policy_file("smtp", "bot"), text.replace("bot_policy", "x"))
+    assert draft.policy_names("smtp", "bot") == ["bot_policy", "new", "x"]
+    assert draft.policy_names("smtp", "other") == ["bot_policy", "new"]
+    # The account would find this file for "x", but it holds another policy.
+    draft.set_text(draft.policy_file("smtp", "x"), text.replace("bot_policy", "y"))
+    assert draft.policy_names("smtp", "bot") == ["bot_policy", "new"]
 
 
 def test_preview_hides_a_password_in_the_config_file(
@@ -523,7 +583,8 @@ def test_preview_hides_a_password_in_the_config_file(
         "-from_name: Arbiter",
         "+from_name: not <hidden>",
     )
-    assert 'password"' not in repr(change)
+    assert "first password" not in repr(change)
+    assert "second password" not in repr(change)
     draft.set_text(account, "password: [\n")
     (change,) = draft.changes()
     assert change.hidden and not change.lines
@@ -567,6 +628,7 @@ def test_live_test_uses_the_draft_and_only_the_changed_account(
     assert SECRET not in result.message
     named = _draft(config_dir).check(live=True, accounts=[("smtp", "other")])
     assert [item.account for item in named.live] == ["other"]
+    assert named.live[0].message == "SMTP_OTHER_ACCOUNT_USERNAME is not set"
     assert _contents(config_dir) == saved
 
 
@@ -658,6 +720,46 @@ def test_set_env_adds_the_env_file_setting(config_dir: Path) -> None:
         "arbiter-server.yaml",
         ".arbiter.env",
     ]
+
+
+def test_form_field_that_uses_a_variable(config_dir: Path) -> None:
+    draft = _draft(config_dir)
+    account = draft.account_file("smtp", "bot")
+    before = draft.text(account)
+    shown = draft.shown_env_names()
+    assert "SMTP_BOT_ACCOUNT_PORT" in shown
+    assert "SMTP_BOT_ACCOUNT_PASSWORD" not in shown
+    field = draft.field_value(account, ["port"], shown)
+    assert (field.value, field.env_default) == (None, "587")
+    draft.set_field(account, ["port"], 465, shown)
+    assert draft.field_value(account, ["port"], shown).value == "465"
+    (change,) = draft.changes()
+    assert change.lines == ("+SMTP_BOT_ACCOUNT_PORT=465",)
+    draft.set_field(account, ["port"], None, shown)
+    assert draft.changes() == () and draft.text(account) == before
+    password = draft.field_value(account, ["password"], shown)
+    assert password.env_name is None
+    assert password.value == "${oc.env:SMTP_BOT_ACCOUNT_PASSWORD}"
+
+
+def test_changed_policy_of_an_active_account_is_activated(config_dir: Path) -> None:
+    _activate(config_dir)
+    draft = _draft(config_dir)
+    policy = draft.text(draft.policy_file("smtp", "bot_policy"))
+    draft.set_text(
+        draft.policy_file("smtp", "strict"), policy.replace("bot_policy", "strict")
+    )
+    draft.set_policy("smtp", "bot", "strict")
+    plugins = draft.text(config_dir / "plugins.yaml")
+    assert "smtp/strict" in plugins and "smtp/bot_policy" not in plugins
+    assert draft.check().problems == ()
+
+
+def test_cancelled_check_stops(config_dir: Path) -> None:
+    cancel = Event()
+    cancel.set()
+    check = _draft(config_dir).check(cancel=cancel)
+    assert "cancelled" in check.problems[0].message
 
 
 @pytest.mark.parametrize("failure", ["timeout", "crash"])
