@@ -187,7 +187,7 @@ class BlockingStreamingResponse(Response):
 
     def __init__(
         self,
-        work: HTTPWork,
+        work: HTTPWork | AdmittedWork,
         prepare: Callable[[], tuple[Response, Generator[bytes, None, None]]],
         error_response: Callable[[Exception], Response],
     ) -> None:

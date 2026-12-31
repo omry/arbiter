@@ -208,6 +208,12 @@ server saves it also for a client that has only the `smtp` account. The result
 says only whether the copy was saved, the account name, the folder and, if it
 failed, the reason and the type of error.
 
+**Files are not available over this connection.** The operations that export an
+attachment or an original message are not shown, and calling one gives "not
+found". If another plugin tries to return a file, the call fails with
+`artifact_unavailable`. The operation itself may already have run, so check
+before you repeat it. The existing API still returns files.
+
 Grants belong to the configured name. A new password or another server under the
 same name keeps them. Use a new name if existing clients must not get the new
 account.

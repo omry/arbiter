@@ -13,13 +13,17 @@ import pytest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from h11 import RemoteProtocolError
 from omegaconf import OmegaConf
 from OpenSSL import SSL
 
-from arbiter_server.artifacts import PluginArtifactStore
+from arbiter_server.artifacts import (
+    ArtifactStore,
+    ClosedArtifactStore,
+    PluginArtifactStore,
+)
 from arbiter_server.blocking import BlockingOperationPool
 from arbiter_server.config import AppConfig
 from arbiter_server.http_work import HTTPWork
@@ -319,6 +323,7 @@ def _client(
     max_artifact_count: int | None = None,
     max_blocking_workers: int | None = None,
     native_transport: Any = None,
+    **internal: Any,
 ) -> ASGIClient:
     cfg = AppConfig()
     if native_transport is not None:
@@ -361,6 +366,7 @@ def _client(
     server = build_server(
         OmegaConf.structured(cfg),
         service_plugins=[cast(ServicePlugin, plugin or FakePlugin())],
+        **internal,
     )
     return ASGIClient(cast(ASGIApp, server.app))
 
@@ -2089,3 +2095,158 @@ def test_production_serves_no_private_requests(tmp_path):
         assert protocol(None, state, {}).limits.max_handshake_bytes == 256 * 1024
 
     asyncio.run(exercise())
+
+
+class ForgingPlugin(FakePlugin):
+    """It returns what it is told to, for example a descriptor that it made up."""
+
+    result: object = None
+
+    def invoke_operation(self, operation, arguments, context):
+        return self.result
+
+
+@pytest.fixture
+def closed(tmp_path, monkeypatch):
+    """A server with closed files, over the storage of one that served them."""
+    old = _client(tmp_path)
+    made = old.post(
+        "/api/v1/operations/echo:make_artifact", json={"args": {"content": "secret"}}
+    ).json()["result"]["artifact"]
+    assert old.get(made["url"]).status_code == 200
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("a closed server used the artifact store")
+
+    for name in ("__init__", "_storage_lock", "create", "inspect", "open_once"):
+        monkeypatch.setattr(ArtifactStore, name, forbidden)
+    yield (
+        lambda plugin=None: _client(
+            tmp_path,
+            plugin=plugin,
+            artifact_store=ClosedArtifactStore(max_artifact_bytes=9),
+        ),
+        made,
+    )
+    after = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    assert after == before
+
+
+def test_closed_files_have_no_route_and_no_way_to_be_made(closed):
+    build, made = closed
+    client = build()
+    url = urlparse(made["url"])
+    for path in (url.path, url.path + "/content", url.path + "/", url.path + "/raw"):
+        for target in (path, f"{path}?{url.query}"):
+            assert client.get(target).status_code == 404
+            assert client.head(target).status_code == 404
+    reply = client.post(
+        "/api/v1/operations/echo:make_artifact", json={"args": {"content": "new"}}
+    )
+    assert reply.status_code == 403
+    assert reply.json()["error"] == {
+        "code": "policy_denied",
+        "message": "This server does not return files yet.",
+        "plugin": "echo",
+        "domain_code": "artifact_unavailable",
+        "retry": {"transient": "no", "replay": "unknown"},
+    }
+    policy = client.get("/api/v1/operations/echo:make_artifact").json()[
+        "artifact_policy"
+    ]
+    assert policy["available"] is False and policy["max_artifact_bytes"] == 9
+    # Everything else works as before.
+    repeated = client.post(
+        "/api/v1/operations/echo:repeat", json={"args": {"text": "a", "times": 2}}
+    )
+    assert repeated.json() == {
+        "result": {"text": "aa"},
+        "artifacts": [],
+        "warnings": [],
+    }
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        lambda file: [file],
+        lambda file: {"messages": [{"files": [[file]]}]},
+        lambda file: {"artifact": {"artifact": file}},
+        lambda file: {"artifacts": {"artifacts": [file]}},
+        lambda file: {"artifact": {**file, "id": 7}},
+        lambda file: {"artifact": {"content_url": file["url"]}},
+        lambda file: {"file": {"url": file["url"].replace("?nonce", "?NONCE")}},
+        lambda file: {"file": {"url": file["url"].replace("?nonce", "#nonce")}},
+        lambda file: {"file": {"url": "https://other.invalid" + file["url"]}},
+        lambda file: {"account": "a", "delivery": "arbiter_artifact"},
+    ],
+)
+def test_closed_server_finds_a_file_reference_at_any_place(closed, place):
+    build, made = closed
+    plugin = ForgingPlugin()
+    path = made["url"][made["url"].index("/api/") :]
+    plugin.result = place({**made, "url": path})
+    reply = build(plugin).post(
+        "/api/v1/operations/echo:repeat", json={"args": {"text": "a"}}
+    )
+    assert reply.status_code == 403
+    error = reply.json()["error"]
+    assert error["domain_code"] == "artifact_unavailable"
+    assert error["retry"] == {"transient": "no", "replay": "unsafe"}
+    assert made["id"].encode() not in reply.content
+
+
+@pytest.mark.parametrize("place", ["artifact", "artifacts", "second"])
+@pytest.mark.parametrize("change", [{}, {"size": "?"}, {"handling": None}])
+def test_closed_server_refuses_a_descriptor_that_a_plugin_returns(
+    closed, place, change
+):
+    build, made = closed
+    plugin = ForgingPlugin()
+    descriptor = {**made, **change}
+    plugin.result = {
+        "artifact": {"artifact": descriptor},
+        "artifacts": {"artifacts": [descriptor]},
+        "second": {"artifact": {"id": "x"}, "artifacts": ["x", descriptor]},
+    }[place]
+    reply = build(plugin).post(
+        "/api/v1/operations/echo:repeat", json={"args": {"text": "a"}}
+    )
+    assert reply.status_code == 403
+    error = reply.json()["error"]
+    # The plugin did its work, so the client must not simply try again.
+    assert error["domain_code"] == "artifact_unavailable"
+    assert error["retry"] == {"transient": "no", "replay": "unsafe"}
+    for secret in (made["id"], parse_qs(urlparse(made["url"]).query)["nonce"][0]):
+        assert secret.encode() not in reply.content
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"artifact": "a word"},
+        {"artifacts": 3},
+        {"artifacts": [{"id": "a"}]},
+        {"id": "a", "url": "https://example.org/artifacts/1?nonce=b"},
+        {"text": "See /api/v1/artifacts/a?nonce=b", "delivery": "mail"},
+        [{"url": None}, "/api/v1/artifacts/a?nonce=b"],
+    ],
+)
+def test_closed_server_returns_ordinary_results_with_these_names(closed, result):
+    build, _ = closed
+    plugin = ForgingPlugin()
+    plugin.result = result
+    reply = build(plugin).post(
+        "/api/v1/operations/echo:repeat", json={"args": {"text": "a"}}
+    )
+    assert reply.json() == {"result": result, "artifacts": [], "warnings": []}
+
+
+def test_ordinary_server_says_nothing_new_about_files(tmp_path):
+    policy = (
+        _client(tmp_path)
+        .get("/api/v1/operations/echo:make_artifact")
+        .json()["artifact_policy"]
+    )
+    assert "available" not in policy
