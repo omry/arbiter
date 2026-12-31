@@ -20,8 +20,8 @@ the permissions that you would accept in that case.
 ## Set it up
 
 1. [Enroll the account](./configure#enroll-the-account).
-2. Install `jq` and the `arbiter` client. To receive files, the server must be newer than
-   0.9.4.dev6.
+2. Install `jq` and the `arbiter` client. To receive files, the server must be
+   0.9.4.dev7 or newer.
 3. Get [`whatsapp-agent.sh`](https://github.com/omry/arbiter/blob/main/examples/whatsapp-agent/whatsapp-agent.sh).
    It runs on Linux and macOS. Change `account` if yours has a different name.
 4. Start it, then send your agent a message in WhatsApp:
