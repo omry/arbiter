@@ -995,7 +995,8 @@ def _stream(handler, **kwargs):
     """A carrier in stream mode, as a private peer composes it."""
     limits = Limits(**kwargs)
     owner = PairingResponder(EnrollmentRequests(), limits)
-    transport = Transport()
+    transport: Any = Transport()
+    transport.get_extra_info = lambda _name: None  # No outer TLS.
     carrier = PairingProtocol(
         None,
         SimpleNamespace(connections=set(), tasks=set()),

@@ -425,6 +425,12 @@ def test_total_exchange_budget_includes_handshake_and_exact_boundary(encrypt):
         ("max_handshake_bytes", -1),
         ("handshake_timeout_seconds", float("nan")),
         ("handshake_timeout_seconds", False),
+        ("request_receive_timeout", 0),
+        ("request_receive_timeout", -1.0),
+        ("request_receive_timeout", True),
+        ("request_receive_timeout", "30"),
+        ("request_receive_timeout", float("inf")),
+        ("request_receive_timeout", float("nan")),
     ],
 )
 def test_native_limits_reject_invalid_values(field, value):
@@ -437,6 +443,8 @@ def test_native_limits_have_configured_approved_defaults_and_copy_validation():
     assert config.arbiter.limits.native_transport.max_connections == 16
     assert config.arbiter.limits.native_transport.max_handshakes == 4
     assert config.arbiter.limits.native_transport.handshake_timeout_seconds == 10
+    assert config.arbiter.limits.native_transport.request_receive_timeout == 30
+    assert Limits(request_receive_timeout=2).request_receive_timeout == 2
     limits = Limits()
     limits.max_connections = 0
     with pytest.raises(ValueError):
