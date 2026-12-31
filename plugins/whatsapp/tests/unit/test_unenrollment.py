@@ -395,3 +395,22 @@ def test_invalid_token_during_enrollment_publishes_nothing(tmp_path):
         admin.run("enroll", FIRST, lambda: "bad-token", no_output)
     assert error.value.domain_code == "credential_rejected"
     assert store.optional(FIRST) is None
+
+
+def test_startup_check_does_not_fail_while_an_agent_receives_updates(tmp_path):
+    _, store, provider, _ = enrolled(tmp_path)
+    runtime = WhatsAppRuntime(
+        {"first": {"credential": FIRST}},
+        {"default": {}},
+        ServiceRuntimeContext(
+            dependencies={
+                "plugin_storage": PluginStorage(plugin_name="whatsapp", root=tmp_path),
+                "whatsapp_client": provider,
+            }
+        ),
+    )
+    calls = len(provider.calls)
+    with lock_in_other_process(store, reference_key(FIRST) + ".poll"):
+        result = runtime.test_accounts()["first"]
+    assert result["status"] == "skipped" and "in use" in result["message"]
+    assert len(provider.calls) == calls

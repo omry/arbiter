@@ -131,7 +131,14 @@ class WhatsAppRuntime:
                         raise failure("upstream_protocol_error", "identity_changed")
                 result[name] = {"status": "ok"}
             except OperationError as error:
-                result[name] = {"status": "failed", "message": error.message}
+                if error.domain_code == "account_busy":
+                    # An agent can receive updates as soon as the server starts.
+                    result[name] = {
+                        "status": "skipped",
+                        "message": "The account is in use, so it was not checked.",
+                    }
+                else:
+                    result[name] = {"status": "failed", "message": error.message}
         return result
 
 
