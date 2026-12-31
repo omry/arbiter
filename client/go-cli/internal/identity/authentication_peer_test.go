@@ -249,6 +249,16 @@ func TestPythonNativeHTTPPeer(t *testing.T) {
 		// The outer connection is complete. The inner server never answers.
 		budgets(2*time.Second, time.Minute, time.Minute)
 		timedOut(send(), "connection")
+	case "early-reply":
+		// The server answers without reading most of this body.
+		large := map[string]any{"body": strings.Repeat("x", 900_000)}
+		for range 5 {
+			_, err := api.RunOperation(context.Background(), "smtp:send_email", large)
+			var refused arbiterhttp.APIError
+			if !errors.As(err, &refused) || refused.StatusCode != 404 || len(refused.Message) != 60_000 {
+				t.Fatal("early reply lost: ", err)
+			}
+		}
 	case "long-call":
 		// The call takes longer than the connect budget.
 		budgets(3*time.Second, 20*time.Second, time.Minute)

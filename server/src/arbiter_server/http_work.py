@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Generator
-from concurrent.futures import CancelledError
-from contextlib import closing
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from concurrent.futures import CancelledError, Future
+from contextlib import asynccontextmanager, closing
 import inspect
+import queue
 import threading
 from typing import Any, TypeVar
 
@@ -74,19 +75,102 @@ class LoopBridge:
             self._loop.call_soon_threadsafe(task.cancel)
 
 
+class AdmittedWork:
+    """One worker that a request already owns. It runs the request's steps."""
+
+    def __init__(self) -> None:
+        self._steps: queue.SimpleQueue[Callable[[LoopBridge], None] | None] = (
+            queue.SimpleQueue()
+        )
+        self._started = asyncio.Event()
+        self._ended = False
+
+    async def run(self, operation: Callable[[LoopBridge], Result]) -> Result:
+        """Like ``HTTPWork.run``, but never refused for want of a worker."""
+        if self._ended:
+            raise RuntimeError("Admitted work has ended")
+        future: Future[Result] = Future()
+
+        def step(bridge: LoopBridge) -> None:
+            if not future.set_running_or_notify_cancel():
+                return
+            try:
+                result = operation(bridge)
+            except BaseException as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+
+        self._steps.put(step)
+        return await asyncio.wrap_future(future)
+
+    def _serve(self, bridge: LoopBridge) -> None:
+        async def start() -> None:
+            self._started.set()
+
+        bridge.call(start())
+        while (step := self._steps.get()) is not None:
+            step(bridge)
+
+    def _end(self) -> None:
+        self._ended = True
+        self._steps.put(None)
+
+
 class HTTPWork:
     def __init__(self, pool: BlockingOperationPool) -> None:
         self._pool = pool
         self._bridges: set[LoopBridge] = set()
 
-    async def run(self, operation: Callable[[LoopBridge], Result]) -> Result:
+    async def run(
+        self,
+        operation: Callable[[LoopBridge], Result],
+        *,
+        on_finished: Callable[[], None] | None = None,
+    ) -> Result:
         bridge = LoopBridge()
         self._bridges.add(bridge)
         try:
-            return await self._pool.run(lambda: operation(bridge))
+            return await self._pool.run(
+                lambda: operation(bridge), on_finished=on_finished
+            )
         finally:
             bridge.stop()
             self._bridges.discard(bridge)
+
+    @asynccontextmanager
+    async def admit(
+        self, *, on_finished: Callable[[], None] | None = None
+    ) -> AsyncGenerator[AdmittedWork, None]:
+        """Take a worker now, before the request body, or refuse at once.
+
+        ``on_finished`` runs once, when the worker has really ended. That can be
+        after a cancelled request has left this context.
+        """
+        admitted, submitted = AdmittedWork(), False
+
+        async def submit() -> None:
+            nonlocal submitted
+            submitted = True
+            await self.run(admitted._serve, on_finished=on_finished)
+
+        worker = asyncio.create_task(submit())
+        started = asyncio.create_task(admitted._started.wait())
+        try:
+            await asyncio.wait((worker, started), return_when=asyncio.FIRST_COMPLETED)
+            if worker.done():
+                await worker
+                raise RuntimeError("Operation worker ended early")
+            yield admitted
+            admitted._end()
+            await worker
+        finally:
+            admitted._end()
+            worker.cancel()
+            started.cancel()
+            await asyncio.gather(worker, started, return_exceptions=True)
+            if not submitted and on_finished is not None:
+                on_finished()  # Cancelled before the pool ever saw it.
 
     def close(self) -> None:
         for bridge in tuple(self._bridges):

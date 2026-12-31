@@ -28,7 +28,10 @@ from arbiter_server import authority, local_control
 from arbiter_server.control_tls import ALPN as CONTROL_ALPN
 from arbiter_server.credentials import AccessCandidate, is_accepted
 from arbiter_server.limits import NativeTransportLimitsConfig
+from arbiter_server.blocking import BlockingOperationPool
+from arbiter_server.http_work import HTTPWork
 from arbiter_server.main import HEALTH_ROUTE, _generate_self_signed_tls_certificate
+from arbiter_server.native_http import private_requests
 from arbiter_server.native_stream import NATIVE_ALPN, NativeTLS
 from arbiter_server.pairing_carrier import CONTROL_PATH, protocol_factory
 from server.tests.integration.test_cli_entrypoint import (
@@ -537,3 +540,94 @@ def test_enrolled_client_reaches_its_server_through_passthrough(
             },
         )
     assert len(requests) == 2 and len(set(candidates)) == 1
+
+
+@pytest.mark.parametrize("outer_tls", [False, True], ids=["proxy", "outer-tls"])
+@pytest.mark.parametrize("mode", ["ok", "large", "early-reply", "full", "cancel"])
+def test_go_request_owns_one_worker(
+    tmp_path, private_windows_test_parent, mode, outer_tls
+):
+    """The product's client and request reader, with an application of its own."""
+    if shutil.which("go") is None:
+        pytest.skip("go is not installed")
+    root = tmp_path / "server" / "authority"
+    authority.initialize_authority(root, recovery_file=tmp_path / "operator.json")
+    access = issue_access(root)
+    limits = NativeTransportLimitsConfig()
+    app = cast(Starlette, _client(tmp_path, native_transport=limits)._app)
+    pool = BlockingOperationPool(1)
+    work, calls, release = HTTPWork(pool), [], threading.Event()
+
+    async def sink(scope, receive, send):
+        async def read():
+            body = b""
+            while True:
+                message = await receive()
+                body += message["body"]
+                if not message["more_body"]:
+                    return body
+
+        def operation(bridge):
+            calls.append(scope["path"])
+            if mode == "early-reply":
+                error = {"code": "not_found", "message": "n" * 60_000}
+                return 404, {"error": error}
+            body = json.loads(bridge.call(read()))
+            if mode == "cancel":
+                release.wait(30)
+            return 200, {"seen": body["args"]["body"]}
+
+        status, reply = await scope["arbiter.work"].run(operation)
+        body = json.dumps(reply).encode()
+        headers = [(b"content-length", str(len(body)).encode())]
+        await send(
+            {"type": "http.response.start", "status": status, "headers": headers}
+        )
+        await send({"type": "http.response.body", "body": body})
+
+    cert, key = tmp_path / "outer.pem", tmp_path / "outer.key"
+    _generate_self_signed_tls_certificate(
+        cert_path=cert, key_path=key, names=("127.0.0.1",)
+    )
+    private = access.key.private_bytes(
+        serialization.Encoding.DER,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    fields = {
+        "Mode": {"large": "ok", "full": "abrupt"}.get(mode, mode),
+        "ServerID": access.server_id,
+        "Authority": base64.b64encode(access.authority).decode(),
+        "Access": base64.b64encode(access.certificate).decode(),
+        "Key": base64.b64encode(private).decode(),
+        "Secret": SECRET * 30_000 if mode == "large" else SECRET,
+    }
+    if mode == "full":
+        assert pool._slots.acquire(blocking=False)
+    options = {"ssl_certfile": str(cert), "ssl_keyfile": str(key)} if outer_tls else {}
+    handler = private_requests(root, sink, work, limits, max_body=1024 * 1024)
+    with live_server(
+        app,
+        http=app.state.native_http_protocol,
+        ws=protocol_factory(
+            app.state.pairing_responder, limits, continue_stream=handler
+        ),
+        **options,
+    ) as port:
+        if outer_tls:
+            run_http_peer(tmp_path, {"URL": f"https://127.0.0.1:{port}", **fields})
+        else:
+            with Relay(port, cert, key).running() as outer:
+                run_http_peer(tmp_path, {"URL": f"https://127.0.0.1:{outer}", **fields})
+        if mode == "cancel":
+            # The client is gone. Its worker still runs and keeps both slots.
+            time.sleep(0.5)
+            assert len(app.state.pairing_responder._leases) == len(pool._pending) == 1
+            release.set()
+        deadline = time.monotonic() + 5
+        while app.state.pairing_responder._leases or pool._pending:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+    work.close()
+    expected = {"early-reply": 5, "full": 0, "cancel": 1}.get(mode, 2)
+    assert calls == ["/api/v1/operations/smtp:send_email"] * expected

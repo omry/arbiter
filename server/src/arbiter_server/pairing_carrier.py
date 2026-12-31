@@ -102,6 +102,7 @@ class PairingProtocol(asyncio.Protocol):
         _loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
         self.responder = responder
+        # A copy: one carrier can lower its own limits, as ``NativeTLS`` does.
         self.limits = replace(limits)
         self.continue_pairing = continue_pairing
         self.continue_control = continue_control
@@ -122,7 +123,11 @@ class PairingProtocol(asyncio.Protocol):
         self.sent = 0
         self.control_started = self.loop.time()
         self.control_count = self.control_bytes = 0
-        self.accepted = self.closed = False
+        self.accepted = self.closed = self.lost = False
+        # Work that outlives the connection keeps the lease, see ``hold``.
+        self.holds = 0
+        # Set when a stream ends before its peer has sent everything.
+        self.discard_input = self.discarding = False
         self.control = False
         self.control_started_once = False
         # TLS keeps a copy of accepted ciphertext while it may also retain
@@ -166,9 +171,26 @@ class PairingProtocol(asyncio.Protocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         self.abort()
-        if self.lease is not None:
-            self.lease.close()
         self.connections.discard(self)
+        self._settle(lost=True)
+
+    def _settle(self, *, lost: bool = False, ended: int = 0) -> None:
+        """Give the lease back once the connection and all held work have ended."""
+        with self.responder._lock:
+            self.lost |= lost
+            self.holds -= ended
+            finished = self.lost and not self.holds
+        if finished and self.lease is not None:
+            self.lease.close()
+
+    def hold(self) -> Callable[[], None]:
+        """Keep the native slot until the returned function is called once.
+
+        A worker thread can call it, also after the connection has ended.
+        """
+        with self.responder._lock:
+            self.holds += 1
+        return partial(self._settle, ended=1)
 
     def eof_received(self) -> None:
         self.abort()
@@ -208,7 +230,7 @@ class PairingProtocol(asyncio.Protocol):
 
     def take_delivery(self, data: bytes, start: int) -> None:
         """Parse one delivery; ``start`` skips bytes the HTTP guard consumed."""
-        if self.closed:
+        if self.closed or self.discarding:
             return
         if self.stream is not None:
             if self.held:
@@ -550,6 +572,17 @@ class PairingProtocol(asyncio.Protocol):
             if not self.closed:
                 self._write(events.CloseConnection(code=1000))
                 assert self.transport is not None
+                if self.discard_input:
+                    # Closing with unread input resets the connection, and the
+                    # peer can lose the end of the reply. Wait until it hangs
+                    # up. The exchange timer bounds that.
+                    self.discarding = True
+                    if self.drain_turn is not None:
+                        self.drain_turn.cancel()
+                    self.staged.clear()
+                    self.held, self.held_offset = b"", 0
+                    self.transport.resume_reading()
+                    await self.closed_event.wait()
                 self.transport.close()
         except (Exception, asyncio.CancelledError):
             self.abort()
