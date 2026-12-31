@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "arbiter-skill"
-version = "0.9.4.dev7"
+version = "0.9.4.dev8"
 description = "Agent skill for Arbiter service access"
 requires-python = ">=3.11,<3.16"
 license = "MIT"
