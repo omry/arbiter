@@ -10,7 +10,6 @@ from errno import ECONNABORTED, EMFILE, ENFILE, ENOBUFS, ENOMEM
 import json
 import os
 from pathlib import Path
-import re
 import socket
 import sqlite3
 import stat
@@ -20,13 +19,19 @@ import time
 from typing import Any, AsyncGenerator, cast
 
 from . import authority as a
-from .live_authority import DENIAL_SECONDS, coordinator
+from .live_authority import (
+    DENIAL_SECONDS,
+    check_enrollment_id,
+    coordinator,
+    parse_grant,
+)
 
 MAX_MESSAGE = 64 * 1024
 MAX_CONNECTIONS = 16
 EXCHANGE_TIMEOUT = 10
-_UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _TRANSIENT = {ECONNABORTED, EMFILE, ENFILE, ENOBUFS, ENOMEM}
+# These take access away, so they go before other work. The fields they need.
+_URGENT = {"deny": {"enrollment_id"}, "grant-remove": {"enrollment_id", "grant"}}
 EnrollmentDispatch = Callable[[str, dict[str, object]], dict[str, object]]
 
 
@@ -273,9 +278,9 @@ class AuthorityControl:
         return self.work is not None and not self.work.done()
 
     async def response(self, value: dict[str, Any]) -> dict[str, object]:
-        if value.get("action") == "enrollment" and value.get("command") == "deny":
+        if value.get("action") == "enrollment" and str(value.get("command")) in _URGENT:
             try:
-                self.work = await self._denial(value)
+                self.work = await self._urgent(value)
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
         elif self.busy or self.live.denial_waits:
@@ -293,21 +298,18 @@ class AuthorityControl:
         except (OSError, ValueError, sqlite3.Error) as exc:
             return {"ok": False, "error": str(exc)}
 
-    async def _denial(self, value: dict[str, Any]) -> asyncio.Task[dict[str, Any]]:
+    async def _urgent(self, value: dict[str, Any]) -> asyncio.Task[dict[str, Any]]:
         """Wait only for work that already runs, then start before anything new."""
         arguments = value.get("arguments")
         if (
             set(value) != {"root", "action", "command", "arguments"}
             or value["root"] != str(self.root)
             or not isinstance(arguments, dict)
-            or set(arguments) != {"enrollment_id"}
+            or set(arguments) != _URGENT[value["command"]]
         ):
             raise a.AuthorityError("invalid enrollment control request")
-        enrollment = arguments["enrollment_id"]
-        if not isinstance(enrollment, str) or not _UUID.fullmatch(enrollment):
-            raise a.AuthorityError(
-                "give the exact enrollment ID from enrollment list --enrolled"
-            )
+        enrollment = check_enrollment_id(arguments["enrollment_id"])
+        grant = parse_grant(arguments["grant"]) if "grant" in arguments else None
         deadline = time.monotonic() + DENIAL_SECONDS
         with self.live.denial_place():
             while self.busy or not self.live.reserve_denial():
@@ -317,7 +319,9 @@ class AuthorityControl:
                     )
                 await asyncio.sleep(0.01)
             # No await between the reservation and its owner.
-            return asyncio.create_task(self.live.deny(self.root, enrollment, deadline))
+            return asyncio.create_task(
+                self.live.take_away(self.root, enrollment, grant, deadline)
+            )
 
     async def finish_work(self) -> bool:
         cancelled = False

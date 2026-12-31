@@ -288,6 +288,8 @@ def test_stale_private_socket_reconciles_but_unknown_file_is_preserved(tmp_path)
         b"[]",
         b'{"action":"status","action":"init"}',
         b'{"root":"other","action":"status"}',
+        b'{"root":"other","action":"enrollment","command":["deny"],"arguments":{}}',
+        b'{"root":"other","action":"enrollment","command":"deny","arguments":{}}',
     ],
 )
 def test_malformed_requests_close_and_capacity_recovers(tmp_path, data):
@@ -296,6 +298,7 @@ def test_malformed_requests_close_and_capacity_recovers(tmp_path, data):
     async def exercise():
         async with serve(root) as control:
             response = await wire(control, data)
+            assert response or b"deny" not in data
             if response:
                 assert struct.unpack("!I", response[:4])[0] == len(response) - 4
                 reply = json.loads(response[4:])
