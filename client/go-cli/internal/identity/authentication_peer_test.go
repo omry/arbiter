@@ -202,8 +202,8 @@ func TestPythonNativeHTTPPeer(t *testing.T) {
 		t.Fatal("invalid public fixture")
 	}
 	var input struct {
-		URL, Path, Mode, ServerID, Directory, Selector, Secret string
-		Authority, Access, Key                                 []byte
+		URL, Path, Mode, ServerID, Directory, Selector, Secret, Account string
+		Authority, Access, Key                                          []byte
 	}
 	if json.Unmarshal(raw, &input) != nil {
 		t.Fatal("invalid public fixture")
@@ -346,6 +346,18 @@ func TestPythonNativeHTTPPeer(t *testing.T) {
 			t.Fatal("slow upload failed: ", response.StatusCode, len(reply), err)
 		}
 		started = time.Now()
+	case "granted", "hidden", "no-access":
+		reply, err := api.RunOperation(context.Background(), "echo:send",
+			map[string]any{"account": input.Account, "text": input.Secret})
+		result, _ := reply["result"].(map[string]any)
+		var refused arbiterhttp.APIError
+		switch {
+		case input.Mode == "granted" && err == nil && result["sent"] == input.Secret:
+		case input.Mode == "hidden" && errors.As(err, &refused) && refused.StatusCode == 404 && refused.Code == "not_found":
+		case input.Mode == "no-access" && errors.As(err, &none) && none.Sent:
+		default:
+			t.Fatal("unexpected result: ", reply, err)
+		}
 	case "early-reply":
 		// The server answers without reading most of this body.
 		large := map[string]any{"body": strings.Repeat("x", 900_000)}

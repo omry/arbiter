@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from arbiter_server.errors import OperationError
 from arbiter_server.services import (
     CapabilityDescriptor,
     OperationCatalog,
@@ -248,3 +249,35 @@ def test_existing_validator_accepts_nested_dataclasses_and_rejects_unknown_field
     ]:
         with pytest.raises(OperationValidationError):
             _validate_operation_arguments("example:nested", NestedInput, arguments)
+
+
+def test_call_for_a_caller_sees_only_its_plugin_after_the_last_check() -> None:
+    events: list[object] = []
+
+    class Recording(ExamplePlugin):
+        def invoke_operation(self, operation, arguments, context):  # type: ignore[no-untyped-def]
+            events.append(sorted(context.runtimes.keys()))
+            return super().invoke_operation(operation, arguments, context)
+
+    catalog = OperationCatalog(
+        [Recording()],
+        ServicePluginContext(runtimes=RuntimeRegistry({"example": 1, "imap": 2})),
+        max_account_preview_limit=8,
+        max_operation_preview_limit=8,
+    )
+    catalog.invoke_operation("example:run", {"name": "demo"})
+    catalog.invoke_operation(
+        "example:run", {"name": "demo"}, enter=lambda: events.append("enter")
+    )
+    assert events == [["example", "imap"], "enter", ["example"]]
+
+    def refuse() -> None:
+        events.append("refused")
+        raise OperationError("resource_exhausted", "Try again.", transient="yes")
+
+    with pytest.raises(OperationError, match="Try again"):
+        catalog.invoke_operation("example:run", {"name": "demo"}, enter=refuse)
+    # Wrong arguments fail before the permission is even asked for.
+    with pytest.raises(ValueError):
+        catalog.invoke_operation("example:run", {"wrong": 1}, enter=refuse)
+    assert events[3:] == ["refused"]

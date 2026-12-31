@@ -31,6 +31,7 @@ from arbiter_server import authority, enrollment_receipt, generations, local_con
 from arbiter_server.control_tls import ALPN as CONTROL_ALPN
 from arbiter_server.credentials import AccessCandidate, is_accepted
 from arbiter_server.limits import NativeTransportLimitsConfig
+from arbiter_server.live_authority import INACTIVITY
 from arbiter_server.blocking import BlockingOperationPool
 from arbiter_server.http_work import HTTPWork
 from arbiter_server.main import (
@@ -53,6 +54,7 @@ from server.tests.integration.test_installed_enrollment import (
 )
 from server.tests.unit.conftest import private_windows_test_parent, tmp_path
 from server.tests.unit.test_artifact_http_admission import live_server
+from server.tests.unit.test_enrollment_live import SendPlugin
 from server.tests.unit.test_native_http_protocol import _client
 from server.tests.unit.test_native_stream import client_connection, issue_access
 
@@ -325,6 +327,105 @@ async def read_request(stream):
     while len(body) < int(headers.get("content-length", 0)):
         body += await stream.read()
     return lines[0], headers, body
+
+
+def test_enrolled_client_uses_only_its_granted_account(
+    tmp_path,
+    private_windows_test_parent,
+    packaged_arbiter_client_command: ClientCommand,
+    monkeypatch,
+    capsys,
+):
+    """Installed enrollment, the operator's commands and real private requests."""
+    journey = installed_journey(
+        tmp_path, packaged_arbiter_client_command, monkeypatch, "ok"
+    )
+    root = tmp_path / "server" / "authority"
+    limits, plugin = NativeTransportLimitsConfig(), SendPlugin()
+    app = cast(
+        Starlette, _client(tmp_path, native_transport=limits, plugin=plugin)._app
+    )
+    handler = private_requests(
+        root,
+        app.state.private_application,
+        app.state.http_work,
+        limits,
+        max_body=1024 * 1024,
+    )
+    cert, key = tmp_path / "grants.pem", tmp_path / "grants.key"
+    _generate_self_signed_tls_certificate(
+        cert_path=cert, key_path=key, names=("127.0.0.1",)
+    )
+
+    def operator(*command):
+        capsys.readouterr()
+        assert main(["enrollment", *command, "--state-dir", str(root)]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    with live_server(
+        app,
+        http=app.state.native_http_protocol,
+        ws=protocol_factory(
+            app.state.pairing_responder, limits, continue_stream=handler
+        ),
+        ssl_certfile=str(cert),
+        ssl_keyfile=str(key),
+    ) as port:
+
+        def client(mode, account="primary"):
+            run_http_peer(
+                tmp_path,
+                {
+                    "URL": f"https://127.0.0.1:{port}",
+                    "Mode": mode,
+                    "Account": account,
+                    "Directory": str(journey["directory"]),
+                    "Selector": journey["selector"],
+                },
+            )
+
+        (listed,) = operator("list", "--enrolled")["enrollments"]
+        exact = ["--enrollment-id", listed["enrollment_id"]]
+        grant = [*exact, "--grant", "echo/primary"]
+        assert listed["grants"] == []
+        client("hidden")
+        assert operator("grant", "add", *grant)["result"] == "added"
+        client("granted")
+        client("hidden", "other")
+        assert operator("grant", "remove", *grant)["result"] == "removed"
+        client("hidden")
+        operator("grant", "add", *grant)
+        operator("deny", *exact)
+        client("no-access")
+    assert plugin.calls == [{"account": "primary", "text": SECRET}]
+
+
+def enroll_access(root):
+    """An issued certificate with the live row that activation writes for it."""
+    access = issue_access(root)
+    now = int(time.time())
+    active = generations._control(root / generations.ACTIVE)
+    assert active is not None
+    with contextlib.closing(
+        sqlite3.connect(generations._database(root, active["active"]))
+    ) as db:
+        db.execute(
+            "INSERT INTO enrollments VALUES (?, x'00', 0, ?, ?, 'r', ?, ?, ?, 1)",
+            (
+                access.enrollment_id,
+                now + INACTIVITY,
+                access.enrollment_id,
+                access.server_id,
+                hashlib.sha256(access.certificate).hexdigest(),
+                now,
+            ),
+        )
+        db.execute(
+            "INSERT INTO agent_enrollments VALUES (?, ?)",
+            (access.agent_id, access.enrollment_id),
+        )
+        db.commit()
+    return access
 
 
 def run_http_peer(tmp_path, fields):
@@ -641,7 +742,7 @@ def test_go_request_owns_one_worker(
         pytest.skip("go is not installed")
     root = tmp_path / "server" / "authority"
     authority.initialize_authority(root, recovery_file=tmp_path / "operator.json")
-    access = issue_access(root)
+    access = enroll_access(root)
     limits = NativeTransportLimitsConfig()
     if mode in {"silent-body", "drip-body", "long-call"}:
         # The call below runs longer than both limits. They do not cover it.
@@ -741,7 +842,7 @@ def test_slow_client_behind_outer_tls_gets_the_whole_reply(
     monkeypatch.setattr("asyncio.constants.SSL_SHUTDOWN_TIMEOUT", 0.5)
     root = tmp_path / "server" / "authority"
     authority.initialize_authority(root, recovery_file=tmp_path / "operator.json")
-    access = issue_access(root)
+    access = enroll_access(root)
     limits = NativeTransportLimitsConfig()
     app = cast(Starlette, _client(tmp_path, native_transport=limits)._app)
     work, size = HTTPWork(BlockingOperationPool(1)), 60_000

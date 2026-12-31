@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+import logging
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -18,12 +19,23 @@ from h11 import (
     Request,
     Response,
 )
-from starlette.types import ASGIApp, Message
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from .http_work import HTTPWork
+from .authority import AuthorityBusy
+from .errors import OperationError
+from .http_work import AdmittedWork, HTTPWork
 from .limits import NativeTransportLimitsConfig
+from .live_authority import (
+    Caller,
+    NotPermitted,
+    coordinator,
+    read_permission,
+    refresh_contact,
+)
 from .native_stream import CHUNK, NativeTLS, TLSStream
 from .pairing_carrier import EXCHANGE_TIMEOUT, PairingProtocol
+
+LOGGER = logging.getLogger(__name__)
 
 # How long a reply may make no progress, in seconds. A running operation has its
 # own timeout and is not idle.
@@ -154,8 +166,9 @@ class _PrivateRequest:
         if message["type"] != "http.response.body":
             self.failed = True
             raise ValueError("Unsupported private response message")
-        if (body := message.get("body", b"")) and not self.head:
-            await self._write(Data(data=body))
+        body = b"" if self.head else message.get("body", b"")
+        for start in range(0, len(body), CHUNK):
+            await self._write(Data(data=body[start : start + CHUNK]))
         if not message.get("more_body", False):
             await self._write(EndOfMessage())
             self.replied = True
@@ -171,6 +184,8 @@ class _PrivateRequest:
         carrier = self.stream.carrier
         try:
             wire = self.parser.send(event) or b""
+            if isinstance(event, Response) and len(wire) > self.max_headers:
+                raise ValueError("Private response header exceeds the size limit")
             if self.has_body and not self.body_complete:
                 if wire:
                     await self.stream.write(wire)
@@ -192,6 +207,7 @@ async def serve_request(
     *,
     max_headers: int,
     max_body: int,
+    admit: Callable[[AdmittedWork], Awaitable[Caller]] | None = None,
 ) -> None:
     """Run ``app`` for one request that already owns a worker.
 
@@ -199,6 +215,8 @@ async def serve_request(
     worker pool and a failed application end the connection without a reply,
     because no check of the client's live enrollment has allowed one.
     ``scope["arbiter.work"]`` is the worker that the application must use.
+    ``admit`` checks the live enrollment on that worker, before the body, and its
+    result is ``scope["arbiter.caller"]``. Nothing else can set that value.
     """
     private = _PrivateRequest(stream, max_headers, max_body)
     request = await private.read_header()
@@ -206,6 +224,7 @@ async def serve_request(
     lease = stream.carrier.lease
     assert lease is not None
     async with work.admit(on_finished=lease.hold()) as admitted:
+        caller = {} if admit is None else {"arbiter.caller": await admit(admitted)}
         await app(
             {
                 "type": "http",
@@ -221,6 +240,7 @@ async def serve_request(
                 "client": None,
                 "server": None,
                 "arbiter.work": admitted,
+                **caller,
             },
             private.receive,
             private.send,
@@ -247,14 +267,71 @@ def private_requests(
     max_body: int,
 ) -> Callable[[PairingProtocol], Awaitable[None]]:
     """Serve ``app`` to enrolled clients. Private test peers use this only."""
+    live = coordinator(root)
 
     async def serve(carrier: PairingProtocol) -> None:
-        await serve_request(
-            await NativeTLS.accept(carrier, root),
-            app,
-            work,
-            max_headers=limits.max_headers_bytes,
-            max_body=max_body,
-        )
+        stream = await NativeTLS.accept(carrier, root)
+        client, outcome = stream.candidate, "no reply"
+
+        async def admit(admitted: AdmittedWork) -> Caller:
+            permission = await admitted.run(
+                lambda _bridge: read_permission(root, live, client)
+            )
+            # No await between the snapshot's return and its token.
+            token = live.admit(
+                client.enrollment_id, permission.epoch, carrier, permission.grants
+            )
+            if permission.contact_due:
+
+                def refresh(_bridge: object = None) -> bool:
+                    return refresh_contact(
+                        root, live, client.enrollment_id, permission.contact
+                    )
+
+                if not await admitted.run(refresh):
+                    admitted.at_end = refresh  # Once more, then never.
+            return Caller(
+                client.server_id,
+                client.agent_id,
+                client.enrollment_id,
+                client.certificate_sha256,
+                token,
+            )
+
+        async def observed(scope: Scope, receive: Receive, send: Send) -> None:
+            async def record(message: Message) -> None:
+                nonlocal outcome
+                await send(message)
+                if message["type"] == "http.response.start":
+                    outcome = f"status {message['status']}"
+
+            await app(scope, receive, record)
+
+        try:
+            await serve_request(
+                stream,
+                observed,
+                work,
+                max_headers=limits.max_headers_bytes,
+                max_body=max_body,
+                admit=admit,
+            )
+        except NotPermitted:
+            outcome = "not permitted"
+            raise
+        except (AuthorityBusy, OperationError):
+            outcome = "busy"
+            raise
+        finally:
+            # A failed write ends the carrier and cancels this task, so only the
+            # token still knows the reason.
+            if carrier.token is not None and carrier.token.revoked:
+                outcome = "access removed"
+            elif carrier.token is not None and carrier.token.waited:
+                outcome = "busy"
+            # Only these two values. A client controls neither of them.
+            LOGGER.info(
+                "native request: enrollment %s: %s", client.enrollment_id, outcome
+            )
 
     return serve

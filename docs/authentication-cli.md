@@ -131,8 +131,8 @@ server for its enrolled clients. For each one it shows the enrollment ID, the
 agent ID, the selector that the client printed, whether it is denied, the
 cutoff, the last contact, the end date of its access certificate and its
 accounts. It shows no key. Times are in UTC. Today nothing refreshes the last
-contact, so it is the time of the enrollment. The existing API does not use this
-state yet. If the saved record of a client is damaged, its row says so and
+contact of a real client, so it is the time of the enrollment. The existing API
+does not use this state yet. If the saved record of a client is damaged, its row says so and
 leaves out what cannot be read. Without `--enrolled` the command lists pending
 requests, as before.
 
@@ -148,11 +148,56 @@ sending that result at the moment of the denial, it stops, drops what it has not
 sent yet and closes the connection. Bytes that have already left the server
 cannot be recalled.
 
-A denial goes before other work. If something else is changing the database, or
-another local command is running, the denial waits for that and then runs next.
-Until then no other change or local command can start. This takes at most five
-seconds in total. If that is not enough, the command says that access was not
-changed. Only one denial can wait at a time.
+`arbiter-server enrollment grant add` and `enrollment grant remove` change the
+accounts of one enrolled client of a running server:
+
+```console
+arbiter-server enrollment grant add --enrollment-id ID --grant imap/personal --state-dir DIR
+arbiter-server enrollment grant remove --enrollment-id ID --grant imap/personal --state-dir DIR
+```
+
+**Grants do not restrict the existing API yet**, because that API does not check
+enrollments. Only a configured account can be added. An account can be removed
+also when it is no longer configured. Do that if its name may be used again
+later: a grant that is still stored would then be valid for the new account. The
+reply says whether something changed, and `no such grant found` if there was
+nothing to remove. Repeating a command is harmless. Adding a grant does not undo a
+denial.
+
+A denial and the removal of a grant go before other work. If something else is
+changing the database, or another local command is running, they wait until that
+has ended and then run next. Until then no other change or local command can
+start, and one that needs the database only now is told that it is busy. This
+takes at most five seconds in total. If that is not enough, the command says that
+access was not changed. Only one such command can wait at a time.
+
+An enrolled client can now also call an operation over its private connection,
+for private test peers only. The server decides in this order:
+
+- Before the request body, the enrollment must be live: known, not denied, before
+  its cutoff, and with exactly the certificate that it got at enrollment.
+  Otherwise, and also when the server is busy, the connection closes without any
+  reply.
+- If the client has no account for the requested plugin, it gets a plain "not
+  found" before its body is read. Everything else that it may not know about gets
+  the same reply: another account, a request without an account, and for now every
+  request that is not an operation.
+- An account counts only while it is configured, also if its grant is stored.
+- Directly before the plugin runs, the server checks the account once more. If the
+  account was removed or the client was denied, or if its connection has ended,
+  the operation does not run.
+- If that happens while the operation runs, the operation goes on, because it may
+  already have had an effect. The client gets no result.
+
+Such a call sees only its own plugin. So for now a reply or draft that needs the
+IMAP account behind an SMTP account does not work over this connection.
+
+A private request also updates the last contact and moves the cutoff to 180 days
+after it, at most once an hour. This never revives a denied or inactive client,
+and a request never fails because of it. For each private request of a verified
+client the server log has one line with the enrollment ID and the outcome, for
+example `status 200`, `not permitted`, `busy` or `access removed`. It has no key,
+no account and no content.
 
 Only one change of this database runs at a time. Any other change that is not a
 denial fails at once and says that the state is busy. A read in a running server
