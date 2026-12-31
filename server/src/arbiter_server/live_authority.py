@@ -328,22 +328,36 @@ class Token:
             self.waited = True  # For the log: the change can still roll back.
             raise a.AuthorityBusy("Access is being changed; try again later")
 
+    def visible(self, configured: Container[Grant]) -> set[Grant]:
+        """A stored grant means nothing while its account is not configured."""
+        return {grant for grant in self.available if grant in configured}
+
     async def bind(
         self, plugin: str, account: object, configured: Container[Grant]
-    ) -> bool:
-        """Depend on one exact grant, or say that the client does not have it.
+    ) -> set[Grant]:
+        """Depend on all that one call can use, or nothing if it is not allowed.
 
-        A stored grant means nothing while its account is not configured.
+        That is the exact account, and the account of the same name in every
+        other plugin, because the call can reach its runtime.
         """
-        if (
-            not isinstance(account, str)
-            or (plugin, account) not in configured
-            or (plugin, account) not in self.available
-        ):
-            return False
-        self.grants.add((plugin, account))
+        used = {grant for grant in self.visible(configured) if grant[1] == account}
+        if not any(name == plugin for name, _ in used):
+            return set()
+        self.grants |= used
         await self.enter()
-        return True
+        return used
+
+    async def discover(
+        self, configured: Container[Grant], plugin: str | None = None
+    ) -> set[Grant]:
+        """Depend on all that a reply can show, for one plugin or for all."""
+        shown = self.visible(configured)
+        if plugin is not None:
+            names = {account for name, account in shown if name == plugin}
+            shown = {grant for grant in shown if grant[1] in names}
+        self.grants |= shown
+        await self.enter()
+        return shown
 
     async def enter(self) -> None:
         """The last check before a plugin. It orders the call against a removal."""
@@ -376,11 +390,6 @@ class Caller:
     enrollment_id: str
     certificate_sha256: str
     token: Token
-
-    def may_use(self, plugin: str, configured: Container[Grant]) -> bool:
-        return any(
-            grant[0] == plugin and grant in configured for grant in self.token.available
-        )
 
 
 class Coordinator:
@@ -674,6 +683,8 @@ def parse_grant(value: object) -> Grant:
     if not isinstance(value, str) or value.count("/") != 1:
         raise a.AuthorityError("give the grant as PLUGIN/ACCOUNT")
     plugin, account = value.split("/")
+    if not plugin or not account:
+        raise a.AuthorityError("give the grant as PLUGIN/ACCOUNT")
     return plugin, account
 
 

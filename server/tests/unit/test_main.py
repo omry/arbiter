@@ -56,6 +56,8 @@ from arbiter_server.main import (
     service_plugin_names,
 )
 from arbiter_server.artifacts import ArtifactStore
+from arbiter_server.authority import AuthorityError
+from arbiter_server.live_authority import parse_grant
 from arbiter_server.plugins import discover_service_plugins
 from arbiter_imap import IMAPRuntime, IMAPServicePlugin
 from arbiter_imap.config import (
@@ -5750,3 +5752,21 @@ def test_targeted_check_keeps_referenced_nodes_lazy(
         main(["config", "check", "--live", "--plugin=imap", "--account=primary"]) == 0
     )
     assert doctor_checks == [["primary"]]
+
+
+@pytest.mark.parametrize("action", [[], ["add"], ["remove"]])
+def test_grant_help_says_what_replies_and_drafts_need(action, capsys):
+    with pytest.raises(SystemExit) as stopped:
+        main(["enrollment", "grant", *action, "--help"])
+    assert stopped.value.code == 0
+    assert (
+        "Email replies and drafts need the smtp account and the imap account of the "
+        "same name." in " ".join(capsys.readouterr().out.split())
+    )
+
+
+@pytest.mark.parametrize("grant", ["/", "/personal", "imap/", "imap", "imap/a/b", 1])
+def test_grant_needs_a_plugin_and_an_account(grant):
+    with pytest.raises(AuthorityError, match="PLUGIN/ACCOUNT"):
+        parse_grant(grant)
+    assert parse_grant("imap/personal") == ("imap", "personal")

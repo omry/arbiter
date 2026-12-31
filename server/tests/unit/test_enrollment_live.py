@@ -1341,7 +1341,12 @@ def test_hidden_accounts_and_routes_have_one_reply(tmp_path, monkeypatch, caplog
                 stream = await server.request(candidate, *private_post(path, **OWN))
                 assert stream.status == 404 and len(stream.parts) == 1, path
                 replies.add(stream.reply)
-            for path in ("/api/v1/plugins", "/api/v1/info", "/health", SEND):
+            for path in (
+                "/api/v1/plugins/imap",
+                "/api/v1/operations/imap:search",
+                "/api/v1/nothing",
+                "/health",
+            ):
                 stream = await server.request(
                     client, f"GET {path} HTTP/1.1\r\nHost: a\r\n\r\n".encode()
                 )
@@ -1566,7 +1571,7 @@ def test_contact_is_stored_once_an_hour_by_every_kind_of_request(tmp_path, monke
             discovery = b"GET /api/v1/plugins HTTP/1.1\r\nHost: a\r\n\r\n"
             for candidate, parts, status in (
                 (client, private_post(**OWN), 200),
-                (client, (discovery,), 404),
+                (client, (discovery,), 200),
                 (bare, private_post(**OWN), 404),
             ):
                 server.age(candidate, 3500)

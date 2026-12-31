@@ -358,6 +358,28 @@ func TestPythonNativeHTTPPeer(t *testing.T) {
 		default:
 			t.Fatal("unexpected result: ", reply, err)
 		}
+	case "shown", "nothing-shown":
+		// What the client can ask before it knows any name.
+		listed, err := api.Plugins(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		plugins, _ := listed["plugins"].([]any)
+		if input.Mode == "nothing-shown" && len(plugins) != 0 || input.Mode == "shown" && len(plugins) != 1 {
+			t.Fatal("wrong plugins: ", listed)
+		}
+		_, details := api.PluginDetails(context.Background(), "echo")
+		_, accounts := api.PluginAccounts(context.Background(), "echo")
+		_, account := api.PluginAccount(context.Background(), "echo", "primary")
+		_, policy := api.PluginPolicy(context.Background(), "echo", "primary_policy")
+		_, operations := api.PluginOperations(context.Background(), "echo")
+		_, operation := api.OperationDetails(context.Background(), "echo:send")
+		for _, err := range []error{details, accounts, account, policy, operations, operation} {
+			var refused arbiterhttp.APIError
+			if input.Mode == "shown" && err != nil || input.Mode == "nothing-shown" && (!errors.As(err, &refused) || refused.StatusCode != 404 || refused.Code != "not_found") {
+				t.Fatal("unexpected discovery: ", err)
+			}
+		}
 	case "early-reply":
 		// The server answers without reading most of this body.
 		large := map[string]any{"body": strings.Repeat("x", 900_000)}

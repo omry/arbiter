@@ -1,7 +1,14 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, ItemsView, KeysView, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    ItemsView,
+    KeysView,
+    Mapping,
+    Sequence,
+)
 from dataclasses import MISSING, Field, asdict, dataclass, field, fields, is_dataclass
 from types import UnionType
 from typing import Any, Literal, Protocol, TypeVar, Union, cast, get_args, get_origin
@@ -307,6 +314,9 @@ class OperationCatalog:
         if max_operation_preview_limit < 1:
             raise ValueError("max_operation_preview_limit must be >= 1")
         self._context = context
+        # Only a scoped catalog limits the accounts, or varies the context.
+        self._accounts: dict[str, set[str]] | None = None
+        self._contexts: dict[str, ServicePluginContext] = {}
         self._capabilities: dict[str, CapabilityDescriptor] = {}
         self._operations: dict[str, dict[str, OperationDescriptor]] = {}
         self._plugins: dict[str, ServicePlugin] = {}
@@ -314,19 +324,55 @@ class OperationCatalog:
         self._max_operation_preview_limit = max_operation_preview_limit
 
         for plugin in service_plugins:
-            capability = plugin.describe_capability(context)
-            if capability.name in self._capabilities:
-                raise RuntimeError(f"duplicate capability: {capability.name}")
-            operations: dict[str, OperationDescriptor] = {}
-            for operation in plugin.describe_operations(context):
-                if operation.name in operations:
-                    raise RuntimeError(
-                        f"duplicate operation for {capability.name}: {operation.name}"
-                    )
-                operations[operation.name] = operation
-            self._capabilities[capability.name] = capability
-            self._operations[capability.name] = operations
-            self._plugins[capability.name] = plugin
+            self._add(plugin, context)
+
+    def _add(self, plugin: ServicePlugin, context: ServicePluginContext) -> None:
+        capability = plugin.describe_capability(context)
+        if capability.name in self._capabilities:
+            raise RuntimeError(f"duplicate capability: {capability.name}")
+        operations: dict[str, OperationDescriptor] = {}
+        for operation in plugin.describe_operations(context):
+            if operation.name in operations:
+                raise RuntimeError(
+                    f"duplicate operation for {capability.name}: {operation.name}"
+                )
+            operations[operation.name] = operation
+        self._capabilities[capability.name] = capability
+        self._operations[capability.name] = operations
+        self._plugins[capability.name] = plugin
+        self._contexts[capability.name] = context
+
+    def scoped(self, grants: Collection[tuple[str, str]]) -> OperationCatalog:
+        """The same catalog for a caller that has only these plugin accounts.
+
+        A plugin sees the runtime of another one only if the caller has the same
+        account name in both. Without it, the plugin behaves as if the other one
+        were not configured.
+        """
+        result = OperationCatalog(
+            (),
+            self._context,
+            max_account_preview_limit=self._max_account_preview_limit,
+            max_operation_preview_limit=self._max_operation_preview_limit,
+        )
+        result._accounts = {}
+        for name, account in grants:
+            result._accounts.setdefault(name, set()).add(account)
+        runtimes = self._context.runtimes.runtimes
+        for name, plugin in self._plugins.items():
+            accounts = result._accounts.get(name)
+            if accounts:
+                visible = {
+                    other: runtimes[other]
+                    for other, names in result._accounts.items()
+                    if other in runtimes and names & accounts
+                }
+                result._add(plugin, ServicePluginContext(RuntimeRegistry(visible)))
+        return result
+
+    def has_operation(self, operation_ref: str) -> bool:
+        capability, _, operation = operation_ref.partition(":")
+        return operation in self._operations.get(capability, {})
 
     def list_capabilities(self) -> dict[str, object]:
         return {"capabilities": sorted(self._capabilities)}
@@ -464,8 +510,7 @@ class OperationCatalog:
     ) -> object:
         """Validate and call the plugin.
 
-        ``enter`` marks a call for one caller. It gives the last permission,
-        directly before the plugin, which then sees only its own runtime.
+        ``enter`` gives the last permission, directly before the plugin.
         """
         capability, operation = parse_operation_id(operation_ref)
         descriptor = self._require_operation(capability, operation)
@@ -474,18 +519,11 @@ class OperationCatalog:
             descriptor.input_schema,
             dict(arguments or {}),
         )
-        context = self._context
         if enter is not None:
-            runtimes = context.runtimes.runtimes
-            context = ServicePluginContext(
-                RuntimeRegistry(
-                    {name: runtimes[name] for name in (capability,) if name in runtimes}
-                )
-            )
             enter()
         try:
             return self._plugins[capability].invoke_operation(
-                operation, operation_arguments, context
+                operation, operation_arguments, self._contexts[capability]
             )
         except OperationError:
             raise
@@ -517,7 +555,9 @@ class OperationCatalog:
                 "allowed": None,
                 "why_not": "operation check is not supported by this capability",
             }
-        return check_operation(operation, operation_arguments, self._context)
+        return check_operation(
+            operation, operation_arguments, self._contexts[capability]
+        )
 
     def _require_capability(self, capability: str) -> CapabilityDescriptor:
         descriptor = self._capabilities.get(capability)
@@ -780,7 +820,15 @@ class OperationCatalog:
             raise RuntimeError(
                 f"capability account summaries must be a mapping: {capability}"
             )
-        return result
+        return self._visible_only(capability, result)
+
+    def _visible_only(
+        self, capability: str, accounts: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        if self._accounts is None:
+            return accounts
+        visible = self._accounts.get(capability, set())
+        return {name: value for name, value in accounts.items() if name in visible}
 
     def _account_tests(self, capability: str) -> Mapping[str, object]:
         runtime = self._context.runtimes.require_object(capability)
@@ -796,7 +844,7 @@ class OperationCatalog:
         result = test_accounts()
         if not isinstance(result, Mapping):
             raise RuntimeError(f"account tests must be a mapping: {capability}")
-        return result
+        return self._visible_only(capability, result)
 
 
 def operation_input_schema(schema: OperationInputSchema) -> dict[str, object]:
