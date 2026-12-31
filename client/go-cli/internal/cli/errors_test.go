@@ -508,3 +508,58 @@ func TestOperationRunRejectsStrayPositionalsWithoutInvoking(t *testing.T) {
 		})
 	}
 }
+
+// The exact text matters: other programs parse it.
+func TestServerErrorKeepsEveryValueInBothFormats(t *testing.T) {
+	for _, test := range []struct{ name, message, sent, json, yaml string }{
+		{"empty_collections", "Fixture failure.",
+			`{"empty_list":[],"empty_map":{},"nested":[[],{},null]}`,
+			`{"empty_list":[],"empty_map":{},"nested":[[],{},null]}`,
+			"    empty_list:\n      []\n    empty_map:\n      {}\n    nested:\n      -\n        []\n      - {}\n      - null\n"},
+		{"nul", "Fixture failure.", `{"text":"before\u0000after"}`,
+			`{"text":"before\u0000after"}`, "    text: \"before\\x00after\"\n"},
+		{"next_line", "Fixture failure.", `{"text":"before\u0085after"}`,
+			"{\"text\":\"before\u0085after\"}", "    text: \"before\\u0085after\"\n"},
+		{"line_separator", "Fixture failure.", `{"text":"before\u2028after"}`,
+			`{"text":"before\u2028after"}`, "    text: \"before\\u2028after\"\n"},
+		{"empty_public_message", "", `{"confirmed":false}`,
+			`{"confirmed":false}`, "    confirmed: false\n"},
+		{"large_integer", "Fixture failure.", `{"large_integer":9007199254740993}`,
+			`{"large_integer":9007199254740993}`, "    large_integer: 9007199254740993\n"},
+		{"merge_key", "Fixture failure.", `{"<<":"literal key"}`,
+			`{"\u003c\u003c":"literal key"}`, "    \"<<\": literal key\n"},
+		{"yaml_indicators", "Fixture failure.",
+			`{"%key":"%YAML","indicators":["%directive","&anchor","*alias","!tag","|block",">fold","@reserved","` + "`reserved`" + `","-dash","?question",":colon","[sequence]","{mapping}",",comma","#comment"]}`,
+			`{"%key":"%YAML","indicators":["%directive","\u0026anchor","*alias","!tag","|block","\u003efold","@reserved","` + "`reserved`" + `","-dash","?question",":colon","[sequence]","{mapping}",",comma","#comment"]}`,
+			"    \"%key\": \"%YAML\"\n    indicators:\n      - \"%directive\"\n      - \"&anchor\"\n      - \"*alias\"\n      - \"!tag\"\n" +
+				"      - \"|block\"\n      - \">fold\"\n      - \"@reserved\"\n      - \"`reserved`\"\n      - \"-dash\"\n      - \"?question\"\n" +
+				"      - \":colon\"\n      - \"[sequence]\"\n      - \"{mapping}\"\n      - \",comma\"\n      - \"#comment\"\n"},
+	} {
+		message := test.message
+		if message == "" {
+			message = `""`
+		}
+		want := map[string]string{
+			"json": `{"error":{"code":"plugin_error","details":` + test.json + `,"domain_code":"fixture","message":"` + test.message +
+				`","plugin":"echo","retry":{"replay":"unknown","transient":"no"}}}` + "\n",
+			"yaml": "error:\n  code: plugin_error\n  details:\n" + test.yaml + "  domain_code: fixture\n  message: " + message +
+				"\n  plugin: echo\n  retry:\n    replay: unknown\n    transient: \"no\"\n",
+		}
+		for format, text := range want {
+			t.Run(test.name+"/"+format, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"error":{"code":"plugin_error","message":"` + test.message +
+						`","plugin":"echo","domain_code":"fixture","details":` + test.sent + `,"retry":{"transient":"no","replay":"unknown"}}}`))
+				}))
+				defer server.Close()
+				home := t.TempDir()
+				result := runTestCLIWithHome(home, "arbiter.url="+server.URL, "--config-dir", filepath.Join(home, "config"), "plugins", "--"+format)
+				if result.code != 1 || result.stdout != "" || result.stderr != text {
+					t.Fatalf("exit %d, output %q, error:\n%q\nwant:\n%q", result.code, result.stdout, result.stderr, text)
+				}
+			})
+		}
+	}
+}

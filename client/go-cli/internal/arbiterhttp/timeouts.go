@@ -44,7 +44,9 @@ func ConfigureTimeouts(client *http.Client, connect, response, idle time.Duratio
 	}
 	if transport, ok := base.(*http.Transport); ok {
 		transport = transport.Clone()
-		transport.DialContext = (&net.Dialer{Timeout: connect, KeepAlive: 30 * time.Second}).DialContext
+		if transport.DialTLSContext == nil { // A private client keeps its own dial.
+			transport.DialContext = (&net.Dialer{Timeout: connect, KeepAlive: 30 * time.Second}).DialContext
+		}
 		transport.TLSHandshakeTimeout = connect
 		// The phase timer bounds headers for downloads and the entire response
 		// for API requests, including slow operations that return no early data.
@@ -206,6 +208,19 @@ func (t *requestTimer) close() {
 	t.cancel(nil)
 }
 
+type requestContextKey struct{}
+
+// requestContext returns the context that ends with the request. The standard
+// transport detaches a dial from it, so a dial would outlive its connect budget.
+// It also carries no trace: a WebSocket dial would report its outer connection
+// as the finished one and so end the connect budget too early.
+func requestContext(ctx context.Context) context.Context {
+	if request, ok := ctx.Value(requestContextKey{}).(context.Context); ok {
+		return request
+	}
+	return ctx
+}
+
 func (t *TimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	state := apiRequestStateFrom(req.Context())
 	shared := state != nil && t.ResponseTimeout > 0
@@ -233,9 +248,12 @@ func (t *TimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 	timer.arm(t.ConnectTimeout, "connection")
 	phaseMu.Unlock()
-	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+	// A verified private connection explains a missing reply itself.
+	var verified interface{ NoReply() error }
+	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
 		phaseMu.Lock()
 		defer phaseMu.Unlock()
+		verified, _ = info.Conn.(interface{ NoReply() error })
 		if budget != nil {
 			if remaining, started := budget.resume(); started {
 				timer.armWithErrorLimit(remaining, t.ResponseTimeout, "API response")
@@ -252,7 +270,8 @@ func (t *TimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		}
 		timer.arm(t.ConnectTimeout, "connection")
 	}}
-	resp, err := t.Base.RoundTrip(req.Clone(httptrace.WithClientTrace(ctx, trace)))
+	dialCtx := context.WithValue(ctx, requestContextKey{}, ctx)
+	resp, err := t.Base.RoundTrip(req.Clone(httptrace.WithClientTrace(dialCtx, trace)))
 	if err != nil {
 		cause := context.Cause(ctx)
 		if !shared {
@@ -260,6 +279,11 @@ func (t *TimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		}
 		if cause != nil {
 			return nil, cause
+		}
+		phaseMu.Lock()
+		defer phaseMu.Unlock()
+		if verified != nil {
+			return nil, verified.NoReply()
 		}
 		return nil, err
 	}

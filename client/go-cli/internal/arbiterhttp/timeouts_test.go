@@ -366,3 +366,24 @@ func TestTimeoutClientForwardsIdleConnectionCleanup(t *testing.T) {
 		t.Fatal("timeout wrapper hid idle connection cleanup")
 	}
 }
+
+func TestPrivateDialEndsWithTheConnectBudget(t *testing.T) {
+	ended := make(chan error, 1)
+	client := NewPrivateHTTPClient(func(ctx context.Context) (net.Conn, error) {
+		if httptrace.ContextClientTrace(ctx) != nil {
+			t.Error("a WebSocket dial would end the connect budget itself")
+		}
+		<-ctx.Done()
+		ended <- context.Cause(ctx)
+		return nil, context.Cause(ctx)
+	})
+	ConfigureTimeouts(client, 50*time.Millisecond, time.Minute, time.Minute)
+	_, err := client.Get("https://arbiter.test")
+	assertTimeout(t, err, "connection")
+	select {
+	case err := <-ended:
+		assertTimeout(t, err, "connection")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the dial outlived its request")
+	}
+}

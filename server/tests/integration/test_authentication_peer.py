@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 import hashlib
 import http.client
@@ -10,7 +11,9 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import ssl
 import subprocess
+import threading
 import time
 from typing import Any, cast
 from uuid import uuid4
@@ -28,6 +31,15 @@ from arbiter_server.limits import NativeTransportLimitsConfig
 from arbiter_server.main import HEALTH_ROUTE, _generate_self_signed_tls_certificate
 from arbiter_server.native_stream import NATIVE_ALPN, NativeTLS
 from arbiter_server.pairing_carrier import CONTROL_PATH, protocol_factory
+from server.tests.integration.test_cli_entrypoint import (
+    ClientCommand,
+    current_go_client_binary,
+    packaged_arbiter_client_command,
+)
+from server.tests.integration.test_installed_enrollment import (
+    fragmented_passthrough,
+    installed_journey,
+)
 from server.tests.unit.conftest import private_windows_test_parent, tmp_path
 from server.tests.unit.test_artifact_http_admission import live_server
 from server.tests.unit.test_native_http_protocol import _client
@@ -91,8 +103,10 @@ def test_go_peer_streams_both_ways(
             partial.append(True)
             raise ValueError("the server gives up")
         await stream.write(download)
-        await stream.close()
+        # The client checks the close notification. It can hang up as soon as it
+        # has that, which cancels the rest of this handler.
         finished.append(True)
+        await stream.close()
 
     options = {}
     if outer_tls:
@@ -221,3 +235,305 @@ def test_expired_server_certificate_refuses_only_native_handshakes(
         assert health.getresponse().status == 200
         health.close()
         assert local_control.request(root, "status", None, False)
+
+
+SECRET = "private operation text"
+PART = b"0123456789abcdef" * 64
+
+
+class Relay:
+    """An outer HTTPS proxy with its own certificate. It records all it can see."""
+
+    def __init__(self, port, cert, key):
+        self.upstream = port
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(cert, key)
+        self.seen = bytearray()
+        self.loop: Any = asyncio.new_event_loop()
+        self.tasks: list[asyncio.Task] = []
+        self.client: Any = None
+
+    async def pump(self, reader, writer):
+        try:
+            while data := await reader.read(65536):
+                self.seen.extend(data)
+                writer.write(data)
+                await writer.drain()
+        except (OSError, asyncio.CancelledError):
+            pass
+        finally:
+            writer.close()
+
+    async def connected(self, reader, writer):
+        self.client = writer
+        upstream = await asyncio.open_connection("127.0.0.1", self.upstream)
+        self.tasks += [
+            self.loop.create_task(self.pump(reader, upstream[1])),
+            self.loop.create_task(self.pump(upstream[0], writer)),
+        ]
+
+    def inject(self, frame):
+        """Send one outer WebSocket frame. The server must be silent meanwhile."""
+        self.loop.call_soon_threadsafe(self.client.write, frame)
+
+    @contextmanager
+    def running(self):
+        start = asyncio.start_server(
+            self.connected, "127.0.0.1", 0, ssl=self.context, ssl_shutdown_timeout=1
+        )
+        server = self.loop.run_until_complete(start)
+        thread = threading.Thread(target=self.loop.run_forever)
+        thread.start()
+        try:
+            yield server.sockets[0].getsockname()[1]
+        finally:
+
+            async def stop():
+                server.close()
+                for task in self.tasks:
+                    task.cancel()
+                await asyncio.gather(*self.tasks, return_exceptions=True)
+
+            asyncio.run_coroutine_threadsafe(stop(), self.loop).result(timeout=5)
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+            self.loop.close()
+
+
+async def read_request(stream):
+    raw = bytearray()
+    while b"\r\n\r\n" not in raw:
+        raw += await stream.read()
+    head, _, body = bytes(raw).partition(b"\r\n\r\n")
+    lines = head.decode().split("\r\n")
+    headers = {
+        name.lower(): value
+        for name, value in (line.split(": ", 1) for line in lines[1:])
+    }
+    while len(body) < int(headers.get("content-length", 0)):
+        body += await stream.read()
+    return lines[0], headers, body
+
+
+def run_http_peer(tmp_path, fields):
+    fixture = tmp_path / "http.json"
+    fixture.write_text(json.dumps({"Path": CONTROL_PATH, "Secret": SECRET, **fields}))
+    result = subprocess.run(
+        [
+            "go",
+            "test",
+            "-count=1",
+            "-v",
+            "-run",
+            "^TestPythonNativeHTTPPeer$",
+            "./internal/identity",
+        ],
+        cwd=Path(__file__).parents[3] / "client" / "go-cli",
+        env={**os.environ, "ARBITER_TEST_NATIVE_HTTP": str(fixture)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "--- PASS: TestPythonNativeHTTPPeer" in result.stdout
+
+
+async def answer(stream, requests, delay=0):
+    """Serve the one HTTP request of a private connection."""
+    line, headers, body = await read_request(stream)
+    requests.append((line, headers, body))
+    await asyncio.sleep(delay)
+    reply = json.dumps({"seen": json.loads(body)["args"]["body"]}).encode()
+    await stream.write(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        b"Connection: close\r\nContent-Length: %d\r\n\r\n%s" % (len(reply), reply)
+    )
+    await stream.close()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "ok",
+        "large",
+        "wrong-server",
+        "refused",
+        "notify",
+        "abrupt",
+        "proxy-close",
+        "connect",
+        "long-call",
+        "cancel",
+        "first-header",
+        "idle",
+        "progress",
+        "cut-body",
+    ],
+)
+def test_go_http_client_through_an_untrusted_proxy(
+    tmp_path, private_windows_test_parent, mode
+):
+    if shutil.which("go") is None:
+        pytest.skip("go is not installed")
+    root = tmp_path / "server" / "authority"
+    authority.initialize_authority(root, recovery_file=tmp_path / "operator.json")
+    access = issue_access(root, "portable" if mode == "refused" else "ok")
+    limits = NativeTransportLimitsConfig()
+    app = cast(Starlette, _client(tmp_path, native_transport=limits)._app)
+    requests: list[Any] = []
+    carriers = []
+
+    async def handler(carrier):
+        carriers.append(carrier)
+        if mode == "connect":
+            await asyncio.sleep(30)
+        stream = await NativeTLS.accept(carrier, root)
+        if mode in {"ok", "large", "long-call"}:
+            await answer(stream, requests, 4 if mode == "long-call" else 0)
+            return
+        requests.append(await read_request(stream))
+        if mode == "cancel":
+            await asyncio.sleep(30)
+        elif mode == "notify":
+            await stream.close()
+        elif mode == "abrupt":
+            raise ValueError("the server gives up")
+        elif mode == "proxy-close":
+            relay.inject(b"\x88\x02\x03\xe8")
+            await asyncio.sleep(30)
+        elif mode == "first-header":
+            while True:  # Pings are not progress.
+                relay.inject(b"\x89\x00")
+                await asyncio.sleep(0.1)
+        await stream.write(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n"
+            % (12 * len(PART))
+        )
+        for index in range(12 if mode == "progress" else 1):
+            await stream.write(PART)
+            await asyncio.sleep(0.4)
+        if mode == "idle":
+            await asyncio.sleep(30)
+        if mode == "cut-body":
+            raise ValueError("the server gives up")
+        await stream.close()
+
+    cert, key = tmp_path / "outer.pem", tmp_path / "outer.key"
+    _generate_self_signed_tls_certificate(
+        cert_path=cert, key_path=key, names=("proxy.invalid",)
+    )
+    server_id = str(uuid4()) if mode == "wrong-server" else access.server_id
+    private = access.key.private_bytes(
+        serialization.Encoding.DER,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    with live_server(
+        app,
+        http=app.state.native_http_protocol,
+        ws=protocol_factory(
+            app.state.pairing_responder, limits, continue_stream=handler
+        ),
+    ) as port:
+        relay = Relay(port, cert, key)
+        with relay.running() as outer:
+            run_http_peer(
+                tmp_path,
+                {
+                    "URL": f"https://127.0.0.1:{outer}",
+                    "Mode": "ok" if mode == "large" else mode,
+                    "ServerID": server_id,
+                    "Authority": base64.b64encode(access.authority).decode(),
+                    "Access": base64.b64encode(access.certificate).decode(),
+                    "Key": base64.b64encode(private).decode(),
+                    # More than the total that an unverified peer may send.
+                    "Secret": SECRET * 30_000 if mode == "large" else SECRET,
+                },
+            )
+            # Every end of the client frees the server at once.
+            deadline = time.monotonic() + 5
+            while app.state.pairing_responder._leases:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+    # Two calls use two connections. No other call is ever repeated.
+    calls = 2 if mode in {"ok", "large", "first-header"} else 1
+    assert len(carriers) == calls
+    assert len(requests) == (
+        0 if mode in {"wrong-server", "refused", "connect"} else calls
+    )
+    if mode == "ok":
+        for line, headers, body in requests:
+            assert line == "POST /api/v1/operations/smtp:send_email HTTP/1.1"
+            assert set(headers) == {
+                "host",
+                "user-agent",
+                "content-length",
+                "accept",
+                "content-type",
+                "accept-encoding",
+                "connection",
+            }
+            assert json.loads(body) == {"args": {"body": SECRET}}
+    seen = bytes(relay.seen)
+    assert seen.count(b"Sec-WebSocket-Key") == calls
+    for private in (
+        access.server_id.encode(),
+        access.agent_id.encode(),
+        access.enrollment_id.encode(),
+        access.certificate,
+        SECRET.encode(),
+        b"/api/v1/operations",
+        b"smtp",
+    ):
+        assert private not in seen
+
+
+def test_enrolled_client_reaches_its_server_through_passthrough(
+    tmp_path,
+    private_windows_test_parent,
+    packaged_arbiter_client_command: ClientCommand,
+    monkeypatch,
+):
+    """The installed client enrolls. Its saved record then opens the connection."""
+    journey = installed_journey(
+        tmp_path, packaged_arbiter_client_command, monkeypatch, "ok"
+    )
+    root = tmp_path / "server" / "authority"
+    limits = NativeTransportLimitsConfig()
+    app = cast(Starlette, _client(tmp_path, native_transport=limits)._app)
+    requests: list[Any] = []
+    candidates = []
+
+    async def handler(carrier):
+        stream = await NativeTLS.accept(carrier, root)
+        candidates.append(stream.candidate)
+        await answer(stream, requests)
+
+    # A new outer certificate and address do not change whom the client trusts.
+    cert, key = tmp_path / "new.pem", tmp_path / "new.key"
+    _generate_self_signed_tls_certificate(
+        cert_path=cert, key_path=key, names=("moved.invalid",)
+    )
+    with (
+        live_server(
+            app,
+            http=app.state.native_http_protocol,
+            ws=protocol_factory(
+                app.state.pairing_responder, limits, continue_stream=handler
+            ),
+            ssl_certfile=str(cert),
+            ssl_keyfile=str(key),
+        ) as port,
+        fragmented_passthrough(port) as (outer, _),
+    ):
+        run_http_peer(
+            tmp_path,
+            {
+                "URL": f"https://127.0.0.1:{outer}",
+                "Mode": "ok",
+                "Directory": str(journey["directory"]),
+                "Selector": journey["selector"],
+            },
+        )
+    assert len(requests) == 2 and len(set(candidates)) == 1

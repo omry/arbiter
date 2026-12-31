@@ -10,18 +10,21 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/omry/arbiter/client/go-cli/internal/arbiterhttp"
 )
 
 const streamSize = 1 << 20
 
 // dialStream opens a private ordinary stream. The outer certificate is not
-// checked. Dialing for the product arrives in a later cut.
+// checked. It has no limits, so the carrier alone has to hold the peer back.
 func dialStream(ctx context.Context, url string, config *tls.Config) (*tls.Conn, error) {
 	dialer := websocket.Dialer{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	socket, response, err := dialer.DialContext(ctx, url, nil)
@@ -134,7 +137,8 @@ func TestPythonStreamPeer(t *testing.T) {
 			}
 			return
 		}
-		// Go reports a clean EOF only after the TLS close notification.
+		// This server ends its stream with a TLS close notification. How the
+		// product tells that from a cut carrier is in native_transport_test.go.
 		if err != io.EOF {
 			t.Fatal("download failed after ", received, " bytes: ", err)
 		}
@@ -157,4 +161,136 @@ func TestPythonStreamPeer(t *testing.T) {
 		}
 	}
 	t.Log("Python-Go stream peer passed")
+}
+
+// TestPythonNativeHTTPPeer sends HTTP to the real Python carrier and TLS pump.
+func TestPythonNativeHTTPPeer(t *testing.T) {
+	path := os.Getenv("ARBITER_TEST_NATIVE_HTTP")
+	if path == "" {
+		t.Skip("Python HTTP peer is not running")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal("invalid public fixture")
+	}
+	var input struct {
+		URL, Path, Mode, ServerID, Directory, Selector, Secret string
+		Authority, Access, Key                                 []byte
+	}
+	if json.Unmarshal(raw, &input) != nil {
+		t.Fatal("invalid public fixture")
+	}
+	var n *NativeIdentity
+	if input.Selector != "" {
+		n, err = LoadNativeIdentity(input.Directory, input.Selector, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		key, err := x509.ParsePKCS8PrivateKey(input.Key)
+		if err != nil {
+			t.Fatal("invalid public fixture")
+		}
+		n = &NativeIdentity{ServerID: input.ServerID, authority: input.Authority,
+			access: input.Access, material: &Provisional{access: key.(*ecdsa.PrivateKey)}}
+	}
+	client := arbiterhttp.NewPrivateHTTPClient(func(ctx context.Context) (net.Conn, error) {
+		return n.dial(ctx, input.URL, input.Path)
+	})
+	budgets := func(connect, response, idle time.Duration) {
+		arbiterhttp.ConfigureTimeouts(client, connect, response, idle)
+	}
+	api := arbiterhttp.NewClientWithHTTP(input.URL, client)
+	send := func() error {
+		reply, err := api.RunOperation(context.Background(), "smtp:send_email", map[string]any{"body": input.Secret})
+		if err == nil && reply["seen"] != input.Secret {
+			t.Fatal("wrong reply")
+		}
+		return err
+	}
+	download := func() (int, error) {
+		response, err := client.Get(input.URL + "/api/v1/artifacts/one")
+		if err != nil {
+			return 0, err
+		}
+		defer response.Body.Close()
+		data, err := io.ReadAll(response.Body)
+		return len(data), err
+	}
+	timedOut := func(err error, phase string) {
+		t.Helper()
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), phase+" timeout") {
+			t.Fatal("expected ", phase, " timeout: ", err)
+		}
+	}
+	var none NativeNoReply
+	started := time.Now()
+	switch input.Mode {
+	case "ok":
+		for range 2 {
+			if err := send(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	case "wrong-server":
+		if err := send(); !errors.Is(err, ErrNativeUntrusted) {
+			t.Fatal(err)
+		}
+	case "refused":
+		// The client finishes its handshake before the server refuses it.
+		if err := send(); !errors.As(err, &none) || none.Closed {
+			t.Fatal(err)
+		}
+	case "notify", "abrupt", "proxy-close":
+		if err := send(); !errors.As(err, &none) || none != (NativeNoReply{Closed: input.Mode == "notify", Sent: true}) {
+			t.Fatal(err)
+		}
+	case "connect":
+		// The outer connection is complete. The inner server never answers.
+		budgets(2*time.Second, time.Minute, time.Minute)
+		timedOut(send(), "connection")
+	case "long-call":
+		// The call takes longer than the connect budget.
+		budgets(3*time.Second, 20*time.Second, time.Minute)
+		if err := send(); err != nil {
+			t.Fatal(err)
+		}
+	case "cancel":
+		canceled, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(2*time.Second, cancel)
+		_, err := api.RunOperation(canceled, "smtp:send_email", map[string]any{"body": input.Secret})
+		if !errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	case "first-header":
+		budgets(10*time.Second, time.Second, time.Minute)
+		timedOut(send(), "API response")
+		budgets(10*time.Second, 0, time.Second)
+		_, err := download()
+		timedOut(err, "download inactivity")
+	case "idle":
+		budgets(10*time.Second, 0, 2*time.Second)
+		size, err := download()
+		timedOut(err, "download inactivity")
+		if size == 0 {
+			t.Fatal("no part arrived before the stall")
+		}
+	case "progress":
+		budgets(10*time.Second, 0, 2*time.Second)
+		size, err := download()
+		if err != nil || size != 12*1024 || time.Since(started) < 4*time.Second {
+			t.Fatal("progressing download failed: ", size, err)
+		}
+	case "cut-body":
+		budgets(10*time.Second, 0, 10*time.Second)
+		if size, err := download(); err == nil || size == 0 {
+			t.Fatal("cut download looked complete: ", size, err)
+		}
+	default:
+		t.Fatal("unknown mode")
+	}
+	if time.Since(started) > 15*time.Second {
+		t.Fatal("too slow")
+	}
+	t.Log("Python-Go HTTP peer passed")
 }
