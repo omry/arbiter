@@ -885,6 +885,8 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 "get_raw_message requires server artifact storage; "
                 "HTTP artifact delivery is unavailable",
             )
+        if not self.artifact_delivery_available():
+            self._artifact_store.require_available(replay="safe")
 
         uid = self._normalize_message_uid(message_id)
         content = self._make_client(imap_config).get_raw_message(
@@ -931,6 +933,8 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
                 "get_attachment requires server artifact storage; "
                 "HTTP artifact delivery is unavailable",
             )
+        if not self.artifact_delivery_available():
+            self._artifact_store.require_available(replay="safe")
 
         uid = self._normalize_message_uid(message_id)
         normalized_attachment_id = self._normalize_attachment_id(attachment_id)
@@ -969,7 +973,10 @@ class IMAPRuntime(_IMAPRuntimePolicyMixin):
         }
 
     def artifact_delivery_available(self) -> bool:
-        return self._artifact_store is not None
+        # An older server has no closed store, so its store has no such mark.
+        return self._artifact_store is not None and getattr(
+            self._artifact_store, "available", True
+        )
 
     def search_messages(
         self,
