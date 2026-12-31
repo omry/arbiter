@@ -4960,6 +4960,13 @@ def _build_parser() -> argparse.ArgumentParser:
         command = enrollment_commands.add_parser(action)
         command.add_argument("--state-dir", type=Path, required=True)
         command.add_argument("--json", action="store_true")
+        if action == "list":
+            command.add_argument(
+                "--enrolled",
+                action="store_true",
+                help="list the enrolled clients of the running server and their grants "
+                "instead of pending requests",
+            )
         if action in {"approve", "reject"}:
             command.add_argument(
                 "--selector",
@@ -5246,6 +5253,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             namespace.state_dir,
             selector=getattr(namespace, "selector", None),
             grants=getattr(namespace, "grant", None),
+            enrolled=getattr(namespace, "enrolled", False),
             as_json=namespace.json,
         )
     if namespace.command == "authority":

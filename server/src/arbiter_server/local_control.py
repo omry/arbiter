@@ -220,7 +220,9 @@ class AuthorityControl:
                 or not isinstance(value["arguments"], dict)
             ):
                 raise a.AuthorityError("invalid owner-issuer control request")
-            return control(self.root, value["command"], value["arguments"])
+            return control(
+                self.root, value["command"], value["arguments"], running=True
+            )
         if action == "enrollment":
             if (
                 set(value) != {"root", "action", "command", "arguments"}
@@ -230,10 +232,14 @@ class AuthorityControl:
                 or self.enrollment_control is None
             ):
                 raise a.AuthorityError("invalid enrollment control request")
-            if a._current_record(self.root) is None:
+            if a._running_record(self.root) is None:
                 raise a.AuthorityError(
                     "initialize server authority before opening enrollment"
                 )
+            if value["command"] == "list-enrolled":
+                from .live_authority import list_enrolled
+
+                return list_enrolled(self.root, value["arguments"])
             return self.enrollment_control(value["command"], value["arguments"])
         keys = (
             {"root", "action", "recovery_file", "reuse"}
@@ -252,7 +258,7 @@ class AuthorityControl:
                 self.root, Path(value["recovery_file"]), value["reuse"]
             )
         elif action == "status":
-            record = a._current_record(self.root)
+            record = a._running_record(self.root)
         else:
             raise a.AuthorityError("unsupported local control action")
         return record.to_dict() if record else {"initialized": False}
