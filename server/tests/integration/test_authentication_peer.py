@@ -32,6 +32,7 @@ from arbiter_server.control_tls import ALPN as CONTROL_ALPN
 from arbiter_server.credentials import AccessCandidate, is_accepted
 from arbiter_server.limits import NativeTransportLimitsConfig
 from arbiter_server.live_authority import INACTIVITY
+from arbiter_server.artifacts import ClosedArtifactStore
 from arbiter_server.blocking import BlockingOperationPool
 from arbiter_server.http_work import HTTPWork
 from arbiter_server.main import (
@@ -55,7 +56,7 @@ from server.tests.integration.test_installed_enrollment import (
 from server.tests.unit.conftest import private_windows_test_parent, tmp_path
 from server.tests.unit.test_artifact_http_admission import live_server
 from server.tests.unit.test_enrollment_live import SendPlugin
-from server.tests.unit.test_native_http_protocol import _client
+from server.tests.unit.test_native_http_protocol import FakeRuntime, _client
 from server.tests.unit.test_native_stream import client_connection, issue_access
 
 SIZE = 1 << 20
@@ -331,6 +332,18 @@ async def read_request(stream):
     return lines[0], headers, body
 
 
+class FilePlugin(SendPlugin):
+    """It can also be asked to return a file."""
+
+    def invoke_operation(self, operation, arguments, context):
+        result = super().invoke_operation(operation, arguments, context)
+        if arguments["text"] != "a file":
+            return result
+        return context.runtimes.require("echo", FakeRuntime).artifact_store.deliver(
+            content=b"bytes", filename="a", content_type="text/plain", source={}
+        )
+
+
 def test_enrolled_client_uses_only_its_granted_account(
     tmp_path,
     private_windows_test_parent,
@@ -343,9 +356,15 @@ def test_enrolled_client_uses_only_its_granted_account(
         tmp_path, packaged_arbiter_client_command, monkeypatch, "ok"
     )
     root = tmp_path / "server" / "authority"
-    limits, plugin = NativeTransportLimitsConfig(), SendPlugin()
+    limits, plugin = NativeTransportLimitsConfig(), FilePlugin()
     app = cast(
-        Starlette, _client(tmp_path, native_transport=limits, plugin=plugin)._app
+        Starlette,
+        _client(
+            tmp_path,
+            native_transport=limits,
+            plugin=plugin,
+            artifact_store=ClosedArtifactStore(),
+        )._app,
     )
     handler = private_requests(
         root,
@@ -395,6 +414,7 @@ def test_enrolled_client_uses_only_its_granted_account(
         assert operator("grant", "add", *grant)["result"] == "added"
         client("shown")
         client("granted")
+        client("no-file")
         client("hidden", "other")
         assert operator("grant", "remove", *grant)["result"] == "removed"
         client("hidden")
@@ -402,7 +422,10 @@ def test_enrolled_client_uses_only_its_granted_account(
         operator("grant", "add", *grant)
         operator("deny", *exact)
         client("no-access")
-    assert plugin.calls == [{"account": "primary", "text": SECRET}]
+    assert plugin.calls == [
+        {"account": "primary", "text": text} for text in (SECRET, "a file")
+    ]
+    assert not list(tmp_path.glob("**/artifacts"))
 
 
 def enroll_access(root):

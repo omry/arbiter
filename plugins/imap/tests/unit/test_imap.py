@@ -2190,3 +2190,74 @@ def test_post_login_capability_failure_closes_the_connection(monkeypatch):
         IMAPClient(IMAPConfig(username="user", password="secret"))._connect()
     assert closed == [True]
     assert not server.logged_out
+
+
+EXPORTS = {"get_raw_message": {}, "get_attachment": {"attachment_id": "part-1"}}
+
+
+@pytest.mark.parametrize("operation", EXPORTS)
+def test_closed_files_hide_exports_and_refuse_before_the_mailbox(
+    operation: str,
+) -> None:
+    from arbiter_server.artifacts import ClosedArtifactStore
+    from arbiter_server.errors import OperationError
+    from arbiter_server.services import RuntimeRegistry, ServicePluginContext
+
+    denied = IMAPAccessPolicyConfig(
+        folder_access=IMAPFolderAccessConfig(
+            rules=[IMAPFolderAccessRuleConfig(deny_glob="*")]
+        )
+    )
+    runtime = IMAPRuntime(
+        accounts={
+            "primary": IMAPConfig(),
+            "closed": IMAPConfig(policy="none"),
+        },
+        policies={"bot": _allow_all_policy(), "none": denied},
+        imap_client_factory=lambda _: pytest.fail("the mailbox was opened"),
+        artifact_store=ClosedArtifactStore().for_plugin("imap"),
+    )
+    plugin = IMAPServicePlugin()
+    context = ServicePluginContext(runtimes=RuntimeRegistry({"imap": runtime}))
+    shown = {item.name for item in plugin.describe_operations(context)}
+    assert shown and not shown & set(EXPORTS)
+
+    def error(account: str, message_id: str = "42") -> dict[str, object]:
+        with pytest.raises(OperationError) as caught:
+            plugin.invoke_operation(
+                operation,
+                {"account": account, "message_id": message_id, "folder": "INBOX"}
+                | EXPORTS[operation],
+                context,
+            )
+        return caught.value.to_dict()["error"]
+
+    # The account and its policy come first, as with open files.
+    assert error("unknown").get("domain_code") != "artifact_unavailable"
+    assert error("closed").get("domain_code") != "artifact_unavailable"
+    for message_id in ("42", "not a number"):
+        refused = error("primary", message_id)
+        assert refused["code"] == "policy_denied"
+        assert refused["domain_code"] == "artifact_unavailable"
+        assert refused["retry"] == {"transient": "no", "replay": "safe"}
+
+
+def test_store_of_an_older_server_counts_as_open(tmp_path: Path) -> None:
+    from arbiter_server.artifacts import ArtifactStore
+
+    class OlderStore:
+        """It has no mark that says whether files are available."""
+
+        def deliver(self, **_: object) -> dict[str, object]:
+            return {}
+
+    for store in (
+        ArtifactStore(root=tmp_path, base_url="http://localhost").for_plugin("imap"),
+        cast(Any, OlderStore()),
+    ):
+        runtime = IMAPRuntime(
+            accounts={"primary": IMAPConfig()},
+            policies={"bot": _allow_all_policy()},
+            artifact_store=store,
+        )
+        assert runtime.artifact_delivery_available()
