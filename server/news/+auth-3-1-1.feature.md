@@ -1,1 +1,1 @@
-Share the bounded TLS pump used by fixed authentication control. Failed or cancelled pump operations close the carrier while outstanding workers retain their resource ownership. This adds no public native API route.
+Unify fixed-control WebSocket frame admission and TLS pump accounting under the shared carrier byte ledger, charging adapter, fragment, queued, TLS, worker-held, and outbound write-buffer bytes before copying while preserving worker lease, capacity slot, and credit ownership until actual worker exit. This adds no public native API route.
