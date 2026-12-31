@@ -4,14 +4,16 @@ title: WhatsApp
 
 [![PyPI](https://img.shields.io/pypi/v/arbiter-whatsapp.svg?label=arbiter-whatsapp)](https://pypi.org/project/arbiter-whatsapp/) [![Python](https://img.shields.io/pypi/pyversions/arbiter-whatsapp.svg?label=python)](https://pypi.org/project/arbiter-whatsapp/)
 
+:::warning[Existing agents only]
+The plugin needs a WhatsApp agent that already exists, because
+[WhatsApp no longer supports adding new ones](https://faq.whatsapp.com/1050934623978152).
+:::
+
 WhatsApp lets Arbiter exchange messages and media with the creator of a WhatsApp
 agent. Operators own the API token, account enrollment, policy, and message
 history. Agents can discover and use the allowed operations, but they do not
 provide WhatsApp credentials. An agent can message only its creator, not other
 numbers or groups.
-
-The plugin needs a WhatsApp agent that already exists, because
-[WhatsApp no longer supports adding new ones](https://faq.whatsapp.com/1050934623978152).
 
 ## Operations
 
