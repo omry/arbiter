@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import hashlib
 import hmac
+import math
 import threading
 import time
 from typing import Any, TypeVar
@@ -81,6 +82,7 @@ class PairingLease:
         self._closed = False
         self._busy = False
         self._handshake = False
+        self._holds = 0
 
     @property
     def remaining_seconds(self) -> float:
@@ -88,6 +90,31 @@ class PairingLease:
 
     def close(self) -> None:
         self._owner._close_lease(self)
+
+    def hold(self) -> Callable[[], None]:
+        """Keep the slot, and the instance, for work outside the crypto pool.
+
+        Call the returned function, from any thread, when that work has really
+        ended. Only its first call counts. Closing the lease does not wait for
+        it, but the slot does.
+        """
+        held = True
+        with self._owner._lock:
+            self._holds += 1
+
+        def ended() -> None:
+            nonlocal held
+            with self._owner._lock:
+                if not held:
+                    return
+                held = False
+                self._holds -= 1
+                self._owner._release(self)
+                finished = self._owner._take_instance_release()
+            if finished is not None:
+                finished()
+
+        return ended
 
 
 @dataclass(repr=False)
@@ -165,7 +192,7 @@ class PairingResponder:
             raise _failed()
 
     def _release(self, lease: PairingLease) -> None:
-        if lease._closed and not lease._busy:
+        if lease._closed and not lease._busy and not lease._holds:
             for state in tuple(self._attempts.values()):
                 if state.active is not None and state.active.lease is lease:
                     state.active = None
@@ -246,7 +273,9 @@ class PairingResponder:
         try:
             return await asyncio.wait_for(
                 dispatch(),
-                timeout=max(0.0, lease.deadline - self._clock()),
+                timeout=(
+                    None if lease.deadline == math.inf else lease.remaining_seconds
+                ),
             )
         except BaseException:
             lease.close()

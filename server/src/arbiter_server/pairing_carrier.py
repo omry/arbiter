@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import partial
+import math
 from pathlib import Path
 import re
 from typing import Any, cast
@@ -37,6 +38,9 @@ _REFUSED_HEADERS = frozenset(
 
 # A large delivery of normal frames has fewer than this many.
 MAX_FRAMES_PER_TURN = 256
+
+# Fixed control, and an ordinary stream that answered before it read everything.
+EXCHANGE_TIMEOUT = 10.0
 
 
 def _projected_wire_size(event: events.Event) -> int:
@@ -123,9 +127,7 @@ class PairingProtocol(asyncio.Protocol):
         self.sent = 0
         self.control_started = self.loop.time()
         self.control_count = self.control_bytes = 0
-        self.accepted = self.closed = self.lost = False
-        # Work that outlives the connection keeps the lease, see ``hold``.
-        self.holds = 0
+        self.accepted = self.closed = False
         # Set when a stream ends before its peer has sent everything.
         self.discard_input = self.discarding = False
         self.control = False
@@ -171,26 +173,9 @@ class PairingProtocol(asyncio.Protocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         self.abort()
-        self.connections.discard(self)
-        self._settle(lost=True)
-
-    def _settle(self, *, lost: bool = False, ended: int = 0) -> None:
-        """Give the lease back once the connection and all held work have ended."""
-        with self.responder._lock:
-            self.lost |= lost
-            self.holds -= ended
-            finished = self.lost and not self.holds
-        if finished and self.lease is not None:
+        if self.lease is not None:
             self.lease.close()
-
-    def hold(self) -> Callable[[], None]:
-        """Keep the native slot until the returned function is called once.
-
-        A worker thread can call it, also after the connection has ended.
-        """
-        with self.responder._lock:
-            self.holds += 1
-        return partial(self._settle, ended=1)
+        self.connections.discard(self)
 
     def eof_received(self) -> None:
         self.abort()
@@ -506,23 +491,39 @@ class PairingProtocol(asyncio.Protocol):
             raise ValueError("Control is unavailable")
         if self.credits.queued > self._control_tls_budget:
             raise ValueError("Control TLS input exceeded limit")
-        self._start_exchange()
+        self._start_exchange(EXCHANGE_TIMEOUT)
 
     def begin_stream(self) -> None:
-        """End the handshake limits after TLS. The lifetime matches fixed control."""
+        """End the handshake limits after TLS and start the receipt deadline.
+
+        The owner of the stream moves it on with ``set_deadline``. No input does.
+        """
         if self.stream is None or self.control_started_once or self.closed:
             raise ValueError("Stream is unavailable")
-        self._start_exchange()
+        self._start_exchange(self.limits.request_receive_timeout)
 
-    def _start_exchange(self) -> None:
+    def _start_exchange(self, seconds: float) -> None:
+        assert self.lease is not None
+        self.set_deadline(seconds)
+        with self.responder._lock:
+            self.responder._handshakes.discard(self.lease)
+        self.control_started_once = True
+
+    def set_deadline(self, seconds: float | None) -> None:
+        """Replace the lease and carrier deadlines, unless they have passed."""
         assert self.lease is not None and self.timer is not None
         with self.responder._lock:
+            if self.closed:
+                raise ValueError("Pairing carrier is closed")
             self.responder._check(self.lease)
-            self.responder._handshakes.discard(self.lease)
-            self.lease.deadline = self.responder._clock() + 10.0
-        self.control_started_once = True
+            self.lease.deadline = self.responder._clock() + (
+                math.inf if seconds is None else seconds
+            )
         self.timer.cancel()
-        self.timer = self.loop.call_later(10.0, cast(Callable[..., object], self.abort))
+        if seconds is not None:
+            self.timer = self.loop.call_later(
+                seconds, cast(Callable[..., object], self.abort)
+            )
 
     @property
     def _control_tls_budget(self) -> int:
@@ -574,14 +575,22 @@ class PairingProtocol(asyncio.Protocol):
                 assert self.transport is not None
                 if self.discard_input:
                     # Closing with unread input resets the connection, and the
-                    # peer can lose the end of the reply. Wait until it hangs
-                    # up. The exchange timer bounds that.
+                    # peer can lose the end of the reply. Ignore the rest
+                    # until it hangs up. The stream's last deadline bounds that.
                     self.discarding = True
                     if self.drain_turn is not None:
                         self.drain_turn.cancel()
                     self.staged.clear()
                     self.held, self.held_offset = b"", 0
                     self.transport.resume_reading()
+                if self.discard_input or (
+                    # Closing starts asyncio's own limit for the outer TLS
+                    # shutdown. When that ends, it drops what a slow client has
+                    # not taken yet. A client hangs up or answers with a
+                    # WebSocket close when it has everything.
+                    self.stream is not None
+                    and self.transport.get_extra_info("ssl_object") is not None
+                ):
                     await self.closed_event.wait()
                 self.transport.close()
         except (Exception, asyncio.CancelledError):

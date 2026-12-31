@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import contextlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 import hashlib
@@ -31,6 +32,7 @@ from arbiter_server.limits import NativeTransportLimitsConfig
 from arbiter_server.blocking import BlockingOperationPool
 from arbiter_server.http_work import HTTPWork
 from arbiter_server.main import HEALTH_ROUTE, _generate_self_signed_tls_certificate
+from arbiter_server import native_http
 from arbiter_server.native_http import private_requests
 from arbiter_server.native_stream import NATIVE_ALPN, NativeTLS
 from arbiter_server.pairing_carrier import CONTROL_PATH, protocol_factory
@@ -543,9 +545,22 @@ def test_enrolled_client_reaches_its_server_through_passthrough(
 
 
 @pytest.mark.parametrize("outer_tls", [False, True], ids=["proxy", "outer-tls"])
-@pytest.mark.parametrize("mode", ["ok", "large", "early-reply", "full", "cancel"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "ok",
+        "large",
+        "early-reply",
+        "full",
+        "cancel",
+        "silent-body",
+        "drip-body",
+        "slow-upload",
+        "long-call",
+    ],
+)
 def test_go_request_owns_one_worker(
-    tmp_path, private_windows_test_parent, mode, outer_tls
+    tmp_path, private_windows_test_parent, monkeypatch, mode, outer_tls
 ):
     """The product's client and request reader, with an application of its own."""
     if shutil.which("go") is None:
@@ -554,9 +569,14 @@ def test_go_request_owns_one_worker(
     authority.initialize_authority(root, recovery_file=tmp_path / "operator.json")
     access = issue_access(root)
     limits = NativeTransportLimitsConfig()
+    if mode in {"silent-body", "drip-body", "long-call"}:
+        # The call below runs longer than both limits. They do not cover it.
+        limits.request_receive_timeout = 2
+        monkeypatch.setattr(native_http, "IDLE_TIMEOUT", 2)
     app = cast(Starlette, _client(tmp_path, native_transport=limits)._app)
     pool = BlockingOperationPool(1)
     work, calls, release = HTTPWork(pool), [], threading.Event()
+    finished: list[bool] = []
 
     async def sink(scope, receive, send):
         async def read():
@@ -573,8 +593,11 @@ def test_go_request_owns_one_worker(
                 error = {"code": "not_found", "message": "n" * 60_000}
                 return 404, {"error": error}
             body = json.loads(bridge.call(read()))
+            finished.append(True)
             if mode == "cancel":
                 release.wait(30)
+            if mode == "long-call":
+                time.sleep(5)
             return 200, {"seen": body["args"]["body"]}
 
         status, reply = await scope["arbiter.work"].run(operation)
@@ -629,5 +652,113 @@ def test_go_request_owns_one_worker(
             assert time.monotonic() < deadline
             time.sleep(0.01)
     work.close()
-    expected = {"early-reply": 5, "full": 0, "cancel": 1}.get(mode, 2)
+    expected = {"early-reply": 5, "full": 0, "ok": 2, "large": 2}.get(mode, 1)
     assert calls == ["/api/v1/operations/smtp:send_email"] * expected
+    # A request that missed its deadline never got past its body.
+    if mode in {"silent-body", "drip-body"}:
+        assert not finished
+
+
+@pytest.mark.parametrize("polite", [False, True], ids=["hangs-up", "says-close"])
+def test_slow_client_behind_outer_tls_gets_the_whole_reply(
+    tmp_path, private_windows_test_parent, monkeypatch, polite
+):
+    """asyncio drops unsent data when an outer TLS shutdown takes too long."""
+    monkeypatch.setattr("asyncio.constants.SSL_SHUTDOWN_TIMEOUT", 0.5)
+    root = tmp_path / "server" / "authority"
+    authority.initialize_authority(root, recovery_file=tmp_path / "operator.json")
+    access = issue_access(root)
+    limits = NativeTransportLimitsConfig()
+    app = cast(Starlette, _client(tmp_path, native_transport=limits)._app)
+    work, size = HTTPWork(BlockingOperationPool(1)), 60_000
+
+    async def sink(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"r" * size})
+
+    serve = private_requests(root, sink, work, limits, max_body=1024)
+
+    async def handler(carrier):
+        # Small kernel buffers, so that the end of the reply waits in asyncio.
+        carrier.transport.get_extra_info("socket").setsockopt(
+            socket.SOL_SOCKET, socket.SO_SNDBUF, 4096
+        )
+        await serve(carrier)
+
+    cert, key = tmp_path / "outer.pem", tmp_path / "outer.key"
+    _generate_self_signed_tls_certificate(
+        cert_path=cert, key_path=key, names=("127.0.0.1",)
+    )
+    tls = client_connection(NATIVE_ALPN, access=access)
+    client = WSConnection(ConnectionType.CLIENT)
+    body, ended = bytearray(), False
+    with live_server(
+        app,
+        http=app.state.native_http_protocol,
+        ws=protocol_factory(
+            app.state.pairing_responder, limits, continue_stream=handler
+        ),
+        ssl_certfile=str(cert),
+        ssl_keyfile=str(key),
+    ) as port:
+        with socket.socket() as raw:
+            raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            raw.settimeout(10)
+            raw.connect(("127.0.0.1", port))
+            with ssl._create_unverified_context().wrap_socket(raw) as peer:
+
+                def flush():
+                    with contextlib.suppress(SSL.WantReadError):
+                        while True:
+                            frame = events.BytesMessage(data=tls.bio_read(16384))
+                            peer.sendall(client.send(frame))
+
+                def take():
+                    """Read once. Return whether the server has said goodbye."""
+                    data = peer.recv(65536)
+                    client.receive_data(data or None)
+                    for event in client.events():
+                        if isinstance(event, events.BytesMessage):
+                            tls.bio_write(event.data)
+                        elif isinstance(event, events.CloseConnection):
+                            return True
+                    return not data
+
+                peer.sendall(
+                    client.send(events.Request(host="localhost", target=CONTROL_PATH))
+                )
+                take()
+                while True:
+                    try:
+                        tls.do_handshake()
+                        break
+                    except SSL.WantReadError:
+                        flush()
+                        take()
+                flush()
+                tls.send(b"GET /one HTTP/1.1\r\nHost: a\r\n\r\n")
+                flush()
+                time.sleep(2)  # Much longer than the shutdown limit above.
+                done = False
+                while not done:
+                    done = take()
+                    with contextlib.suppress(SSL.WantReadError):
+                        while not ended:
+                            try:
+                                body += tls.recv(65536)
+                            except SSL.ZeroReturnError:
+                                ended = True
+                if polite:
+                    peer.sendall(client.send(events.CloseConnection(code=1000)))
+                    # The server hangs up at once. It does not wait for a limit.
+                    started = time.monotonic()
+                    with contextlib.suppress(OSError):
+                        while peer.recv(65536):
+                            pass
+                    assert time.monotonic() - started < 5
+        deadline = time.monotonic() + 5
+        while app.state.pairing_responder._leases:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+    work.close()
+    assert ended and body.count(b"r") >= size

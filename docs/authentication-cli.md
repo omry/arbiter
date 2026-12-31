@@ -85,8 +85,27 @@ live enrollment has allowed one yet. Only `100 Continue` can come before a body
 that then breaks. After a disconnect the worker and the native
 connection slot stay taken until the worker has really ended. If the application
 answers before it has read the whole body, the client still gets the complete
-reply: the server ignores the rest until the client hangs up or the existing
-10-second limit ends the connection.
+reply: the server ignores the rest until the client hangs up, for at most 10 seconds.
+
+An ordinary connection has these time limits:
+
+- The whole request must arrive within
+  `arbiter.limits.native_transport.request_receive_timeout`, 30 seconds by
+  default, counted from the end of the TLS handshake. Slow or partial data does
+  not extend it. If it ends, the connection closes without a reply, and the
+  request never runs. The value must be a positive number.
+- While the application works on a complete request, the connection has no limit
+  of its own. The limits of the operation apply.
+- A reply ends when the server can hand no more of it to the network for five
+  minutes, because the client does not take it. The same limit covers the end of
+  the reply until the client hangs up or closes the WebSocket. Without outer TLS
+  the server closes earlier, as soon as the network has taken everything.
+- If the application answers before the whole request is here, the connection
+  closes at most 10 seconds after that reply, and never later than the first
+  limit.
+
+Pairing and fixed control keep their 10-second limits. When the server stops, it
+gives up its ownership of the state directory only after such work has ended.
 
 When every crypto worker is busy, only a new handshake is refused. A later step
 of an admitted carrier waits for a worker in arrival order, within the carrier's

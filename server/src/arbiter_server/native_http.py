@@ -22,8 +22,12 @@ from starlette.types import ASGIApp, Message
 
 from .http_work import HTTPWork
 from .limits import NativeTransportLimitsConfig
-from .native_stream import NativeTLS, TLSStream
-from .pairing_carrier import PairingProtocol
+from .native_stream import CHUNK, NativeTLS, TLSStream
+from .pairing_carrier import EXCHANGE_TIMEOUT, PairingProtocol
+
+# How long a reply may make no progress, in seconds. A running operation has its
+# own timeout and is not idle.
+IDLE_TIMEOUT = 300.0
 
 
 class _PrivateRequest:
@@ -32,6 +36,10 @@ class _PrivateRequest:
     The stream carries one direction at a time, so an application reads its
     request before it replies, or does not read it at all. Once a reply has
     started, ``receive`` only waits for its end.
+
+    The receipt deadline of the carrier runs until the whole request is here.
+    After that only a reply without progress has a limit. A reply that comes
+    before the whole request stays under the receipt deadline.
     """
 
     def __init__(self, stream: TLSStream, max_headers: int, max_body: int) -> None:
@@ -40,8 +48,8 @@ class _PrivateRequest:
         self.parser = Connection(SERVER, max_incomplete_event_size=max_headers)
         self.body_bytes = 0
         self.has_body = self.head = self.body_complete = False
-        self.failed = self.gone = self.replying = False
-        self.replied = asyncio.Event()
+        self.failed = self.gone = self.replying = self.replied = False
+        self.ended = asyncio.Event()
 
     async def read_header(self) -> Request:
         """Return the complete header of an acceptable request."""
@@ -67,11 +75,13 @@ class _PrivateRequest:
             or (behind and not self.has_body)
         ):
             raise ValueError("Private request form is not accepted")
+        if not self.has_body:
+            self.stream.carrier.set_deadline(None)
         return event
 
     async def receive(self) -> Message:
         if self.body_complete or self.replying:
-            await self.replied.wait()
+            await self.ended.wait()
             return {"type": "http.disconnect"}
         if self.gone:
             return {"type": "http.disconnect"}
@@ -79,17 +89,28 @@ class _PrivateRequest:
         try:
             if self.has_body and self.parser.they_are_waiting_for_100_continue:
                 await self._write(InformationalResponse(status_code=100, headers=[]))
-            while (event := self.parser.next_event()) is NEED_DATA:
-                if not (data := await self._read_body()):
+            # One message for all that is here. A body can come in tiny chunks.
+            body = bytearray()
+            while True:
+                event = self.parser.next_event()
+                if isinstance(event, Data):
+                    body += event.data
+                    self.body_bytes += len(event.data)
+                    if self.body_bytes > self.max_body:
+                        raise ValueError("Private request body exceeds the size limit")
+                elif event is not NEED_DATA:
+                    break
+                elif body:
+                    return {
+                        "type": "http.request",
+                        "body": bytes(body),
+                        "more_body": True,
+                    }
+                elif data := await self._read_body():
+                    self.parser.receive_data(data)
+                else:
                     self.failed = self.gone = True
                     return {"type": "http.disconnect"}
-                self.parser.receive_data(data)
-            if isinstance(event, Data):
-                self.body_bytes += len(event.data)
-                if self.body_bytes > self.max_body:
-                    raise ValueError("Private request body exceeds the size limit")
-                body = bytes(event.data)
-                return {"type": "http.request", "body": body, "more_body": True}
             # Trailers could change what was already checked. More bytes would
             # be a second request.
             if (
@@ -98,14 +119,17 @@ class _PrivateRequest:
                 or self.parser.trailing_data[0]
             ):
                 raise ValueError("Invalid end of private request")
+            if self.has_body:
+                # This fails if the deadline has passed, even a moment ago.
+                self.stream.carrier.set_deadline(None)
         except BaseException:
             self.failed = True
             raise
         self.body_complete = True
-        return {"type": "http.request", "body": b"", "more_body": False}
+        return {"type": "http.request", "body": bytes(body), "more_body": False}
 
     async def _read_body(self) -> bytes:
-        """Return nothing when the client has gone, in whatever way."""
+        """Return nothing when the client has gone, or its stream has failed."""
         try:
             return await self.stream.read()
         except Exception:
@@ -134,7 +158,8 @@ class _PrivateRequest:
             await self._write(Data(data=body))
         if not message.get("more_body", False):
             await self._write(EndOfMessage())
-            self.replied.set()
+            self.replied = True
+            self.ended.set()
 
     def _check(self) -> None:
         # A request that broke its framing gets no reply, whatever the
@@ -143,11 +168,20 @@ class _PrivateRequest:
             raise ValueError("Private request failed")
 
     async def _write(self, event: Any) -> None:
+        carrier = self.stream.carrier
         try:
-            if wire := self.parser.send(event):
-                await self.stream.write(wire)
+            wire = self.parser.send(event) or b""
+            if self.has_body and not self.body_complete:
+                if wire:
+                    await self.stream.write(wire)
+                return
+            for start in range(0, len(wire), CHUNK):
+                carrier.set_deadline(IDLE_TIMEOUT)
+                await self.stream.write(wire[start : start + CHUNK])
+            carrier.set_deadline(None)
         except BaseException:
             self.failed = True
+            self.ended.set()
             raise
 
 
@@ -169,7 +203,9 @@ async def serve_request(
     private = _PrivateRequest(stream, max_headers, max_body)
     request = await private.read_header()
     path, _, query = request.target.partition(b"?")
-    async with work.admit(on_finished=stream.carrier.hold()) as admitted:
+    lease = stream.carrier.lease
+    assert lease is not None
+    async with work.admit(on_finished=lease.hold()) as admitted:
         await app(
             {
                 "type": "http",
@@ -189,10 +225,14 @@ async def serve_request(
             private.receive,
             private.send,
         )
-    if private.failed or not private.replied.is_set():
+    if private.failed or not private.replied:
         raise ValueError("Private request got no complete reply")
+    # The transport can still hold the end of the reply for a slow client.
+    seconds = IDLE_TIMEOUT
     if private.has_body and not private.body_complete:
         stream.carrier.discard_input = True
+        seconds = min(EXCHANGE_TIMEOUT, lease.remaining_seconds)
+    stream.carrier.set_deadline(seconds)
     # The reply is complete here. A client that hangs up as soon as it has the
     # close notification cancels this call, which is not a failed request.
     await stream.close()
