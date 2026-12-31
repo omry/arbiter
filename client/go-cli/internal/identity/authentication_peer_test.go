@@ -358,6 +358,22 @@ func TestPythonNativeHTTPPeer(t *testing.T) {
 		default:
 			t.Fatal("unexpected result: ", reply, err)
 		}
+	case "no-file":
+		// The operation runs, but the server has no way to return a file.
+		_, err := api.RunOperation(context.Background(), "echo:send",
+			map[string]any{"account": input.Account, "text": "a file"})
+		var refused arbiterhttp.APIError
+		if !errors.As(err, &refused) || refused.StatusCode != 403 || refused.Fields["domain_code"] != "artifact_unavailable" {
+			t.Fatal("unexpected result: ", err)
+		}
+		details, err := api.OperationDetails(context.Background(), "echo:send")
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy, _ := details["artifact_policy"].(map[string]any)
+		if policy["available"] != false {
+			t.Fatal("wrong policy: ", details)
+		}
 	case "shown", "nothing-shown":
 		// What the client can ask before it knows any name.
 		listed, err := api.Plugins(context.Background())

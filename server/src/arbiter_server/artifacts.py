@@ -15,6 +15,7 @@ import shutil
 import sys
 import stat
 import time
+from typing import cast
 from urllib.parse import quote, urlsplit, unquote, parse_qsl
 
 from .storage import ensure_private_dir, plugin_data_dir
@@ -33,6 +34,8 @@ CONSUMED_MARKER = "consumed"
 # Allocate room for access timestamps and a bounded access counter up front.
 # Reading an artifact then fits within its admitted metadata allocation.
 METADATA_ACCESS_HEADROOM_BYTES = 128
+LEGACY_METADATA_MAX_BYTES = 1024 * 1024
+REPARSE_POINT = 0x400  # stat.FILE_ATTRIBUTE_REPARSE_POINT
 
 
 class ArtifactError(RuntimeError):
@@ -82,6 +85,20 @@ class ArtifactStorageExhausted(OperationError):
         )
 
 
+class ArtifactUnavailable(OperationError):
+    """No file can leave this server. Nothing was stored for the caller."""
+
+    def __init__(self, plugin: str, *, replay: Replay = "unknown") -> None:
+        super().__init__(
+            "policy_denied",
+            "This server does not return files yet.",
+            plugin=plugin,
+            domain_code="artifact_unavailable",
+            transient="no",
+            replay=replay,
+        )
+
+
 @dataclass(frozen=True)
 class ArtifactDescriptor:
     id: str
@@ -127,9 +144,14 @@ class ArtifactBytes:
 
 
 class PluginArtifactStore:
+    available = True
+
     def __init__(self, *, plugin: str, store: ArtifactStore) -> None:
         self._plugin = plugin
         self._store = store
+
+    def require_available(self, *, replay: Replay = "unknown") -> None:
+        """Refuse before any work for a file that could not be returned."""
 
     @property
     def max_artifact_bytes(self) -> int:
@@ -223,6 +245,42 @@ class PluginArtifactStore:
                 },
             },
         }
+
+
+class ClosedPluginArtifactStore(PluginArtifactStore):
+    """What a plugin gets while files are closed: the limits and a refusal."""
+
+    available = False
+
+    def __init__(self, *, plugin: str, store: ClosedArtifactStore) -> None:
+        super().__init__(plugin=plugin, store=cast(ArtifactStore, store))
+
+    def require_available(self, *, replay: Replay = "unknown") -> None:
+        raise ArtifactUnavailable(self._plugin, replay=replay)
+
+    def read_once(self, *_: object, **__: object) -> ArtifactBytes:
+        raise ArtifactUnavailable(self._plugin)
+
+    def create(self, **_: object) -> ArtifactDescriptor:
+        raise ArtifactUnavailable(self._plugin)
+
+    def deliver(self, *, replay: Replay = "unknown", **_: object) -> dict[str, object]:
+        raise ArtifactUnavailable(self._plugin, replay=replay)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ClosedArtifactStore:
+    """Takes the place of the artifact store. It never touches a file.
+
+    The limits stay, because plugins read them for their schemas.
+    """
+
+    max_artifact_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES
+    max_artifact_storage_bytes: int = DEFAULT_MAX_ARTIFACT_STORAGE_BYTES
+    max_artifact_count: int = DEFAULT_MAX_ARTIFACT_COUNT
+
+    def for_plugin(self, plugin: str) -> PluginArtifactStore:
+        return ClosedPluginArtifactStore(plugin=plugin, store=self)
 
 
 class ArtifactStore:
@@ -719,6 +777,83 @@ class ArtifactStore:
             or now - created_at > retention_seconds
             or now - reference > idle_ttl_seconds
         )
+
+
+def remove_legacy_artifacts(root: Path) -> int:
+    """Remove every stored artifact of a server that no longer serves them.
+
+    Call it only as the one owner of ``root``, before any request, and resolve a
+    link of the operator first. ``PLUGIN/artifacts`` below it belongs to the
+    server. One entry goes at a time, so a later start continues after a failure.
+    A link, and an entry that the server cannot have written, is never followed or
+    removed. The error names it, because files could remain there.
+    """
+    removed = 0
+    try:
+        _require_directory(root)
+    except FileNotFoundError:  # Any other failure hides what is there.
+        return removed
+    for entry in _entries(root):
+        if not _is_directory(entry):
+            continue
+        for artifacts in _entries(entry):
+            if artifacts.name != "artifacts":
+                continue
+            _require_directory(artifacts)
+            for artifact in _entries(artifacts):
+                _remove_legacy_artifact(artifact, plugin=entry.name)
+                removed += 1
+    return removed
+
+
+def _entries(directory: Path) -> list[Path]:
+    return sorted(directory.iterdir())
+
+
+def _unknown(path: Path) -> ArtifactError:
+    return ArtifactError(f"unknown artifact storage, check and remove: {path}")
+
+
+def _is_directory(path: Path) -> bool:
+    """A link, and on Windows a junction, could lead anywhere: an error."""
+    status = path.lstat()
+    attributes = getattr(status, "st_file_attributes", 0)
+    if stat.S_ISLNK(status.st_mode) or attributes & REPARSE_POINT:
+        raise _unknown(path)
+    return stat.S_ISDIR(status.st_mode)
+
+
+def _require_directory(path: Path) -> None:
+    if not _is_directory(path):
+        raise _unknown(path)
+
+
+def _remove_legacy_artifact(directory: Path, *, plugin: str) -> None:
+    _require_directory(directory)
+    unknown = _unknown(directory)
+    files = {file.name: file for file in _entries(directory)}
+    if not set(files) <= {"metadata.json", "payload", CONSUMED_MARKER, ".metadata.tmp"}:
+        raise unknown
+    if any(_is_directory(file) or not file.is_file() for file in files.values()):
+        raise unknown
+    # Removal takes the metadata last. So an entry without it is one that an
+    # earlier start, or the creation of the artifact, did not finish.
+    if "metadata.json" in files:
+        try:
+            with files["metadata.json"].open("rb") as handle:
+                metadata = json.loads(handle.read(LEGACY_METADATA_MAX_BYTES))
+        except (OSError, ValueError, RecursionError):
+            raise unknown from None
+        if not isinstance(metadata, dict) or (
+            metadata.get("id"),
+            metadata.get("plugin"),
+        ) != (directory.name, plugin):
+            raise unknown
+    elif ARTIFACT_ID_PATTERN.fullmatch(directory.name) is None:
+        raise unknown
+    for name in sorted(files, key=lambda name: name == "metadata.json"):
+        files[name].unlink()
+    directory.rmdir()
 
 
 def _write_private_file(path: Path, content: bytes) -> None:

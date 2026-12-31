@@ -8,7 +8,7 @@ from unittest.mock import Mock
 from omegaconf import OmegaConf
 import pytest
 
-from arbiter_imap import IMAPServicePlugin
+from arbiter_imap import IMAPRuntime, IMAPServicePlugin
 from arbiter_imap.client import IMAPClient
 from arbiter_imap.config import (
     IMAPConfig,
@@ -22,9 +22,11 @@ from arbiter_imap.config import (
 from arbiter_smtp import SMTPServicePlugin
 from arbiter_smtp.config import SMTPConfig, SMTPServicePolicyConfig
 from arbiter_server import live_authority as live
+from arbiter_server.artifacts import ClosedArtifactStore
 from arbiter_server.config import AppConfig
 from arbiter_server.errors import OperationError
 from arbiter_server.main import _jsonable, build_server
+from arbiter_server.services import plugin_caller
 from arbiter_server.version import SourceInfo
 from arbiter_imap.policy import validate_imap_policy
 from server.tests.unit import test_enrollment_live as enrollment
@@ -213,6 +215,7 @@ IMAP, SMTP = ("imap", "personal"), ("smtp", "personal")
 HIDDEN_WORDS = (b"work", b"relay", b"unused", b"hush")
 MAIL = {"to": ["alice@example.org"], "subject": "Hi", "text_body": "Hello"}
 REPLY = {"folder": "INBOX", "message_id": "42", "text_body": "Yes!"}
+EXPORTS = {"get_attachment", "get_raw_message"}
 COMPOSED = {
     "preview_reply",
     "reply_email",
@@ -286,7 +289,7 @@ def mail_config(tmp_path, *, password="old", names=("personal", "work")):
 class MailServer(enrollment.PrivateServer):
     """Both real mail plugins under one account name. Only the network is not real."""
 
-    def __init__(self, tmp_path, monkeypatch, **config):
+    def __init__(self, tmp_path, monkeypatch, internal=None, **config):
         self.mailbox, self.delivery = Mock(spec=IMAPClient), Mock()
         self.mailbox.read_reply_source.return_value = (SOURCE, "17")
         self.opened: list[str] = []
@@ -302,6 +305,7 @@ class MailServer(enrollment.PrivateServer):
         server = build_server(
             mail_config(tmp_path, **config),
             service_plugins=[IMAPServicePlugin(), SMTPServicePlugin()],
+            **(internal or {}),
         )
         self.public = ASGIClient(cast(Any, server.app))
         monkeypatch.setattr(enrollment, "_client", lambda *_, **__: self.public)
@@ -548,7 +552,7 @@ def test_removal_of_the_mailbox_while_mail_is_sent(
             target.side_effect = wait
             arguments = REPLY if reply else MAIL
             streams = [server.call(client, f"smtp:{operation}", **arguments)]
-            await asyncio.to_thread(entered.wait, 10)
+            assert await asyncio.to_thread(entered.wait, 10)
             await enrollment.change_grant(server, "remove", client, "imap/personal")
             finish.set()
             await streams[0].finished()
@@ -727,5 +731,182 @@ def test_unexpected_error_of_a_plugin_has_no_detail(tmp_path, monkeypatch, error
             assert not server.delivery.mock_calls
             # The worker and the slot are free again.
             assert (await server.get(client, "plugins")).status == 200
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("error", [ValueError, KeyError, RuntimeError, OperationError])
+def test_failure_between_both_checks_of_a_call_has_no_detail(
+    tmp_path, monkeypatch, error
+):
+    """The plugin describes itself before the body, and again for the account."""
+    original = SMTPServicePlugin.describe_operations
+    calls: list[int] = []
+
+    def describe(self, context):
+        calls.append(1)
+        if len(calls) == 2:
+            if error is OperationError:
+                raise OperationError("not_found", "secret detail")
+            raise error("secret detail")
+        return original(self, context)
+
+    async def run():
+        async with MailServer(tmp_path, monkeypatch).running() as server:
+            client = server.client(SMTP)
+            monkeypatch.setattr(SMTPServicePlugin, "describe_operations", describe)
+            stream = await server.run(client, "smtp:send_email", **MAIL)
+            hidden = error in (ValueError, KeyError)
+            assert stream.status == (404 if hidden else 500)
+            assert json.loads(stream.reply)["error"]["code"] == (
+                "not_found" if hidden else "internal_error"
+            )
+            assert b"secret" not in stream.reply and len(calls) == 2
+            assert not server.delivery.mock_calls
+            assert (await server.run(client, "smtp:send_email", **MAIL)).status == 200
+
+    asyncio.run(run())
+
+
+def test_slow_description_before_the_body_blocks_only_its_own_request(
+    tmp_path, monkeypatch
+):
+    entered, finish = threading.Event(), threading.Event()
+    original = SMTPServicePlugin.describe_operations
+
+    def describe(self, context):
+        if threading.current_thread() is loop_thread[0]:
+            raise AssertionError("a plugin ran on the event loop")
+        entered.set()
+        assert finish.wait(10)
+        return original(self, context)
+
+    loop_thread: list[threading.Thread] = []
+    visible = live.Token.visible
+
+    def on_loop(self, configured):
+        # A removal can change the token at any time on the event loop.
+        assert threading.current_thread() is loop_thread[0]
+        return visible(self, configured)
+
+    monkeypatch.setattr(live.Token, "visible", on_loop)
+
+    async def run():
+        loop_thread.append(threading.current_thread())
+        async with MailServer(tmp_path, monkeypatch).running() as server:
+            client, other = server.client(SMTP), server.client(IMAP)
+            monkeypatch.setattr(SMTPServicePlugin, "describe_operations", describe)
+            stream = server.call(client, "smtp:send_email", **MAIL)
+            assert await asyncio.to_thread(entered.wait, 10)
+            assert (await server.get(other, "plugins")).status == 200
+            finish.set()
+            await stream.finished()
+            assert stream.status == 200
+
+    asyncio.run(run())
+
+
+def test_plugin_list_does_not_look_at_accounts(tmp_path, monkeypatch):
+    async def run():
+        async with MailServer(tmp_path, monkeypatch).running() as server:
+            client = server.client(IMAP)
+            monkeypatch.setattr(
+                IMAPRuntime, "account_summaries", Mock(side_effect=RuntimeError)
+            )
+            assert (await server.get(client, "plugins")).status == 200
+
+    asyncio.run(run())
+
+
+def test_closed_files_are_gone_for_private_clients(tmp_path, monkeypatch):
+    """No export is shown, called or reachable, and no mailbox is opened."""
+
+    async def run():
+        internal = {"artifact_store": ClosedArtifactStore()}
+        server = MailServer(tmp_path, monkeypatch, internal=internal)
+        async with server.running():
+            client = server.client(IMAP, SMTP)
+            shown = await server.operations(client, "imap")
+            assert "search_messages" in shown and not shown & EXPORTS
+            missing = (await server.get(client, "nothing")).reply
+            for name in EXPORTS:
+                assert (await server.get(client, f"operations/imap:{name}")).reply == (
+                    missing
+                )
+                stream = await server.run(
+                    client, f"imap:{name}", folder="INBOX", message_id="42"
+                )
+                assert stream.status == 404 and stream.reply == missing
+            for path in ("artifacts/a?nonce=b", "artifacts/a/content?nonce=b"):
+                assert (await server.get(client, path)).reply == missing
+            assert not server.opened
+            assert not list(tmp_path.rglob("artifacts"))
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("routes", [True, False])
+def test_private_clients_get_files_only_with_store_and_routes(
+    tmp_path, monkeypatch, routes
+):
+    """Tests of the legacy download pass both. Production passes neither."""
+
+    async def run():
+        server = MailServer(
+            tmp_path, monkeypatch, internal={"private_artifact_routes": routes}
+        )
+        server.mailbox.get_raw_message.return_value = b"original"
+        async with server.running():
+            client = server.client(IMAP)
+            stream = await server.run(
+                client, "imap:get_raw_message", folder="INBOX", message_id="42"
+            )
+            (artifact,) = json.loads(stream.reply)["artifacts"]
+            # A download uses the worker that its request already owns.
+            shared = Mock(side_effect=AssertionError("took another worker"))
+            monkeypatch.setattr(server.app.state.http_work, "run", shared)
+            path = artifact["content_url"].removeprefix("/api/v1/")
+            content = await server.get(client, path)
+            assert content.status == (200 if routes else 404)
+            assert (content.reply == b"original") is routes
+            # It can be read once, and its worker is free again.
+            again = await server.get(client, path)
+            assert again.status == (410 if routes else 404)
+            assert (await server.get(client, "plugins")).status == 200
+
+    asyncio.run(run())
+
+
+def test_plugin_knows_the_private_caller_and_account(tmp_path, monkeypatch):
+    seen: list[Any] = []
+
+    async def run():
+        async with MailServer(tmp_path, monkeypatch).running() as server:
+            original = SMTPServicePlugin.invoke_operation
+
+            def invoke(self, operation, arguments, context):
+                seen.append(plugin_caller())
+                return original(self, operation, arguments, context)
+
+            monkeypatch.setattr(SMTPServicePlugin, "invoke_operation", invoke)
+            clients = [server.client(SMTP), server.client(("smtp", "work"))]
+            for client, account in zip(clients, ("personal", "work")):
+                stream = await server.run(client, "smtp:send_email", account, **MAIL)
+                assert stream.status == 200
+            for caller, client, account in zip(seen, clients, ("personal", "work")):
+                assert (caller.server_id, caller.agent_id, caller.enrollment_id) == (
+                    client.server_id,
+                    client.agent_id,
+                    client.enrollment_id,
+                )
+                assert caller.account == account
+            # The existing API proves no caller.
+            body = {"args": {"account": "personal", **MAIL}}
+            await asyncio.to_thread(
+                lambda: server.public.post(
+                    "/api/v1/operations/smtp:send_email", json=body
+                )
+            )
+            assert seen[2:] == [None]
 
     asyncio.run(run())
