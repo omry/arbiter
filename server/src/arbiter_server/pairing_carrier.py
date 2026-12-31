@@ -19,8 +19,20 @@ from .native_stream import CarrierCredits
 from .pairing import PairingLease, PairingResponder, PairingSession, ReplayedHandshake
 
 PAIRING_PATH = "/api/v1/enrollment/requests/"
-CONTROL_PATH = "/api/v1/native/control"
+NATIVE_PREFIX = "/api/v1/native/"
+CONTROL_PATH = NATIVE_PREFIX + "control"
+_NATIVE_PATHS = (NATIVE_PREFIX, PAIRING_PATH)
 _TARGET = re.compile(re.escape(PAIRING_PATH) + r"([A-Za-z0-9_-]{22})/pair\Z")
+# Canonical base64 of 16 bytes: the last character carries only two data bits.
+_KEY = re.compile(rb"[A-Za-z0-9+/]{21}[AQgw]==")
+_REFUSED_HEADERS = frozenset(
+    {
+        b"content-length",
+        b"transfer-encoding",
+        b"sec-websocket-extensions",
+        b"sec-websocket-protocol",
+    }
+)
 
 
 def _projected_wire_size(event: events.Event) -> int:
@@ -173,15 +185,19 @@ class PairingProtocol(asyncio.Protocol):
             self.transport.abort()
 
     def data_received(self, data: bytes) -> None:
+        self.take_delivery(data, 0)
+
+    def take_delivery(self, data: bytes, start: int) -> None:
+        """Parse one delivery; ``start`` skips bytes the HTTP guard consumed."""
         if self.closed:
             return
         if self.initial_header:
             data, self.initial_header = self.initial_header, b""
             chunk = len(data)
         else:
-            self.received += len(data)
+            self.received += len(data) - start
             chunk = max(1, min(4096, self.limits.max_buffered_bytes // 4))
-        if len(data) > self.limits.max_buffered_bytes:
+        if len(data) - start > self.limits.max_buffered_bytes:
             self.abort()
             return
         if self.received > self.limits.max_handshake_bytes or (
@@ -190,7 +206,7 @@ class PairingProtocol(asyncio.Protocol):
             self.abort()
             return
         try:
-            for offset in range(0, len(data), chunk):
+            for offset in range(start, len(data), chunk):
                 if self.closed:
                     break
                 self.conn.receive_data(data[offset : offset + chunk])
@@ -424,16 +440,77 @@ def protocol_factory(
 def http_protocol_factory(
     responder: PairingResponder, limits: NativeTransportLimitsConfig
 ) -> type[Any]:
+    from h11 import IDLE, SERVER, Connection, RemoteProtocolError as HTTPError, Request
     from uvicorn.protocols.http.h11_impl import H11Protocol
+
+    def valid_upgrade(header: bytes) -> bool:
+        """Accept one strict native request form and refuse everything else."""
+        # Lines end with CRLF alone and none folds into the one before it.
+        if (
+            b"\r" in header.replace(b"\r\n", b"")
+            or b"\n" in header.replace(b"\r\n", b"")
+            or b"\r\n " in header
+            or b"\r\n\t" in header
+        ):
+            return False
+        parser = Connection(SERVER, limits.max_headers_bytes)
+        try:
+            parser.receive_data(header)
+            request = parser.next_event()
+        except HTTPError:
+            return False
+        if not isinstance(request, Request) or parser.trailing_data[0]:
+            return False
+        headers = request.headers
+        names = [name for name, _ in headers]
+
+        def single(name: bytes) -> bytes:
+            return headers[names.index(name)][1] if names.count(name) == 1 else b""
+
+        return (
+            request.method == b"GET"
+            and request.http_version == b"1.1"
+            and (
+                request.target == CONTROL_PATH.encode()
+                or _TARGET.fullmatch(request.target.decode("latin-1")) is not None
+            )
+            and b"upgrade"
+            in (token.strip().lower() for token in single(b"connection").split(b","))
+            and single(b"upgrade").lower() == b"websocket"
+            and single(b"sec-websocket-version") == b"13"
+            and _KEY.fullmatch(single(b"sec-websocket-key")) is not None
+            # Body framing would be read as WebSocket data after the switch.
+            and not _REFUSED_HEADERS.intersection(names)
+        )
+
+    def without_native_paths(app: Any, root_path: str) -> Any:
+        """Call the application only for a parsed path that starts with a slash.
+
+        Native paths and targets such as absolute-form URLs or ``*`` get a 400.
+        """
+
+        async def guarded(scope: Any, receive: Any, send: Any) -> None:
+            path = scope["path"].removeprefix(root_path)
+            if path.startswith("/") and not path.startswith(_NATIVE_PATHS):
+                await app(scope, receive, send)
+                return
+            headers = [(b"content-length", b"0")]
+            await send(
+                {"type": "http.response.start", "status": 400, "headers": headers}
+            )
+            await send({"type": "http.response.body"})
+
+        return guarded
 
     class GuardedHTTP(H11Protocol):
         def connection_made(self, transport: asyncio.Transport) -> None:
             super().connection_made(transport)
+            self.app = without_native_paths(self.app, self.root_path)
             self.header = bytearray()
             self.classified: bool | None = None
             self.native_lease = cast(PairingLease | None, None)
-            self.forwarded = False
-            self.deadline = self.loop.time() + limits.handshake_timeout_seconds
+            # Not ``deadline``: Uvicorn uses that name for connection age.
+            self.header_deadline = self.loop.time() + limits.handshake_timeout_seconds
             self.decision_timer = self.loop.call_later(
                 limits.handshake_timeout_seconds,
                 cast(Callable[..., object], self.transport.abort),
@@ -441,63 +518,92 @@ def http_protocol_factory(
 
         def connection_lost(self, exc: Exception | None) -> None:
             self.decision_timer.cancel()
-            if self.native_lease is not None:
-                self.native_lease.close()
+            self.release_lease()
             super().connection_lost(exc)
 
+        def release_lease(self) -> None:
+            lease, self.native_lease = self.native_lease, None
+            if lease is not None:
+                lease.close()
+
         def reject(self, code: int = 400) -> None:
+            """Try one small reply, but never wait for a peer that does not read."""
             self.decision_timer.cancel()
-            self.transport.write(
-                f"HTTP/1.1 {code} Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".encode()
-            )
-            self.transport.close()
+            self.release_lease()
+            if self.transport.is_closing():
+                return
+            if (
+                self.cycle is None or self.cycle.response_complete
+            ) and not self.transport.get_write_buffer_size():
+                self.transport.write(
+                    f"HTTP/1.1 {code} Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".encode()
+                )
+                # A TLS close would wait for the peer's own close notification.
+                if (
+                    not self.transport.get_write_buffer_size()
+                    and self.transport.get_extra_info("ssl_object") is None
+                ):
+                    self.transport.close()
+                    return
+            self.transport.abort()
 
         def data_received(self, data: bytes) -> None:
-            if self.forwarded:
-                super().data_received(data)
+            if self.transport.is_closing():
                 return
-            prefix = bytes(self.header) + data[: limits.max_headers_bytes + 4]
-            line_end = prefix.find(b"\r\n")
+            if self.classified is False:
+                self.forward(data)
+                return
+            held, limit = len(self.header), limits.max_headers_bytes
+            # Copy at most the header bound, never the whole delivery.
+            self.header += memoryview(data)[: limit + 4 - held]
+            line_end = self.header.find(b"\n", held)
             if self.classified is None and line_end >= 0:
-                request_line = prefix[:line_end].split(b" ")
-                self.classified = len(request_line) == 3 and (
-                    request_line[1].startswith(PAIRING_PATH.encode())
-                    or request_line[1] == CONTROL_PATH.encode()
-                )
-                if self.classified:
-                    try:
-                        self.native_lease = responder.reserve()
-                        self.native_lease.deadline = min(
-                            self.native_lease.deadline, self.deadline
-                        )
-                        if self.native_lease.remaining_seconds <= 0:
-                            raise ValueError("Pairing deadline expired")
-                    except Exception:
-                        self.reject(503)
-                        return
-                else:
-                    self.decision_timer.cancel()
-                    self.forwarded = True
-            end = prefix.find(b"\r\n\r\n")
-            if not self.forwarded and (
-                (end < 0 and len(prefix) > limits.max_headers_bytes)
-                or (end >= 0 and end + 4 > limits.max_headers_bytes)
+                request_line = self.header[:line_end].rstrip(b"\r").split(b" ")
+                self.classified = len(request_line) == 3 and request_line[1].decode(
+                    "latin-1"
+                ).startswith(_NATIVE_PATHS)
+                if not self.classified:
+                    first, self.header = bytes(self.header[:held]), bytearray()
+                    if first:
+                        self.forward(first)
+                    if not self.transport.is_closing():
+                        self.forward(data)
+                    return
+                try:
+                    self.native_lease = responder.reserve()
+                    self.native_lease.deadline = min(
+                        self.native_lease.deadline, self.header_deadline
+                    )
+                    if self.native_lease.remaining_seconds <= 0:
+                        raise ValueError("Pairing deadline expired")
+                except Exception:
+                    self.reject(503)
+                    return
+            end = self.header.find(b"\r\n\r\n", max(0, held - 3))
+            if end < 0 and len(self.header) <= limit:
+                return
+            if end < 0 or end + 4 > limit:
+                self.reject()
+                return
+            self.native_header_bytes = bytes(self.header[: end + 4])
+            self.header.clear()
+            if self.ws_protocol_class is None or not valid_upgrade(
+                self.native_header_bytes
             ):
                 self.reject()
                 return
-            if self.forwarded or end >= 0:
-                original = bytes(self.header) + data
-                self.native_header_bytes = original[: end + 4]
-                self.header.clear()
-                remainder = original[end + 4 :] if self.classified else b""
-                super().data_received(original[: end + 4] if remainder else original)
-                if self.native_lease is not None:
-                    self.reject()
-                    return
-                if remainder:
-                    cast(Any, self.transport.get_protocol()).data_received(remainder)
-            else:
-                self.header.extend(data)
+            super().data_received(self.native_header_bytes)
+            if self.native_lease is not None:
+                self.reject()
+            elif end + 4 - held < len(data) and not self.transport.is_closing():
+                carrier = cast(Any, self.transport.get_protocol())
+                carrier.take_delivery(data, end + 4 - held)
+
+        def forward(self, data: bytes) -> None:
+            """Ordinary HTTP: keep the timer through the first complete header."""
+            super().data_received(data)
+            if self.conn.their_state is not IDLE:
+                self.decision_timer.cancel()
 
         def handle_websocket_upgrade(self, event: Any) -> None:
             if (
@@ -520,7 +626,7 @@ def http_protocol_factory(
             try:
                 super().handle_websocket_upgrade(event)
             except BaseException:
-                self.native_lease.close()
+                self.release_lease()
                 self.transport.abort()
                 raise
             self.native_lease = cast(Any, None)
