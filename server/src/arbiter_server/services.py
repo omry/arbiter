@@ -459,7 +459,14 @@ class OperationCatalog:
         self,
         operation_ref: str,
         arguments: Mapping[str, Any] | None = None,
+        *,
+        enter: Callable[[], None] | None = None,
     ) -> object:
+        """Validate and call the plugin.
+
+        ``enter`` marks a call for one caller. It gives the last permission,
+        directly before the plugin, which then sees only its own runtime.
+        """
         capability, operation = parse_operation_id(operation_ref)
         descriptor = self._require_operation(capability, operation)
         operation_arguments = _validate_operation_arguments(
@@ -467,9 +474,18 @@ class OperationCatalog:
             descriptor.input_schema,
             dict(arguments or {}),
         )
+        context = self._context
+        if enter is not None:
+            runtimes = context.runtimes.runtimes
+            context = ServicePluginContext(
+                RuntimeRegistry(
+                    {name: runtimes[name] for name in (capability,) if name in runtimes}
+                )
+            )
+            enter()
         try:
             return self._plugins[capability].invoke_operation(
-                operation, operation_arguments, self._context
+                operation, operation_arguments, context
             )
         except OperationError:
             raise
