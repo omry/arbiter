@@ -1,16 +1,39 @@
 """Shared pump progress and credits, including actual cancelled worker owners."""
 
 import asyncio
+from contextlib import suppress
+from datetime import datetime, timedelta, timezone
+import random
 import threading
-from typing import cast
+import time
+from types import SimpleNamespace
+from typing import Any, cast
 
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
 from OpenSSL import SSL
 import pytest
+from wsproto import ConnectionType, WSConnection, events
 
+from arbiter_server.enrollment import EnrollmentRequests
 from arbiter_server.errors import OperationError
-from arbiter_server.native_stream import CHUNK, CarrierCredits, TLSStream
+from arbiter_server.limits import NativeTransportLimitsConfig as Limits
+from arbiter_server.native_stream import (
+    CHUNK,
+    PARSE,
+    CarrierCredits,
+    StreamCredits,
+    TLSStream,
+)
+from arbiter_server.pairing import PairingResponder
+from arbiter_server.pairing_carrier import (
+    CONTROL_PATH,
+    MAX_FRAMES_PER_TURN,
+    PairingProtocol,
+)
 from server.tests.unit.test_control_carrier import setup
-from wsproto import events
+from server.tests.unit.test_pairing_carrier import Transport
 
 
 class Connection:
@@ -957,3 +980,506 @@ def test_pump_reserves_worker_against_full_ledger_before_bio_read(over):
             await asyncio.sleep(0)
 
     asyncio.run(run())
+
+
+def _stream(handler, **kwargs):
+    """A carrier in stream mode, as a private peer composes it."""
+    limits = Limits(**kwargs)
+    owner = PairingResponder(EnrollmentRequests(), limits)
+    transport = Transport()
+    carrier = PairingProtocol(
+        None,
+        SimpleNamespace(connections=set(), tasks=set()),
+        {},
+        responder=owner,
+        limits=limits,
+        continue_stream=handler,
+    )
+    carrier.connection_made(cast(Any, transport))
+    client = WSConnection(ConnectionType.CLIENT)
+    carrier.data_received(
+        client.send(events.Request(host="localhost", target=CONTROL_PATH))
+    )
+    client.receive_data(bytes(transport.output))
+    assert isinstance(next(client.events()), events.AcceptConnection)
+    transport.output.clear()
+    return owner, carrier, transport, client
+
+
+async def _idle(_carrier):
+    await asyncio.Event().wait()
+
+
+def _frames(client, data, size=CHUNK):
+    return b"".join(
+        client.send(
+            events.BytesMessage(data=data[start : start + size], message_finished=True)
+        )
+        for start in range(0, len(data), size)
+    )
+
+
+@pytest.mark.parametrize("size", [100_000, 224 * 1024, 480 * 1024])
+def test_stream_input_pauses_at_its_bound_and_drains_one_delivery_in_order(size):
+    """Below the bound reading goes on; above it one delivery waits, whole."""
+
+    async def run():
+        owner, carrier, transport, client = _stream(_idle)
+        carrier.begin_stream()
+        maximum = carrier.limits.max_buffered_bytes
+        data = random.Random(size).randbytes(size)
+        delivery = _frames(client, data)
+        try:
+            carrier.data_received(delivery)
+            stream = carrier.stream
+            assert stream is not None and not carrier.closed
+            assert transport.paused == bool(carrier.held) == (size > 230_000)
+            taken = bytearray()
+            while len(taken) < size:
+                held = len(carrier.staged) + stream.adapter
+                assert held + 3 * stream.parse <= maximum
+                assert stream.staged == len(carrier.staged)
+                if carrier.held:
+                    # The original allocation, never a copy of what is left.
+                    assert carrier.held is delivery and transport.paused
+                    assert not stream.can_stage()
+                else:
+                    assert not transport.paused
+                part = await carrier.receive()
+                assert 0 < len(part) <= CHUNK
+                taken += part
+                stream.set_adapter(0)
+            assert taken == data and not carrier.held and not transport.paused
+        finally:
+            carrier.connection_lost(None)
+            owner.close()
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+def test_stream_reads_on_only_after_the_held_delivery_is_gone():
+    async def run():
+        owner, carrier, transport, client = _stream(_idle, max_buffered_bytes=65536)
+        carrier.begin_stream()
+        try:
+            carrier.data_received(_frames(client, bytes(200_000)))
+            assert transport.paused and carrier.held
+            while carrier.held:
+                assert transport.paused
+                await carrier.receive()
+            assert not transport.paused
+            # A second delivery that cannot drain has no owner, so abort.
+            carrier.data_received(_frames(client, bytes(200_000)))
+            assert carrier.held and not carrier.closed
+            carrier.data_received(_frames(client, b"more"))
+            assert carrier.closed and not carrier.held and not carrier.staged
+            with pytest.raises(ValueError, match="closed"):
+                await carrier.receive()
+        finally:
+            carrier.connection_lost(None)
+            owner.close()
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("over", [False, True])
+def test_stream_message_limit_spans_fragments_and_control_frames(over):
+    async def run():
+        owner, carrier, transport, client = _stream(_idle)
+        carrier.begin_stream()
+        try:
+            wire = client.send(
+                events.BytesMessage(data=b"a" * 65535, message_finished=False)
+            )
+            wire += client.send(events.Ping(payload=b"p"))
+            wire += client.send(events.BytesMessage(data=b"b" * (1 + over)))
+            for start in range(0, len(wire), 1000):
+                carrier.data_received(wire[start : start + 1000])
+            assert carrier.closed is over
+            if not over:
+                assert transport.output  # The Pong went out between fragments.
+                taken = b""
+                while len(taken) < 65536:
+                    taken += await carrier.receive()
+                assert taken == b"a" * 65535 + b"b"
+                carrier.data_received(_frames(client, b"next message"))
+                assert await carrier.receive() == b"next message"
+        finally:
+            carrier.connection_lost(None)
+            owner.close()
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("shape", ["empty", "empty-fragments", "one-byte"])
+def test_tiny_frames_cannot_hold_the_event_loop_or_escape_the_limits(shape, started):
+    """Frames cost work even when they carry nothing."""
+
+    def frame(client, first):
+        if shape == "one-byte":
+            return client.send(events.BytesMessage(data=b"x"))
+        return client.send(
+            events.BytesMessage(
+                data=b"x" * (first and shape == "empty-fragments"),
+                message_finished=shape == "empty",
+            )
+        )
+
+    async def run():
+        owner, carrier, transport, client = _stream(_idle)
+        if started:
+            carrier.begin_stream()
+        flood = b"".join(frame(client, n == 0) for n in range(45_000))
+        carried, longest = 0, 0
+        original = carrier._event
+
+        def count(event):
+            nonlocal carried
+            carried += 1
+            original(event)
+
+        carrier._event = count
+        try:
+            carrier.data_received(flood)
+            longest = carried
+            while carrier.held:
+                assert transport.paused
+                before = carried
+                await asyncio.sleep(0)
+                longest = max(longest, carried - before)
+            # One turn takes one more parse step at most, then others run.
+            assert longest < MAX_FRAMES_PER_TURN + PARSE
+            if shape == "one-byte" and started:
+                assert not carrier.closed and len(carrier.staged) == carried == 45_000
+            else:
+                assert carrier.closed
+                assert carried <= (34 if shape != "one-byte" else 45_000)
+        finally:
+            carrier.connection_lost(None)
+            owner.close()
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+def test_an_empty_last_fragment_is_normal_traffic():
+    async def run():
+        owner, carrier, _, client = _stream(_idle)
+        carrier.begin_stream()
+        try:
+            for _ in range(200):
+                carrier.data_received(
+                    client.send(events.BytesMessage(data=b"x", message_finished=False))
+                    + client.send(events.BytesMessage(data=b""))
+                )
+            assert not carrier.closed and await carrier.receive() == b"x" * 200
+        finally:
+            carrier.connection_lost(None)
+            owner.close()
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("over", [0, 1])
+def test_reading_pauses_exactly_when_the_next_part_would_not_fit(over):
+    async def run():
+        owner, carrier, transport, client = _stream(_idle, max_buffered_bytes=65536)
+        carrier.begin_stream()
+        stream = carrier.stream
+        assert stream is not None
+        room = 65536 - stream.take - 3 * stream.parse
+        try:
+            carrier.data_received(_frames(client, bytes(room + over), 16000))
+            assert len(carrier.staged) == room + over and not carrier.held
+            assert transport.paused is bool(over)
+            assert not carrier.closed
+            await carrier.receive()
+            assert not transport.paused
+        finally:
+            carrier.connection_lost(None)
+            owner.close()
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+def test_handshake_total_counts_only_what_tls_takes():
+    """Early data behind the last flight waits; it does not end the handshake."""
+
+    async def run():
+        owner, carrier, _, client = _stream(_idle, max_handshake_bytes=40_000)
+        try:
+            carrier.data_received(_frames(client, bytes(100_000)))
+            await carrier.receive()
+            await carrier.receive()
+            assert not carrier.closed
+            with pytest.raises(ValueError, match="limit"):
+                await carrier.receive()
+            carrier.begin_stream()
+            for _ in range(5):
+                await carrier.receive()
+            with pytest.raises(ValueError):
+                carrier.begin_stream()
+            with pytest.raises(ValueError):
+                carrier.begin_control()
+        finally:
+            carrier.connection_lost(None)
+            owner.close()
+            await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+class Peer:
+    """A real TLS client behind the client side of the WebSocket."""
+
+    def __init__(self, carrier, transport, client):
+        self.carrier, self.transport, self.client = carrier, transport, client
+        context = SSL.Context(SSL.TLS_CLIENT_METHOD)
+        context.set_verify(SSL.VERIFY_NONE, None)
+        self.tls = SSL.Connection(context, None)
+        self.tls.set_connect_state()
+        self.data, self.wire = bytearray(), b""
+        self.ended = self.closed = False
+
+    def flush(self):
+        """Deliver everything at once, but never into a paused transport."""
+        with suppress(SSL.WantReadError):
+            while True:
+                self.wire += self.client.send(
+                    events.BytesMessage(data=self.tls.bio_read(CHUNK))
+                )
+        if self.wire and not self.transport.paused:
+            wire, self.wire = self.wire, b""
+            self.carrier.data_received(wire)
+
+    def poll(self):
+        output = bytes(self.transport.output)
+        self.transport.output.clear()
+        self.client.receive_data(output)
+        for event in self.client.events():
+            if isinstance(event, events.BytesMessage):
+                self.tls.bio_write(event.data)
+            elif isinstance(event, events.CloseConnection):
+                self.closed = True
+        try:
+            while True:
+                self.data += self.tls.recv(65536)
+        except SSL.WantReadError:
+            pass
+        except SSL.ZeroReturnError:
+            self.ended = True
+        self.flush()
+
+    async def until(self, condition):
+        deadline = time.monotonic() + 8
+        while not condition():
+            assert time.monotonic() < deadline and not self.carrier.closed
+            self.poll()
+            await asyncio.sleep(0)
+
+
+def _server_connection():
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "inner")])
+    now = datetime.now(timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(1)
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(hours=1))
+        .sign(key, hashes.SHA256())
+    )
+    context = SSL.Context(SSL.TLS_SERVER_METHOD)
+    context.use_certificate(certificate)
+    context.use_privatekey(key)
+    connection = SSL.Connection(context, None)
+    connection.set_accept_state()
+    return connection
+
+
+async def _accept(carrier):
+    connection = await carrier.responder._run(carrier.lease, _server_connection)
+    stream = TLSStream(carrier, connection)
+    await stream._call(connection.do_handshake)
+    carrier.begin_stream()
+    return stream
+
+
+async def _finish(owner, carrier):
+    task = carrier.task
+    carrier.connection_lost(None)
+    await asyncio.gather(task, return_exceptions=True)
+    owner.close()
+    deadline = time.monotonic() + 5
+    while owner._leases:
+        assert time.monotonic() < deadline
+        await asyncio.sleep(0.001)
+
+
+def test_stream_reads_writes_and_closes_over_real_tls():
+    size = 600_000
+    upload, download = (random.Random(n).randbytes(size) for n in (1, 2))
+
+    async def run():
+        seen = bytearray()
+
+        async def handler(carrier):
+            stream = await _accept(carrier)
+            while part := await stream.read(5000):
+                assert len(part) <= 5000
+                seen.extend(part)
+            assert await stream.read() == b""  # The end stays the end.
+            await stream.write(memoryview(download)[:7])
+            await stream.write(b"")
+            await stream.write(download[7:])
+            await stream.close()
+            for call in (stream.read(), stream.write(b"late"), stream.close()):
+                with pytest.raises(ValueError, match="busy or closed"):
+                    await call
+
+        owner, carrier, transport, client = _stream(handler)
+        peer = Peer(carrier, transport, client)
+        with suppress(SSL.WantReadError):
+            peer.tls.do_handshake()
+        peer.flush()
+
+        def connected():
+            try:
+                peer.tls.do_handshake()
+            except SSL.WantReadError:
+                return False
+            return True
+
+        try:
+            await peer.until(connected)
+            sent, deadline = 0, time.monotonic() + 8
+            while sent < size:
+                sent += peer.tls.send(upload[sent : sent + CHUNK])
+                peer.flush()
+                while transport.paused:
+                    assert not carrier.closed and time.monotonic() < deadline
+                    await asyncio.sleep(0)
+            peer.tls.shutdown()
+            deadline = time.monotonic() + 8
+            while not peer.closed:
+                assert time.monotonic() < deadline
+                peer.poll()
+                await asyncio.sleep(0)
+            assert seen == upload and peer.data == download
+            # The TLS close came before the WebSocket close.
+            assert peer.ended
+        finally:
+            await _finish(owner, carrier)
+
+    asyncio.run(run())
+
+
+def test_one_large_delivery_waits_while_the_worker_is_busy():
+    """A 480 KiB callback of valid frames is neither lost nor copied."""
+    data = random.Random(3).randbytes(480 * 1024)
+
+    async def run():
+        ready, gate, seen = threading.Event(), threading.Event(), bytearray()
+
+        async def handler(carrier):
+            stream = await _accept(carrier)
+
+            def busy():
+                ready.set()
+                assert gate.wait(5)
+
+            await stream._call(busy)
+            while len(seen) < len(data):
+                seen.extend(await stream.read())
+
+        owner, carrier, transport, client = _stream(handler)
+        peer = Peer(carrier, transport, client)
+        with suppress(SSL.WantReadError):
+            peer.tls.do_handshake()
+        peer.flush()
+        try:
+            await peer.until(ready.is_set)
+            sent = 0
+            while sent < len(data):
+                sent += peer.tls.send(data[sent : sent + CHUNK])
+            peer.flush()
+            assert transport.paused and len(carrier.held) > len(data)
+            assert len(carrier.staged) <= carrier.limits.max_buffered_bytes
+            gate.set()
+            await peer.until(lambda: len(seen) == len(data) or carrier.closed)
+            assert seen == data and not carrier.held
+        finally:
+            gate.set()
+            await _finish(owner, carrier)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("blocked", ["read", "write"])
+def test_cancelled_stream_call_is_terminal_and_excludes_others(blocked):
+    async def run():
+        results = []
+
+        async def handler(carrier):
+            stream = await _accept(carrier)
+            if blocked == "write":
+                carrier.pause_writing()
+            pending: Any = (
+                stream.read() if blocked == "read" else stream.write(bytes(100_000))
+            )
+            call = asyncio.create_task(pending)
+            await asyncio.sleep(0.02)
+            for other in (stream.read(), stream.write(b"x"), stream.close()):
+                with pytest.raises(ValueError, match="busy or closed"):
+                    await other
+            assert not carrier.closed  # A refused call does not end the stream.
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await call
+            assert carrier.closed
+            for late in (stream.read(), stream.write(b""), stream.close()):
+                with pytest.raises(ValueError, match="closed"):
+                    await late
+            results.append(True)
+
+        owner, carrier, transport, client = _stream(handler)
+        peer = Peer(carrier, transport, client)
+        with suppress(SSL.WantReadError):
+            peer.tls.do_handshake()
+        peer.flush()
+        try:
+            deadline = time.monotonic() + 5
+            task = carrier.task
+            assert task is not None
+            while not task.done():
+                assert time.monotonic() < deadline
+                if not carrier.closed:
+                    with suppress(SSL.WantReadError):
+                        peer.poll()
+                await asyncio.sleep(0.001)
+            assert results == [True] and transport.closed
+        finally:
+            await _finish(owner, carrier)
+
+    asyncio.run(run())
+
+
+def test_stream_output_stays_within_its_bound():
+    credits = StreamCredits(1000, threading.RLock())
+    credits.reserve_worker(400, outbound=600)
+    with pytest.raises(ValueError, match="output"):
+        credits.check(601)
+    with pytest.raises(ValueError, match="output"):
+        credits.update_pending(0, worker=401, outbound=600)
+    # Input and decoded TLS state do not use the output bound.
+    credits.set_staged(1000)
+    credits.update_pending(10**6, worker=400, outbound=600)

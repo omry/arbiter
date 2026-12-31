@@ -15,7 +15,7 @@ from wsproto import ConnectionType, WSConnection, events
 from wsproto.utilities import LocalProtocolError, RemoteProtocolError
 
 from .limits import NativeTransportLimitsConfig
-from .native_stream import CarrierCredits
+from .native_stream import CarrierCredits, StreamCredits
 from .pairing import PairingLease, PairingResponder, PairingSession, ReplayedHandshake
 
 PAIRING_PATH = "/api/v1/enrollment/requests/"
@@ -33,6 +33,10 @@ _REFUSED_HEADERS = frozenset(
         b"sec-websocket-protocol",
     }
 )
+
+
+# A large delivery of normal frames has fewer than this many.
+MAX_FRAMES_PER_TURN = 256
 
 
 def _projected_wire_size(event: events.Event) -> int:
@@ -91,6 +95,7 @@ class PairingProtocol(asyncio.Protocol):
         limits: NativeTransportLimitsConfig,
         continue_pairing: Callable[[PairingChannel], Awaitable[None]] | None = None,
         continue_control: Callable[[PairingProtocol], Awaitable[None]] | None = None,
+        continue_stream: Callable[[PairingProtocol], Awaitable[None]] | None = None,
         lease: PairingLease | None = None,
         header_bytes: int = 0,
         initial_header: bytes = b"",
@@ -100,6 +105,7 @@ class PairingProtocol(asyncio.Protocol):
         self.limits = replace(limits)
         self.continue_pairing = continue_pairing
         self.continue_control = continue_control
+        self.continue_stream = continue_stream
         self.loop = _loop or asyncio.get_running_loop()
         self.connections, self.tasks = server_state.connections, server_state.tasks
         self.transport: asyncio.Transport | None = None
@@ -123,6 +129,14 @@ class PairingProtocol(asyncio.Protocol):
         # decoded plaintext.  Keep a conservative half-budget owner for that
         # input so both native sides fit inside the inclusive carrier budget.
         self.credits = CarrierCredits(limits.max_buffered_bytes, responder._lock)
+        # An ordinary stream stages input here instead of in ``queue``. It
+        # holds at most one delivery that does not fit yet.
+        self.stream: StreamCredits | None = None
+        self.staged = bytearray()
+        self.held, self.held_offset = b"", 0
+        self.readable = asyncio.Event()
+        self.message_bytes = 0
+        self.drain_turn: asyncio.Handle | None = None
         self.frame_limit = min(
             limits.max_noise_frame_bytes,
             limits.max_websocket_message_bytes,
@@ -179,6 +193,11 @@ class PairingProtocol(asyncio.Protocol):
         self.buffer.clear()
         if not self.queue.empty():
             self.queue.get_nowait()
+        self.staged.clear()
+        self.held, self.held_offset = b"", 0
+        if self.drain_turn is not None:
+            self.drain_turn.cancel()
+        self.readable.set()
         self.credits.clear_carrier_buffers()
         self.writable.set()
         if self.transport is not None:
@@ -190,6 +209,13 @@ class PairingProtocol(asyncio.Protocol):
     def take_delivery(self, data: bytes, start: int) -> None:
         """Parse one delivery; ``start`` skips bytes the HTTP guard consumed."""
         if self.closed:
+            return
+        if self.stream is not None:
+            if self.held:
+                self.abort()
+            else:
+                self.held, self.held_offset = data, start
+                self._drain(self.stream)
             return
         if self.initial_header:
             data, self.initial_header = self.initial_header, b""
@@ -217,10 +243,77 @@ class PairingProtocol(asyncio.Protocol):
         except (RemoteProtocolError, LocalProtocolError, ValueError):
             self.abort()
 
+    def _drain(self, credits: StreamCredits) -> None:
+        """Stage the held delivery while it fits. Read more only after all of it."""
+        if self.drain_turn is not None:
+            return
+        assert self.transport is not None
+        frames = 0
+        try:
+            while self.held_offset < len(self.held):
+                if not credits.can_stage() or frames >= MAX_FRAMES_PER_TURN:
+                    self.transport.pause_reading()
+                    if credits.can_stage():
+                        # Tiny frames cost far more than their bytes. Let the
+                        # other connections run before the next part.
+                        self.drain_turn = self.loop.call_soon(self._next_turn, credits)
+                    return
+                part = self.held[self.held_offset : self.held_offset + credits.parse]
+                self.held_offset += len(part)
+                staged = len(self.staged)
+                self.conn.receive_data(part)
+                for event in self.conn.events():
+                    self._event(event)
+                    if self.closed:
+                        return
+                    frames += 1
+                # The payload counts when TLS takes it, all other bytes now.
+                self._charge_handshake(len(part) - (len(self.staged) - staged))
+        except (RemoteProtocolError, LocalProtocolError, ValueError):
+            self.abort()
+            return
+        self.held, self.held_offset = b"", 0
+        if credits.can_stage():
+            self.transport.resume_reading()
+        else:
+            self.transport.pause_reading()
+
+    def _next_turn(self, credits: StreamCredits) -> None:
+        self.drain_turn = None
+        self._drain(credits)
+
+    def _charge_handshake(self, size: int) -> None:
+        if not self.control_started_once:
+            self.received += size
+            if self.received > self.limits.max_handshake_bytes:
+                raise ValueError("Pairing carrier byte limit exceeded")
+
+    async def _take_staged(self, credits: StreamCredits) -> bytes:
+        while not self.staged and not self.closed:
+            self.readable.clear()
+            await self.readable.wait()
+        if self.closed:
+            raise ValueError("Pairing carrier is closed")
+        with memoryview(self.staged) as view:
+            chunk = bytes(view[: credits.take])
+        # Staged bytes count only now. A client can send its first data right
+        # behind its last flight, and TLS takes that after the handshake.
+        self._charge_handshake(len(chunk))
+        del self.staged[: len(chunk)]
+        credits.set_adapter(len(chunk))
+        credits.set_staged(len(self.staged))
+        self._drain(credits)
+        return chunk
+
     def _event(self, event: events.Event) -> None:
         if isinstance(event, events.Request):
             match = _TARGET.fullmatch(event.target)
-            control = event.target == CONTROL_PATH and self.continue_control is not None
+            streaming = (
+                event.target == CONTROL_PATH and self.continue_stream is not None
+            )
+            control = streaming or (
+                event.target == CONTROL_PATH and self.continue_control is not None
+            )
             if (
                 (match is None and not control)
                 or event.extensions
@@ -231,6 +324,10 @@ class PairingProtocol(asyncio.Protocol):
             self._write(events.AcceptConnection())
             self.accepted = True
             self.control = control
+            if streaming:
+                self.credits = self.stream = StreamCredits(
+                    self.limits.max_buffered_bytes, self.responder._lock
+                )
             if control:
                 self.frame_limit = min(
                     self.limits.max_websocket_message_bytes,
@@ -242,6 +339,23 @@ class PairingProtocol(asyncio.Protocol):
             )
             self.tasks.add(self.task)
             self.task.add_done_callback(self.tasks.discard)
+        elif isinstance(event, events.BytesMessage) and self.stream is not None:
+            # TLS needs only the byte order, so no whole message is assembled.
+            if not event.data and not (event.message_finished and self.message_bytes):
+                # It carries nothing, so it is limited like a control frame.
+                self._limit_control(0)
+                if self.closed:
+                    return
+            self.message_bytes += len(event.data)
+            if self.message_bytes > self.limits.max_websocket_message_bytes:
+                self.abort()
+                return
+            if event.message_finished:
+                self.message_bytes = 0
+            self.staged += event.data
+            self.stream.set_staged(len(self.staged))
+            if self.staged:
+                self.readable.set()
         elif isinstance(event, events.BytesMessage):
             if (not self.control and not self.queue.empty()) or len(self.buffer) + len(
                 event.data
@@ -280,19 +394,22 @@ class PairingProtocol(asyncio.Protocol):
                 assert self.transport is not None
                 self.transport.pause_reading()
         elif isinstance(event, (events.Ping, events.Pong)):
-            now = self.loop.time()
-            if now - self.control_started >= 1:
-                self.control_started, self.control_count, self.control_bytes = now, 0, 0
-            self.control_count += 1
-            self.control_bytes += len(event.payload) + 6
-            if (
-                self.control_count > self.limits.max_control_frames_per_second
-                or self.control_bytes > self.limits.max_control_bytes_per_second
-            ):
-                self.abort()
-            elif isinstance(event, events.Ping):
+            self._limit_control(len(event.payload))
+            if isinstance(event, events.Ping) and not self.closed:
                 self._write(event.response())
         else:
+            self.abort()
+
+    def _limit_control(self, size: int) -> None:
+        now = self.loop.time()
+        if now - self.control_started >= 1:
+            self.control_started, self.control_count, self.control_bytes = now, 0, 0
+        self.control_count += 1
+        self.control_bytes += size + 6
+        if (
+            self.control_count > self.limits.max_control_frames_per_second
+            or self.control_bytes > self.limits.max_control_bytes_per_second
+        ):
             self.abort()
 
     def _write(self, event: events.Event) -> None:
@@ -305,7 +422,8 @@ class PairingProtocol(asyncio.Protocol):
             )
         wire = self.conn.send(event)
         if (
-            self.sent + len(wire) > self.limits.max_handshake_bytes
+            not (self.stream is not None and self.control_started_once)
+            and self.sent + len(wire) > self.limits.max_handshake_bytes
             or self.transport.get_write_buffer_size() + len(wire)
             > self.limits.max_buffered_bytes
         ):
@@ -321,6 +439,8 @@ class PairingProtocol(asyncio.Protocol):
     async def receive(self) -> bytes:
         if self.closed or self.transport is None:
             raise ValueError("Pairing carrier is closed")
+        if self.stream is not None:
+            return await self._take_staged(self.stream)
         if self.control and self.queue.empty():
             self.transport.resume_reading()
         if self.queue.empty():
@@ -355,11 +475,25 @@ class PairingProtocol(asyncio.Protocol):
 
     def begin_control(self) -> None:
         """Start exactly one fixed exchange budget after authenticated TLS."""
-        if not self.control or self.control_started_once or self.closed:
+        if (
+            self.stream is not None
+            or not self.control
+            or self.control_started_once
+            or self.closed
+        ):
             raise ValueError("Control is unavailable")
-        assert self.lease is not None and self.timer is not None
         if self.credits.queued > self._control_tls_budget:
             raise ValueError("Control TLS input exceeded limit")
+        self._start_exchange()
+
+    def begin_stream(self) -> None:
+        """End the handshake limits after TLS. The lifetime matches fixed control."""
+        if self.stream is None or self.control_started_once or self.closed:
+            raise ValueError("Stream is unavailable")
+        self._start_exchange()
+
+    def _start_exchange(self) -> None:
+        assert self.lease is not None and self.timer is not None
         with self.responder._lock:
             self.responder._check(self.lease)
             self.responder._handshakes.discard(self.lease)
@@ -393,8 +527,13 @@ class PairingProtocol(asyncio.Protocol):
 
         async def run() -> None:
             if selector is None:
-                assert self.continue_control is not None
-                await self.continue_control(self)
+                exchange = (
+                    self.continue_control
+                    if self.stream is None
+                    else self.continue_stream
+                )
+                assert exchange is not None
+                await exchange(self)
                 return
             session = await self.responder.start(lease, selector, await self.receive())
             await self.send(session.response)
@@ -422,7 +561,10 @@ def protocol_factory(
     *,
     continue_pairing: Callable[[PairingChannel], Awaitable[None]] | None = None,
     continue_control: Callable[[PairingProtocol], Awaitable[None]] | None = None,
+    continue_stream: Callable[[PairingProtocol], Awaitable[None]] | None = None,
 ) -> type[PairingProtocol]:
+    """Bind the carrier. ``continue_stream`` serves private peers only."""
+
     class BoundPairingProtocol(PairingProtocol):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(
@@ -431,6 +573,7 @@ def protocol_factory(
                 limits=limits,
                 continue_pairing=continue_pairing,
                 continue_control=continue_control,
+                continue_stream=continue_stream,
                 **kwargs,
             )
 
