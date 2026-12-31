@@ -17,6 +17,7 @@ import time
 from collections.abc import (
     AsyncGenerator,
     Callable,
+    Collection,
     Generator,
     Iterable,
     Iterator,
@@ -2161,11 +2162,26 @@ def _native_account_summary_payload(
     }
 
 
+def _visible_accounts(
+    cfg: HydraConfig, plugin: str, visible: Collection[tuple[str, str]] | None
+) -> Mapping[Any, Any] | None:
+    """The accounts of one plugin. ``visible`` limits them for one caller."""
+    accounts = service_accounts_for(cfg, plugin)
+    if accounts is None or visible is None:
+        return accounts
+    return {
+        account: config
+        for account, config in accounts.items()
+        if (plugin, str(account)) in visible
+    } or None
+
+
 def _native_plugin_accounts_payload(
     cfg: HydraConfig,
     plugin: str,
+    visible: Collection[tuple[str, str]] | None = None,
 ) -> dict[str, object]:
-    accounts = service_accounts_for(cfg, plugin)
+    accounts = _visible_accounts(cfg, plugin, visible)
     if accounts is None:
         raise KeyError(f"unknown plugin or no accounts configured: {plugin}")
     return {
@@ -2186,9 +2202,14 @@ def _native_policy_payload(
     catalog: OperationCatalog,
     plugin: str,
     policy: str,
+    visible: Collection[tuple[str, str]] | None = None,
 ) -> dict[str, object]:
     policies = service_policies_for(cfg, plugin)
-    if policy not in policies:
+    accounts = _visible_accounts(cfg, plugin, visible) or {}
+    if policy not in policies or (
+        visible is not None
+        and policy not in {_account_policy_name(value) for value in accounts.values()}
+    ):
         raise KeyError(f"unknown policy: {plugin}/{policy}")
     return {
         "kind": "policy",
@@ -2203,8 +2224,9 @@ def _native_account_detail_payload(
     catalog: OperationCatalog,
     plugin: str,
     account: str,
+    visible: Collection[tuple[str, str]] | None = None,
 ) -> dict[str, object]:
-    accounts = service_accounts_for(cfg, plugin)
+    accounts = _visible_accounts(cfg, plugin, visible)
     if accounts is None or account not in accounts:
         raise KeyError(f"unknown account: {plugin}/{account}")
     account_config = accounts[account]
@@ -2360,6 +2382,8 @@ def _create_native_http_app(
             for account in (service_accounts_for(cfg, plugin) or {})
         }
 
+    configured = frozenset(enrollment_accounts())
+
     def enrollment_control(
         command: str, arguments: dict[str, object]
     ) -> dict[str, object]:
@@ -2455,23 +2479,25 @@ def _create_native_http_app(
     async def health(_request: Request) -> object:
         return _native_response({"status": "ok"})
 
-    async def info(_request: Request) -> object:
+    # Each lookup sees the catalog and the accounts that its caller may see. The
+    # public API passes the complete catalog and no limit.
+    Visible = Collection[tuple[str, str]] | None
+
+    def info(_request: Request, _catalog: OperationCatalog, _visible: Visible) -> Any:
         version_info = runtime_version_info(
             service_plugins,
             deployment_scope=deployment_scope,
         )
         server_info = cast(Mapping[str, object], version_info["server"])
-        return _native_response(
-            {
-                "name": "arbiter",
-                "version": server_info["version"],
-                "api_version": server_info["api_version"],
-                "deployment_scope": version_info["deployment_scope"],
-                "source": version_info["source"],
-            }
-        )
+        return {
+            "name": "arbiter",
+            "version": server_info["version"],
+            "api_version": server_info["api_version"],
+            "deployment_scope": version_info["deployment_scope"],
+            "source": version_info["source"],
+        }
 
-    async def plugins(_request: Request) -> object:
+    def plugins(_request: Request, catalog: OperationCatalog, _visible: Visible) -> Any:
         capabilities = cast(
             Sequence[Mapping[str, object]],
             catalog.describe_capabilities(
@@ -2479,103 +2505,141 @@ def _create_native_http_app(
                 account_preview_limit=0,
             )["capabilities"],
         )
-        return _native_response(
-            {
-                "plugins": [
-                    {
-                        "id": capability["id"],
-                        "summary": capability.get("description", ""),
-                    }
-                    for capability in capabilities
-                ]
-            }
+        return {
+            "plugins": [
+                {
+                    "id": capability["id"],
+                    "summary": capability.get("description", ""),
+                }
+                for capability in capabilities
+            ]
+        }
+
+    def plugin_details(
+        request: Request, catalog: OperationCatalog, _visible: Visible
+    ) -> Any:
+        return _native_plugin_payload(catalog, request.path_params["plugin_id"])
+
+    def plugin_accounts(
+        request: Request, _catalog: OperationCatalog, visible: Visible
+    ) -> Any:
+        return _native_plugin_accounts_payload(
+            cfg, request.path_params["plugin_id"], visible
         )
 
-    async def plugin_details(request: Request) -> object:
-        try:
-            return _native_response(
-                _native_plugin_payload(catalog, request.path_params["plugin_id"])
-            )
-        except Exception as exc:
-            return _native_exception_response(exc)
+    def account_details(
+        request: Request, catalog: OperationCatalog, visible: Visible
+    ) -> Any:
+        return _native_account_detail_payload(
+            cfg,
+            catalog,
+            request.path_params["plugin_id"],
+            request.path_params["account"],
+            visible,
+        )
 
-    async def plugin_accounts(request: Request) -> object:
-        try:
-            return _native_response(
-                _native_plugin_accounts_payload(cfg, request.path_params["plugin_id"])
-            )
-        except Exception as exc:
-            return _native_exception_response(exc)
+    def policy_details(
+        request: Request, catalog: OperationCatalog, visible: Visible
+    ) -> Any:
+        return _native_policy_payload(
+            cfg,
+            catalog,
+            request.path_params["plugin_id"],
+            request.path_params["policy"],
+            visible,
+        )
 
-    async def account_details(request: Request) -> object:
-        try:
-            return _native_response(
-                _native_account_detail_payload(
-                    cfg,
-                    catalog,
-                    request.path_params["plugin_id"],
-                    request.path_params["account"],
-                )
-            )
-        except Exception as exc:
-            return _native_exception_response(exc)
-
-    async def policy_details(request: Request) -> object:
-        try:
-            return _native_response(
-                _native_policy_payload(
-                    cfg,
-                    catalog,
-                    request.path_params["plugin_id"],
-                    request.path_params["policy"],
-                )
-            )
-        except Exception as exc:
-            return _native_exception_response(exc)
-
-    async def plugin_operations(request: Request) -> object:
+    def plugin_operations(
+        request: Request, catalog: OperationCatalog, _visible: Visible
+    ) -> Any:
         plugin = request.path_params["plugin_id"]
-        try:
-            payload = catalog.info(kind="ops", plugin=plugin)
-            operations = cast(Sequence[Mapping[str, object]], payload["operations"])
-            return _native_response(
+        payload = catalog.info(kind="ops", plugin=plugin)
+        operations = cast(Sequence[Mapping[str, object]], payload["operations"])
+        return {
+            "plugin": plugin,
+            "operations": [
                 {
-                    "plugin": plugin,
-                    "operations": [
-                        {
-                            "id": operation["id"],
-                            "summary": operation.get("description", ""),
-                            "when_to_use": operation.get("description", ""),
-                        }
-                        for operation in operations
-                    ],
+                    "id": operation["id"],
+                    "summary": operation.get("description", ""),
+                    "when_to_use": operation.get("description", ""),
                 }
-            )
-        except Exception as exc:
-            return _native_exception_response(exc)
+                for operation in operations
+            ],
+        }
 
-    async def operation_details(request: Request) -> object:
-        try:
-            return _native_response(
-                _operation_details_payload(
-                    catalog,
-                    request.path_params["operation_id"],
-                    max_artifact_bytes=artifact_store.max_artifact_bytes,
-                    max_artifact_storage_bytes=artifact_store.max_artifact_storage_bytes,
-                    max_artifact_count=artifact_store.max_artifact_count,
-                )
+    def operation_details(
+        request: Request, catalog: OperationCatalog, _visible: Visible
+    ) -> Any:
+        return _operation_details_payload(
+            catalog,
+            request.path_params["operation_id"],
+            max_artifact_bytes=artifact_store.max_artifact_bytes,
+            max_artifact_storage_bytes=artifact_store.max_artifact_storage_bytes,
+            max_artifact_count=artifact_store.max_artifact_count,
+        )
+
+    lookups = {
+        "/info": info,
+        "/plugins": plugins,
+        "/plugins/{plugin_id}": plugin_details,
+        "/plugins/{plugin_id}/accounts": plugin_accounts,
+        "/plugins/{plugin_id}/accounts/{account}": account_details,
+        "/plugins/{plugin_id}/policies/{policy}": policy_details,
+        "/plugins/{plugin_id}/operations": plugin_operations,
+        "/operations/{operation_id}": operation_details,
+    }
+
+    def public_lookup(lookup: Callable[..., Any]) -> Callable[..., Any]:
+        async def endpoint(request: Request) -> object:
+            try:
+                return _native_response(lookup(request, catalog, None))
+            except Exception as exc:
+                return _native_exception_response(exc)
+
+        return endpoint
+
+    def private_lookup(lookup: Callable[..., Any]) -> Callable[..., Any]:
+        async def endpoint(request: Request) -> object:
+            # A missing caller is an error here. It never means everything.
+            caller, work = (
+                request.scope["arbiter.caller"],
+                request.scope["arbiter.work"],
             )
-        except Exception as exc:
-            return _native_exception_response(exc)
+            operation = request.path_params.get("operation_id")
+            plugin = (
+                request.path_params.get("plugin_id")
+                if operation is None
+                else operation.partition(":")[0]
+            )
+
+            def answer(bridge: LoopBridge) -> object:
+                try:
+                    visible = bridge.call(caller.token.discover(configured, plugin))
+                    return _native_response(
+                        lookup(request, catalog.scoped(visible), visible)
+                    )
+                except Exception as exc:
+                    return private_failure(request, exc)
+
+            return await work.run(answer)
+
+        return endpoint
 
     async def invoke_operation(request: Request) -> object:
         return await run_operation(request, http_work)
 
     async def invoke_private_operation(request: Request) -> object:
         caller = request.scope["arbiter.caller"]
-        plugin, separator, _ = request.path_params["operation_id"].partition(":")
-        # Before the body: some grant for this plugin. After it: the exact account.
-        if not separator or not caller.may_use(plugin, enrollment_accounts()):
+        # Before the body: some account that has this operation. After it: the
+        # exact account, and the operation with what the caller has for it.
+        visible = caller.token.visible(configured)
+        try:
+            known = catalog.scoped(visible).has_operation(
+                request.path_params["operation_id"]
+            )
+        except Exception as exc:
+            return private_failure(request, exc)
+        if not known:
             return hidden(request)
         return await run_operation(request, request.scope["arbiter.work"], caller)
 
@@ -2584,6 +2648,14 @@ def _create_native_http_app(
         return _native_error_response(
             status_code=404, code="not_found", message="Not found."
         )
+
+    def private_failure(request: Request, exc: Exception) -> Any:
+        """An error text can name something, so only known errors have one."""
+        if isinstance(exc, (KeyError, ValueError)) and not isinstance(
+            exc, OperationError
+        ):
+            return hidden(request)
+        return _native_exception_response(exc)
 
     async def run_operation(
         request: Request, work: HTTPWork | AdmittedWork, caller: Caller | None = None
@@ -2625,19 +2697,20 @@ def _create_native_http_app(
             except Exception as exc:
                 return _native_exception_response(exc)
             try:
-                enter = None
+                view, enter = catalog, None
                 if caller is not None:
                     token = caller.token
                     plugin = operation_id_value.partition(":")[0]
-                    if not bridge.call(
-                        token.bind(plugin, args.get("account"), enrollment_accounts())
-                    ):
+                    view = catalog.scoped(
+                        bridge.call(token.bind(plugin, args.get("account"), configured))
+                    )
+                    if not view.has_operation(operation_id_value):
                         return hidden(request)
 
                     def enter() -> None:
                         bridge.call(token.enter())
 
-                result = catalog.invoke_operation(operation_id_value, args, enter=enter)
+                result = view.invoke_operation(operation_id_value, args, enter=enter)
                 return _native_response(
                     _operation_response_payload(result, artifact_store=artifact_store)
                 )
@@ -2733,37 +2806,9 @@ def _create_native_http_app(
                 register_enrollment,
                 methods=["POST"],
             ),
-            Route(f"{API_ROUTE_PREFIX}/info", info, methods=["GET"]),
-            Route(f"{API_ROUTE_PREFIX}/plugins", plugins, methods=["GET"]),
-            Route(
-                f"{API_ROUTE_PREFIX}/plugins/{{plugin_id}}",
-                plugin_details,
-                methods=["GET"],
-            ),
-            Route(
-                f"{API_ROUTE_PREFIX}/plugins/{{plugin_id}}/accounts",
-                plugin_accounts,
-                methods=["GET"],
-            ),
-            Route(
-                f"{API_ROUTE_PREFIX}/plugins/{{plugin_id}}/accounts/{{account}}",
-                account_details,
-                methods=["GET"],
-            ),
-            Route(
-                f"{API_ROUTE_PREFIX}/plugins/{{plugin_id}}/policies/{{policy}}",
-                policy_details,
-                methods=["GET"],
-            ),
-            Route(
-                f"{API_ROUTE_PREFIX}/plugins/{{plugin_id}}/operations",
-                plugin_operations,
-                methods=["GET"],
-            ),
-            Route(
-                f"{API_ROUTE_PREFIX}/operations/{{operation_id}}",
-                operation_details,
-                methods=["GET"],
+            *(
+                Route(API_ROUTE_PREFIX + path, public_lookup(lookup), methods=["GET"])
+                for path, lookup in lookups.items()
             ),
             Route(
                 f"{API_ROUTE_PREFIX}/operations/{{operation_id}}",
@@ -2782,15 +2827,18 @@ def _create_native_http_app(
             ),
         ],
     )
-    # What a verified client reaches. Private test peers use it only. Discovery
-    # joins it when it is limited to the accounts of the caller.
+    # What a verified client reaches. Private test peers use it only.
     private = Starlette(
         routes=[
+            *(
+                Route(API_ROUTE_PREFIX + path, private_lookup(lookup), methods=["GET"])
+                for path, lookup in lookups.items()
+            ),
             Route(
                 f"{API_ROUTE_PREFIX}/operations/{{operation_id}}",
                 invoke_private_operation,
                 methods=["POST"],
-            )
+            ),
         ],
         exception_handlers={404: hidden, 405: hidden},
     )
@@ -4965,6 +5013,10 @@ def _extract_global_config_args(args: Sequence[str]) -> list[str]:
     return [*extracted, *remaining]
 
 
+BOTH_GRANTS = (
+    "Email replies and drafts need the smtp account and the imap account of the "
+    "same name."
+)
 GRANT_NOTICE = (
     "Grants do not restrict the existing API yet. It does not check enrollments."
 )
@@ -5075,7 +5127,8 @@ def _build_parser() -> argparse.ArgumentParser:
     grant = enrollment_commands.add_parser(
         "grant",
         help="add or remove one account of an enrolled client",
-        description=f"Add or remove one account of an enrolled client. {GRANT_NOTICE}",
+        description="Add or remove one account of an enrolled client. "
+        f"{BOTH_GRANTS} {GRANT_NOTICE}",
     ).add_subparsers(dest="grant_command", required=True)
     for action, text in (
         ("add", "Give one enrolled client one more configured account."),
@@ -5086,7 +5139,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     ):
         command = grant.add_parser(
-            action, help=text, description=f"{text} {GRANT_NOTICE}"
+            action, help=text, description=f"{text} {BOTH_GRANTS} {GRANT_NOTICE}"
         )
         command.add_argument("--state-dir", type=Path, required=True)
         command.add_argument("--json", action="store_true")

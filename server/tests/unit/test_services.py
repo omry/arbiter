@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import Any, cast
 
 import pytest
 
@@ -251,12 +251,12 @@ def test_existing_validator_accepts_nested_dataclasses_and_rejects_unknown_field
             _validate_operation_arguments("example:nested", NestedInput, arguments)
 
 
-def test_call_for_a_caller_sees_only_its_plugin_after_the_last_check() -> None:
+def test_last_check_comes_directly_before_the_plugin() -> None:
     events: list[object] = []
 
     class Recording(ExamplePlugin):
         def invoke_operation(self, operation, arguments, context):  # type: ignore[no-untyped-def]
-            events.append(sorted(context.runtimes.keys()))
+            events.append("plugin")
             return super().invoke_operation(operation, arguments, context)
 
     catalog = OperationCatalog(
@@ -265,11 +265,10 @@ def test_call_for_a_caller_sees_only_its_plugin_after_the_last_check() -> None:
         max_account_preview_limit=8,
         max_operation_preview_limit=8,
     )
-    catalog.invoke_operation("example:run", {"name": "demo"})
     catalog.invoke_operation(
         "example:run", {"name": "demo"}, enter=lambda: events.append("enter")
     )
-    assert events == [["example", "imap"], "enter", ["example"]]
+    assert events == ["enter", "plugin"]
 
     def refuse() -> None:
         events.append("refused")
@@ -280,4 +279,102 @@ def test_call_for_a_caller_sees_only_its_plugin_after_the_last_check() -> None:
     # Wrong arguments fail before the permission is even asked for.
     with pytest.raises(ValueError):
         catalog.invoke_operation("example:run", {"wrong": 1}, enter=refuse)
-    assert events[3:] == ["refused"]
+    assert events[2:] == ["refused"]
+
+
+class NamedRuntime:
+    def __init__(self, *accounts: str) -> None:
+        self.accounts = accounts
+
+    def account_summaries(self) -> dict[str, object]:
+        return {name: {"description": f"about {name}"} for name in self.accounts}
+
+    def test_accounts(self) -> dict[str, object]:
+        return {name: {"status": "ok"} for name in self.accounts}
+
+
+class ContextPlugin(ExamplePlugin):
+    """It has one operation for every runtime that it can see."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.contexts: list[list[str]] = []
+
+    def describe_capability(self, context):  # type: ignore[no-untyped-def]
+        return CapabilityDescriptor(self.name, f"The {self.name} plugin.")
+
+    def describe_operations(self, context):  # type: ignore[no-untyped-def]
+        return tuple(
+            replace(super(ContextPlugin, self).describe_operations(context)[0], name=n)
+            for n in sorted(context.runtimes.keys())
+        )
+
+    def invoke_operation(self, operation, arguments, context):  # type: ignore[no-untyped-def]
+        self.contexts.append(sorted(context.runtimes.keys()))
+
+    def check_operation(self, operation, arguments, context):  # type: ignore[no-untyped-def]
+        return sorted(context.runtimes.keys())
+
+
+@pytest.mark.parametrize(
+    "grants,operations",
+    [
+        ([], {}),
+        ([("a", "one")], {"a": ["a"]}),
+        ([("a", "one"), ("b", "two")], {"a": ["a"], "b": ["b"]}),
+        ([("a", "one"), ("b", "one")], {"a": ["a", "b"], "b": ["a", "b"]}),
+        (
+            [("a", "one"), ("a", "two"), ("b", "two"), ("c", "other")],
+            {"a": ["a", "b"], "b": ["a", "b"], "c": ["c"]},
+        ),
+        # A grant for something that is not there adds nothing.
+        ([("a", "one"), ("gone", "one")], {"a": ["a"]}),
+    ],
+)
+def test_scoped_catalog_shows_only_what_the_grants_reach(grants, operations) -> None:
+    plugins = [ContextPlugin(name) for name in "abc"]
+    runtimes = {name: NamedRuntime("one", "two", "three") for name in "abc"}
+    catalog = OperationCatalog(
+        plugins,
+        ServicePluginContext(RuntimeRegistry(runtimes)),
+        max_account_preview_limit=2,
+        max_operation_preview_limit=8,
+    )
+    complete = catalog.describe_capabilities()
+    scoped = catalog.scoped(grants)
+    assert scoped.list_capabilities() == {"capabilities": sorted(operations)}
+    for plugin in plugins:
+        for other in "abcx":
+            reference = f"{plugin.name}:{other}"
+            reached = other in operations.get(plugin.name, ())
+            assert scoped.has_operation(reference) is reached
+            if reached:
+                scoped.invoke_operation(reference, {"name": "x"})
+                assert plugin.contexts.pop() == operations[plugin.name]
+                assert (
+                    scoped.check_operation(reference, {"name": "x"})
+                    == operations[plugin.name]
+                )
+            else:
+                with pytest.raises(ValueError, match="unknown"):
+                    scoped.invoke_operation(reference, {"name": "x"})
+                assert not plugin.contexts
+    for name in operations:
+        own = sorted(
+            account
+            for plugin_name, account in grants
+            if plugin_name == name and account != "other"
+        )
+        details = cast(dict[str, Any], scoped.info(kind="plugin", plugin=name))
+        assert details["account_count"] == len(own)
+        assert [item["name"] for item in details["accounts"]] == own
+        tests = cast(dict[str, Any], scoped.info(kind="test", plugin=name))
+        assert [item["account"] for item in tests["accounts"]] == own
+    for hidden in {"a", "b", "c"} - set(operations):
+        with pytest.raises(ValueError, match="unknown"):
+            scoped.info(kind="plugin", plugin=hidden)
+    # The complete catalog did not change, and its plugins still see everything.
+    assert catalog.describe_capabilities() == complete
+    catalog.invoke_operation("a:c", {"name": "x"})
+    assert plugins[0].contexts == [["a", "b", "c"]]
+    assert not catalog.has_operation("a") and catalog.has_operation("a:c")

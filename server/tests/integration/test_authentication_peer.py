@@ -198,16 +198,18 @@ def _server_answers(port, tls):
     with socket.create_connection(("127.0.0.1", port), timeout=5) as peer:
         client = WSConnection(ConnectionType.CLIENT)
         peer.sendall(client.send(events.Request(host="localhost", target=CONTROL_PATH)))
-        while data := peer.recv(65536):
-            client.receive_data(data)
-            for event in client.events():
-                if isinstance(event, events.BytesMessage):
-                    return True
-                assert isinstance(event, events.AcceptConnection)
-                with pytest.raises(SSL.WantReadError):
-                    tls.do_handshake()
-                hello = tls.bio_read(16384)
-                peer.sendall(client.send(events.BytesMessage(data=hello)))
+        # A refusal can also arrive as a reset connection.
+        with contextlib.suppress(ConnectionResetError):
+            while data := peer.recv(65536):
+                client.receive_data(data)
+                for event in client.events():
+                    if isinstance(event, events.BytesMessage):
+                        return True
+                    assert isinstance(event, events.AcceptConnection)
+                    with pytest.raises(SSL.WantReadError):
+                        tls.do_handshake()
+                    hello = tls.bio_read(16384)
+                    peer.sendall(client.send(events.BytesMessage(data=hello)))
         return False
 
 
@@ -389,11 +391,14 @@ def test_enrolled_client_uses_only_its_granted_account(
         grant = [*exact, "--grant", "echo/primary"]
         assert listed["grants"] == []
         client("hidden")
+        client("nothing-shown")
         assert operator("grant", "add", *grant)["result"] == "added"
+        client("shown")
         client("granted")
         client("hidden", "other")
         assert operator("grant", "remove", *grant)["result"] == "removed"
         client("hidden")
+        client("nothing-shown")
         operator("grant", "add", *grant)
         operator("deny", *exact)
         client("no-access")

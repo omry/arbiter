@@ -178,10 +178,10 @@ for private test peers only. The server decides in this order:
   its cutoff, and with exactly the certificate that it got at enrollment.
   Otherwise, and also when the server is busy, the connection closes without any
   reply.
-- If the client has no account for the requested plugin, it gets a plain "not
+- If no account of the client offers the requested operation, it gets a plain "not
   found" before its body is read. Everything else that it may not know about gets
-  the same reply: another account, a request without an account, and for now every
-  request that is not an operation.
+  the same reply: another account, a request without an account, and a path that
+  does not exist.
 - An account counts only while it is configured, also if its grant is stored.
 - Directly before the plugin runs, the server checks the account once more. If the
   account was removed or the client was denied, or if its connection has ended,
@@ -189,8 +189,28 @@ for private test peers only. The server decides in this order:
 - If that happens while the operation runs, the operation goes on, because it may
   already have had an effect. The client gets no result.
 
-Such a call sees only its own plugin. So for now a reply or draft that needs the
-IMAP account behind an SMTP account does not work over this connection.
+The client can also ask over this connection what is available. It uses the same
+paths as the existing API, but the replies contain only its own accounts, their
+plugins and policies, and the operations that it can use. Nothing says that there
+is more, neither a number nor an error. If an account that such a reply depends on
+is removed before the reply is sent, the client gets no reply.
+
+**Email replies and drafts need two grants**: the `smtp` account and the `imap`
+account of the same name, for example `smtp/personal` and `imap/personal`. They
+read the original message and write the draft in that mailbox. With the `smtp`
+account alone the server shows only the operations to preview and send a new
+email, and it refuses the others before it opens the mailbox. A call of a client
+that has both accounts depends on both: if either is removed while it runs, the
+client gets no result.
+
+There is one exception. If you configured a Sent copy for an SMTP account, the
+server saves it also for a client that has only the `smtp` account. The result
+says only whether the copy was saved, the account name, the folder and, if it
+failed, the reason and the type of error.
+
+Grants belong to the configured name. A new password or another server under the
+same name keeps them. Use a new name if existing clients must not get the new
+account.
 
 A private request also updates the last contact and moves the cutoff to 180 days
 after it, at most once an hour. This never revives a denied or inactive client,
