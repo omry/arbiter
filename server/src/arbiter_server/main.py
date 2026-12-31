@@ -4885,6 +4885,13 @@ def _extract_global_config_args(args: Sequence[str]) -> list[str]:
     return [*extracted, *remaining]
 
 
+DENIAL_NOTICE = (
+    "The denial is permanent. This agent identity cannot enroll again at this "
+    "server. The existing API does not check enrollments yet, so the denial does "
+    "not restrict that API."
+)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="arbiter-server",
@@ -4981,6 +4988,19 @@ def _build_parser() -> argparse.ArgumentParser:
                 metavar="PLUGIN/ACCOUNT",
                 help="grant this configured account; repeat for multiple accounts",
             )
+
+    deny = enrollment_commands.add_parser(
+        "deny",
+        help="permanently deny one enrolled client",
+        description=f"Permanently deny one enrolled client. {DENIAL_NOTICE}",
+    )
+    deny.add_argument("--state-dir", type=Path, required=True)
+    deny.add_argument("--json", action="store_true")
+    deny.add_argument(
+        "--enrollment-id",
+        required=True,
+        help="exact enrollment ID from enrollment list --enrolled",
+    )
 
     serve = subcommands.add_parser("serve", help="run the Arbiter HTTP server")
     _add_override_arguments(
@@ -5245,6 +5265,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     namespace = parser.parse_args(args)
+    if namespace.command == "enrollment" and namespace.enrollment_command == "deny":
+        from .live_authority import deny_cli
+
+        return deny_cli(
+            namespace.state_dir,
+            namespace.enrollment_id,
+            notice=DENIAL_NOTICE,
+            as_json=namespace.json,
+        )
     if namespace.command == "enrollment":
         from .enrollment_admin import enrollment_cli
 

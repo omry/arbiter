@@ -10,7 +10,7 @@ from functools import partial
 import math
 from pathlib import Path
 import re
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from wsproto import ConnectionType, WSConnection, events
 from wsproto.utilities import LocalProtocolError, RemoteProtocolError
@@ -18,6 +18,9 @@ from wsproto.utilities import LocalProtocolError, RemoteProtocolError
 from .limits import NativeTransportLimitsConfig
 from .native_stream import CarrierCredits, StreamCredits
 from .pairing import PairingLease, PairingResponder, PairingSession, ReplayedHandshake
+
+if TYPE_CHECKING:
+    from .live_authority import Token
 
 PAIRING_PATH = "/api/v1/enrollment/requests/"
 NATIVE_PREFIX = "/api/v1/native/"
@@ -143,6 +146,8 @@ class PairingProtocol(asyncio.Protocol):
         self.held, self.held_offset = b"", 0
         self.readable = asyncio.Event()
         self.message_bytes = 0
+        # Live permission to send. A denial revokes it; see ``Token``.
+        self.token: Token | None = None
         self.drain_turn: asyncio.Handle | None = None
         self.frame_limit = min(
             limits.max_noise_frame_bytes,
@@ -175,6 +180,8 @@ class PairingProtocol(asyncio.Protocol):
         self.abort()
         if self.lease is not None:
             self.lease.close()
+        if self.token is not None:
+            self.token.end()
         self.connections.discard(self)
 
     def eof_received(self) -> None:
@@ -437,6 +444,8 @@ class PairingProtocol(asyncio.Protocol):
             raise ValueError("Pairing carrier byte limit exceeded")
         if self.control:
             self.credits.check(self._control_outbound_bytes() + 2 * len(wire))
+        if self.token is not None:
+            self.token.check()
         self.sent += len(wire)
         self.transport.write(wire)
         del wire
@@ -591,6 +600,8 @@ class PairingProtocol(asyncio.Protocol):
                     self.stream is not None
                     and self.transport.get_extra_info("ssl_object") is not None
                 ):
+                    if lease.deadline == math.inf:
+                        raise ValueError("Stream ended without a deadline")
                     await self.closed_event.wait()
                 self.transport.close()
         except (Exception, asyncio.CancelledError):

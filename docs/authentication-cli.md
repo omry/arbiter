@@ -132,8 +132,30 @@ agent ID, the selector that the client printed, whether it is denied, the
 cutoff, the last contact, the end date of its access certificate and its
 accounts. It shows no key. Times are in UTC. Today nothing refreshes the last
 contact, so it is the time of the enrollment. The existing API does not use this
-state yet. Without `--enrolled` the command lists pending requests, as before.
+state yet. If the saved record of a client is damaged, its row says so and
+leaves out what cannot be read. Without `--enrolled` the command lists pending
+requests, as before.
 
-A read of this database in a running server waits at most one second for another
-command that is writing. It then says that the state is busy. Only startup and
+`arbiter-server enrollment deny --enrollment-id ID --state-dir DIR` denies one
+enrolled client, by the exact ID from that list. **This is permanent.** No
+command reverses it, and this agent identity cannot enroll again at that server.
+**It does not restrict the existing API yet**, because that API does not check
+enrollments. The server must be running. A repeated denial changes nothing and
+succeeds. An ID that does not exist is an error.
+
+A denied client can no longer fetch its enrollment result. If the server is
+sending that result at the moment of the denial, it stops, drops what it has not
+sent yet and closes the connection. Bytes that have already left the server
+cannot be recalled.
+
+A denial goes before other work. If something else is changing the database, or
+another local command is running, the denial waits for that and then runs next.
+Until then no other change or local command can start. This takes at most five
+seconds in total. If that is not enough, the command says that access was not
+changed. Only one denial can wait at a time.
+
+Only one change of this database runs at a time. Any other change that is not a
+denial fails at once and says that the state is busy. A read in a running server
+waits at most one second for a change that is being saved. It then says that the
+state is busy. Only startup and
 the commands for a stopped server recover an interrupted write.

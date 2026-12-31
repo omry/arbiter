@@ -69,8 +69,8 @@ def retrieve(root: Path, request: bytes, exporter: bytes, now: datetime) -> byte
     with _reader(path) as db:
         db.execute("BEGIN")
         row = db.execute(
-            "SELECT prepared, denied, inactive_after FROM enrollments "
-            "WHERE enrollment_id=?",
+            "SELECT prepared, denied, inactive_after, agent_id FROM enrollments "
+            "JOIN agent_enrollments USING (enrollment_id) WHERE enrollment_id=?",
             (enrollment,),
         ).fetchone()
         if row is None or row[1] != 0 or row[2] <= now.timestamp():
@@ -83,7 +83,7 @@ def retrieve(root: Path, request: bytes, exporter: bytes, now: datetime) -> byte
             "SELECT certificate_der FROM credentials WHERE role=?",
             (Role.SERVER_AUTHORITY.value,),
         ).fetchone()[0]
-        if ids[0] != server or ids[3] != enrollment or fields[0] != issuer:
+        if (*ids[::2], ids[3], fields[0]) != (server, row[3], enrollment, issuer):
             raise ValueError("Control unavailable")
         cert = verify_certificate(
             fields[4],
@@ -106,20 +106,29 @@ def retrieve(root: Path, request: bytes, exporter: bytes, now: datetime) -> byte
             ),
             ec.ECDSA(utils.Prehashed(hashes.SHA256())),
         )
-        # Read-only snapshot is the linearization point against live denial.
+        # Only a coordinator token makes this snapshot permission to send.
         return raw
 
 
 async def dispatch(channel: object, root: Path) -> None:
     from .control_tls import ControlTLS
+    from .live_authority import coordinator
 
     assert isinstance(channel, ControlTLS)
     request = await channel.receive()
     exporter = channel.exporter()
     carrier = channel.carrier
     assert carrier.lease is not None
-    result = await carrier.responder._run(
-        carrier.lease,
-        lambda: retrieve(root, request, exporter, datetime.now(timezone.utc)),
-    )
+    live = coordinator(root)
+
+    offset = len(REQUEST) + 36
+    enrollment = request[offset : offset + 36].decode("ascii")
+
+    def snapshot() -> tuple[int, bytes]:
+        epoch = live.epoch(enrollment)
+        return epoch, retrieve(root, request, exporter, datetime.now(timezone.utc))
+
+    epoch, result = await carrier.responder._run(carrier.lease, snapshot)
+    # Retrieval proved this exact ID. No await may come before admission.
+    live.admit(enrollment, epoch, carrier)
     await channel.send(result)

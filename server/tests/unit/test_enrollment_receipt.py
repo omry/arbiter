@@ -36,6 +36,8 @@ def synthetic_commit(root: Path, raw: bytes) -> Path:
             raw[offset + 54 : offset + 86].decode(),
             int(datetime.now(timezone.utc).timestamp()),
         )
+        ids, _ = r.result_fields(raw)
+        db.execute("INSERT INTO agent_enrollments VALUES (?, ?)", (ids[2], ids[3]))
         db.commit()
     return path
 
@@ -69,6 +71,8 @@ def request_for(raw, exporter, key):
         "denied",
         "inactive",
         "missing-table",
+        "missing-binding",
+        "other-binding",
         "stored-issuer",
     ],
 )
@@ -107,6 +111,10 @@ def test_exact_result_and_denial_precedence(
             db.execute(
                 "UPDATE enrollments SET inactive_after=?", (int(now.timestamp()),)
             )
+        if invalid == "missing-binding":
+            db.execute("DELETE FROM agent_enrollments")
+        if invalid == "other-binding":
+            db.execute("UPDATE agent_enrollments SET agent_id='other'")
         if invalid == "missing-table":
             db.execute("DROP TABLE enrollments")
         if invalid == "stored-issuer":
