@@ -33,11 +33,6 @@ const featuredPlugins = [
     body: 'Read and manage mailboxes through scoped operations.',
     to: '/docs/plugins/imap',
   },
-  {
-    name: 'WhatsApp (early)',
-    body: 'Exchange messages and media with your WhatsApp agent. Agents poll for new messages.',
-    to: '/docs/plugins/whatsapp',
-  },
 ];
 
 function HomepageHeader() {
