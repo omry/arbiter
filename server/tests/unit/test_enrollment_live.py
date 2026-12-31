@@ -3,10 +3,11 @@
 import asyncio
 import base64
 from contextlib import asynccontextmanager, closing, nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -26,13 +27,20 @@ import pytest
 from arbiter_server import authority as a, enrollment_receipt, generations as g
 from arbiter_server import live_authority as live, local_control, owner_issuers
 from arbiter_server import pairing_carrier
+from arbiter_server import native_http, services
+from arbiter_server.blocking import BlockingOperationPool
+from arbiter_server.credentials import AccessCandidate
 from arbiter_server.credentials import Identity, Role, SigningCredential
 from arbiter_server.credentials import create_issuer, issue_certificate
 from arbiter_server import enrollment_activation as live_activation
 from arbiter_server.enrollment_activation import activate
+from arbiter_server.errors import OperationError
+from arbiter_server.http_work import HTTPWork
+from arbiter_server.limits import NativeTransportLimitsConfig
 from arbiter_server.main import main
 from arbiter_server.pairing_identity import load_pairing_identity
 from arbiter_server.prepared import prepare
+from arbiter_server.services import OperationDescriptor
 from server.tests.unit.test_control_carrier import setup as control_carrier
 from server.tests.unit.test_control_tls import (
     _client_recv,
@@ -41,6 +49,11 @@ from server.tests.unit.test_control_tls import (
 )
 from server.tests.unit.test_enrollment_activation import mark_ready
 from server.tests.unit.test_enrollment_receipt import request_for
+from server.tests.unit.test_native_http_protocol import (
+    FakePlugin,
+    PrivateStream,
+    _client,
+)
 from server.tests.unit.test_owner_issuers import downgrade, setup
 from server.tests.unit.test_pairing_proofs import proof_setup
 from server.tests.unit.test_prepared import portable_approval, session_fixture
@@ -760,7 +773,7 @@ def test_one_deadline_covers_the_whole_denial(tmp_path, monkeypatch):
     clock = SimpleNamespace(monotonic=lambda: next(times))
     monkeypatch.setattr(live, "time", clock)
     with pytest.raises(a.AuthorityBusy, match="access was not changed"):
-        live._deny(root, enrollment, 5.0)
+        live._take_away(root, enrollment, None, 5.0)
     assert state(path, enrollment) == (0, 1)
 
 
@@ -785,7 +798,7 @@ def test_only_a_snapshot_without_a_denial_in_between_permits_output(
             owner.admit(other, epoch, unrelated)
             release = committing(path)
             denial = asyncio.create_task(deny(root, denied))
-            await until(lambda: owner.barrier == denied)
+            await until(lambda: owner.barrier == (denied, None))
             # The barrier already stops this client, before the commit.
             with pytest.raises(ValueError):
                 first.token.check()
@@ -1062,12 +1075,12 @@ def test_barrier_stops_the_write_itself(tmp_path):
             await carrier.send(b"before")
             sent = bytes(transport.output)
             assert sent
-            owner.barrier = "one"
+            owner.barrier = ("one", None)
             for event in (
                 pairing_carrier.events.BytesMessage(data=b"after"),
                 pairing_carrier.events.CloseConnection(code=1000),
             ):
-                with pytest.raises(ValueError, match="no longer permitted"):
+                with pytest.raises(ValueError, match="being changed"):
                     carrier._write(event)
             assert bytes(transport.output) == sent
         finally:
@@ -1076,3 +1089,754 @@ def test_barrier_stops_the_write_itself(tmp_path):
             await asyncio.sleep(0)
 
     asyncio.run(run())
+
+
+@dataclass
+class SendInput:
+    account: str
+    text: str
+
+
+class SendPlugin(FakePlugin):
+    """One operation with the account argument that real plugins use."""
+
+    def __init__(self):
+        self.calls: list[dict[str, Any]] = []
+        self.runtimes: list[set[str]] = []
+        self.entered, self.finish = threading.Event(), threading.Event()
+        self.finish.set()
+
+    def describe_operations(self, context):
+        return (OperationDescriptor("send", "Send text.", SendInput),)
+
+    def invoke_operation(self, operation, arguments, context):
+        self.calls.append(dict(arguments))
+        self.runtimes.append(set(context.runtimes.keys()))
+        self.entered.set()
+        assert self.finish.wait(10)
+        return {"sent": arguments["text"]}
+
+
+class LiveStream(PrivateStream):
+    """A verified stream in memory that keeps the rules of a real carrier."""
+
+    def __init__(self, *parts, wait=None):
+        super().__init__(*parts)
+        self.wait, self.token, self.aborted = wait, cast(Any, None), False
+        self.task: asyncio.Task[None] | None = None
+
+    def abort(self):
+        self.aborted = True
+        assert self.task is not None
+        self.task.cancel()
+
+    async def read(self):
+        if len(self.parts) == 1 and self.wait is not None:
+            await self.wait.wait()
+        return await super().read()
+
+    async def write(self, data):
+        if self.token is not None:
+            try:
+                self.token.check()
+            except ValueError:
+                self.abort()  # As the real stream does.
+                raise
+        await super().write(data)
+
+    async def finished(self):
+        assert self.task is not None
+        await asyncio.wait({self.task})
+        if not self.task.cancelled():
+            self.task.exception()  # Seen: the tests look at the effects.
+
+    @property
+    def status(self):
+        return int(self.sent.split(b" ", 2)[1]) if self.sent else None
+
+    @property
+    def reply(self):
+        return bytes(self.sent.partition(b"\r\n\r\n")[2])
+
+
+SEND = "/api/v1/operations/echo:send"
+
+
+def private_post(path=SEND, **arguments):
+    body = json.dumps({"args": arguments}).encode()
+    head = f"POST {path} HTTP/1.1\r\nHost: a\r\nContent-Length: {len(body)}\r\n\r\n"
+    return head.encode(), body
+
+
+class PrivateServer:
+    """The real application and coordinator behind streams in memory."""
+
+    def __init__(self, tmp_path, monkeypatch, *, workers=4, plugin=None):
+        root = tmp_path / "server" / "authority"
+        a.initialize_authority(root, recovery_file=tmp_path / "operator.json")
+        self.root = a._root(root, create=False)
+        self.path = g._database(self.root, active_generation(self.root))
+        self.plugin = plugin or SendPlugin()
+        self.app = cast(Any, _client(tmp_path, plugin=self.plugin)._app)
+        self.owner = live.coordinator(self.root)
+        self.work = HTTPWork(BlockingOperationPool(workers))
+        self.serve = native_http.private_requests(
+            self.root,
+            self.app.state.private_application,
+            self.work,
+            NativeTransportLimitsConfig(),
+            max_body=1 << 20,
+        )
+
+        async def accept(stream, _root):
+            return stream
+
+        monkeypatch.setattr(native_http.NativeTLS, "accept", accept)
+
+    def client(self, *grants):
+        raw, *_ = enroll(self.root, grants)
+        ids, fields = enrollment_receipt.result_fields(raw)
+        digest = hashlib.sha256(fields[4]).hexdigest()
+        return AccessCandidate(ids[0], ids[2], ids[3], digest)
+
+    def start(self, candidate, *parts, wait=None):
+        stream = LiveStream(*parts, wait=wait)
+        cast(Any, stream).candidate = candidate
+
+        async def run():
+            try:
+                await self.serve(cast(Any, stream))
+            finally:
+                if stream.token is not None:
+                    stream.token.end()
+
+        stream.task = asyncio.create_task(run())
+        return stream
+
+    async def request(self, candidate, *parts):
+        stream = self.start(candidate, *(parts or private_post(**OWN)))
+        await stream.finished()
+        return stream
+
+    @asynccontextmanager
+    async def running(self):
+        async with self.app.router.lifespan_context(self.app):
+            try:
+                yield self
+            finally:
+                self.plugin.finish.set()
+                self.work.close()
+                await until(lambda: not self.work._pool._pending)
+
+    def contact(self, candidate):
+        ((*row,),) = query(
+            self.path,
+            "SELECT last_contact, inactive_after, live_revision FROM enrollments "
+            "WHERE enrollment_id=?",
+            candidate.enrollment_id,
+        )
+        return tuple(row)
+
+    def age(self, candidate, seconds):
+        query(
+            self.path,
+            "UPDATE enrollments SET last_contact=last_contact-?, "
+            "inactive_after=inactive_after-? WHERE enrollment_id=?",
+            seconds,
+            seconds,
+            candidate.enrollment_id,
+        )
+
+
+OWN = {"account": "primary", "text": "hello"}
+PRIMARY = ("echo", "primary")
+
+
+async def change_grant(server, action, candidate, grant="echo/primary"):
+    return await asyncio.to_thread(
+        local_control.enrollment_request,
+        server.root,
+        f"grant-{action}",
+        {"enrollment_id": candidate.enrollment_id, "grant": grant},
+    )
+
+
+def outcomes(caplog):
+    return [
+        record.getMessage().rsplit(": ", 1)[1]
+        for record in caplog.records
+        if record.getMessage().startswith("native request")
+    ]
+
+
+REFUSALS = {
+    "denied": "UPDATE enrollments SET denied=1",
+    "cutoff": "UPDATE enrollments SET inactive_after=1",
+    "other-key": f"UPDATE enrollments SET access_sha256='{'0' * 64}'",
+    "other-server": "UPDATE enrollments SET server_id='other'",
+    "other-agent": "UPDATE agent_enrollments SET agent_id='other'",
+    "no-binding": "DELETE FROM agent_enrollments",
+}
+
+
+@pytest.mark.parametrize("full", [False, True], ids=["free-worker", "full-pool"])
+@pytest.mark.parametrize("state_of", ["live", *REFUSALS])
+def test_only_a_live_enrollment_gets_any_reply(
+    tmp_path, monkeypatch, caplog, state_of, full
+):
+    caplog.set_level(logging.INFO)
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch).running() as server:
+            client = server.client(PRIMARY)
+            if state_of != "live":
+                query(server.path, REFUSALS[state_of])
+            before = server.path.read_bytes()
+            slots = server.work._pool._slots
+            while full and slots.acquire(blocking=False):
+                pass
+            stream = await server.request(client)
+            if state_of == "live" and not full:
+                assert stream.status == 200 and b"hello" in stream.reply
+                assert server.plugin.calls == [OWN]
+                assert server.plugin.runtimes == [{"echo"}]
+            else:
+                # Not even a reply that says why.
+                assert not stream.sent and not server.plugin.calls
+            assert server.path.read_bytes() == before
+            assert server.owner.tokens == set()
+
+    asyncio.run(run())
+    expected = "busy" if full else "status 200" if state_of == "live" else ""
+    assert outcomes(caplog) == [expected or "not permitted"]
+
+
+def test_hidden_accounts_and_routes_have_one_reply(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch).running() as server:
+            client, bare = server.client(PRIMARY), server.client()
+            replies = set()
+            wrong: list[dict[str, Any]] = [
+                {"account": "other", "text": "x"},
+                {"account": "", "text": "x"},
+                {"account": ["primary"], "text": "x"},
+                {"text": "x"},
+                {"account": "other", "wrong": 1},
+            ]
+            for arguments in wrong:
+                stream = await server.request(client, *private_post(**arguments))
+                assert stream.status == 404
+                replies.add(stream.reply)
+            # Without a grant for the plugin the body is not even read.
+            for candidate, path in (
+                (bare, SEND),
+                (client, "/api/v1/operations/imap:search"),
+                (client, "/api/v1/operations/echo"),
+                (client, "/api/v1/operations/echo:send/"),
+                (client, "/api/v1/enrollment/requests"),
+                (client, "/api/v1/native/control"),
+            ):
+                stream = await server.request(candidate, *private_post(path, **OWN))
+                assert stream.status == 404 and len(stream.parts) == 1, path
+                replies.add(stream.reply)
+            for path in ("/api/v1/plugins", "/api/v1/info", "/health", SEND):
+                stream = await server.request(
+                    client, f"GET {path} HTTP/1.1\r\nHost: a\r\n\r\n".encode()
+                )
+                assert stream.status == 404
+                replies.add(stream.reply)
+            assert len(replies) == 1 and not server.plugin.calls
+            # An own account still gets the usual validation.
+            stream = await server.request(client, *private_post(account="primary"))
+            assert stream.status == 422 and b"text" in stream.reply
+
+    asyncio.run(run())
+    assert set(outcomes(caplog)) == {"status 404", "status 422"}
+
+
+@pytest.mark.parametrize("change", ["grant", "deny", "other-grant", "failed"])
+@pytest.mark.parametrize("moment", ["body", "entry", "plugin"])
+def test_taking_access_away_stops_a_request_at_every_point(
+    tmp_path, monkeypatch, caplog, moment, change
+):
+    caplog.set_level(logging.INFO)
+    validated = threading.Event()
+    original = services._validate_operation_arguments
+
+    def validate(*args):
+        assert validated.wait(10)
+        return original(*args)
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch).running() as server:
+            client = server.client(PRIMARY)
+            other = server.client(PRIMARY)
+            query(
+                server.path,
+                "INSERT INTO enrollment_grants VALUES (?, 'echo', 'second')",
+                client.enrollment_id,
+            )
+            body = asyncio.Event()
+            if moment != "body":
+                body.set()
+            if moment == "entry":
+                monkeypatch.setattr(services, "_validate_operation_arguments", validate)
+            else:
+                validated.set()
+            if moment == "plugin":
+                server.plugin.finish.clear()
+            stream = server.start(client, *private_post(**OWN), wait=body)
+            bystander = server.start(other, *private_post(**OWN), wait=body)
+            if moment == "body":
+                await until(lambda: len(server.owner.tokens) == 2)
+            elif moment == "entry":
+                await until(
+                    lambda: [len(t.grants) for t in server.owner.tokens] == [1, 1]
+                )
+            else:
+                await until(lambda: len(server.plugin.calls) == 2)
+            if change == "deny":
+                await deny(server.root, client.enrollment_id)
+            elif change == "failed":
+                monkeypatch.setattr(local_control, "DENIAL_SECONDS", 0.0)
+                with pytest.raises(a.AuthorityError, match="not changed"):
+                    await change_grant(server, "remove", client)
+            else:
+                grant = "echo/primary" if change == "grant" else "echo/second"
+                result = await change_grant(server, "remove", client, grant)
+                assert result["result"] == "removed" and result["changed"] is True
+            body.set()
+            validated.set()
+            if moment == "plugin" and change in {"grant", "deny"}:
+                # The call runs on and keeps its worker. Its output is lost.
+                await stream.finished()
+                assert stream.aborted and stream.holds == 1
+            server.plugin.finish.set()
+            await stream.finished()
+            await bystander.finished()
+            await until(lambda: not stream.holds)
+            assert bystander.status == 200
+            calls = len(server.plugin.calls)
+            if change in {"other-grant", "failed"}:
+                assert stream.status == 200 and calls == 2 and not stream.aborted
+            elif moment == "body" and change == "grant":
+                # No account was chosen yet, so this is an unknown account.
+                assert stream.status == 404 and calls == 1
+            else:
+                assert stream.aborted and not stream.sent
+                assert calls == (2 if moment == "plugin" else 1)
+            assert server.owner.tokens == set()
+
+    asyncio.run(run())
+    refused = change in {"grant", "deny"}
+    if refused and not (moment == "body" and change == "grant"):
+        assert sorted(outcomes(caplog)) == ["access removed", "status 200"]
+
+
+@pytest.mark.parametrize("change", ["grant", "deny"])
+def test_connection_that_ends_before_the_change_never_reaches_the_plugin(
+    tmp_path, monkeypatch, change
+):
+    """The change no longer finds its token, and its barrier is already gone."""
+    bound, go_on = threading.Event(), threading.Event()
+    original = services._validate_operation_arguments
+
+    def validate(*args):
+        bound.set()
+        assert go_on.wait(10)
+        return original(*args)
+
+    monkeypatch.setattr(services, "_validate_operation_arguments", validate)
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch).running() as server:
+            client = server.client(PRIMARY)
+            stream = server.start(client, *private_post(**OWN))
+            assert await asyncio.to_thread(bound.wait, 10)
+            stream.token.end()
+            if change == "deny":
+                await deny(server.root, client.enrollment_id)
+            else:
+                await change_grant(server, "remove", client)
+            assert server.owner.barrier is None and not stream.aborted
+            go_on.set()
+            await stream.finished()
+            assert not server.plugin.calls and not stream.sent
+
+    asyncio.run(run())
+
+
+def test_request_that_meets_a_barrier_ends_as_busy(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch).running() as server:
+            client = server.client(PRIMARY)
+            server.plugin.finish.clear()
+            stream = server.start(client, *private_post(**OWN))
+            assert await asyncio.to_thread(server.plugin.entered.wait, 10)
+            server.owner.barrier = (client.enrollment_id, PRIMARY)
+            server.plugin.finish.set()
+            await stream.finished()
+            assert not stream.sent and stream.aborted
+            server.owner.barrier = None  # The change was rolled back.
+            assert (await server.request(client)).status == 200
+
+    asyncio.run(run())
+    assert outcomes(caplog) == ["busy", "status 200"]
+
+
+def test_barrier_of_a_grant_refuses_the_call_as_busy():
+    async def run():
+        owner, carrier = live.Coordinator(), fake_carrier()
+        grants = [PRIMARY, ("echo", "second"), ("imap", "primary")]
+        token = owner.admit("one", owner.epoch("one"), carrier, grants)
+        # An account that is not configured is no account, also with a grant.
+        assert not await token.bind("echo", "primary", [])
+        assert not token.grants
+        assert await token.bind("echo", "primary", grants)
+        assert await token.bind("imap", "primary", grants)
+        for barrier in (("two", None), ("one", ("echo", "second"))):
+            owner.barrier = barrier
+            token.check()
+            await token.enter()
+        for barrier in (("one", None), ("one", PRIMARY), ("one", ("imap", "primary"))):
+            owner.barrier = barrier
+            with pytest.raises(ValueError):
+                token.check()
+            with pytest.raises(OperationError) as refused:
+                await token.enter()
+            assert refused.value.transient == "yes"
+        # A rollback gives everything back.
+        owner.barrier = None
+        token.check()
+        # A token depends on every grant that it uses.
+        token.lose(("echo", "second"))
+        assert not carrier.closed and not await token.bind("echo", "second", grants)
+        token.lose(("imap", "primary"))
+        assert carrier.closed and token.revoked
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reason", ["database", "epoch"])
+def test_busy_or_stale_admission_closes_without_a_reply(
+    tmp_path, monkeypatch, caplog, committing, reason
+):
+    caplog.set_level(logging.INFO)
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch).running() as server:
+            client, release = server.client(PRIMARY), threading.Event()
+            if reason == "database":
+                monkeypatch.setattr(a, "READ_TIMEOUT", 0.05)
+                release = committing(server.path)
+            else:
+                original = native_http.read_permission
+
+                def stale(root, owner, candidate):
+                    permission = original(root, owner, candidate)
+                    owner._epochs[candidate.enrollment_id] = 1
+                    return permission
+
+                monkeypatch.setattr(native_http, "read_permission", stale)
+            stream = await server.request(client)
+            assert not stream.sent and not server.plugin.calls
+            release.set()
+
+    asyncio.run(run())
+    assert outcomes(caplog) == ["busy"]
+
+
+def test_contact_is_stored_once_an_hour_by_every_kind_of_request(tmp_path, monkeypatch):
+    attempts = []
+    original = live.refresh_contact
+
+    def refresh(*args):
+        attempts.append(args)
+        return original(*args)
+
+    monkeypatch.setattr(native_http, "refresh_contact", refresh)
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch).running() as server:
+            client, bare = server.client(PRIMARY), server.client()
+            discovery = b"GET /api/v1/plugins HTTP/1.1\r\nHost: a\r\n\r\n"
+            for candidate, parts, status in (
+                (client, private_post(**OWN), 200),
+                (client, (discovery,), 404),
+                (bare, private_post(**OWN), 404),
+            ):
+                server.age(candidate, 3500)
+                recent = server.contact(candidate)
+                attempts.clear()
+                assert (await server.request(candidate, *parts)).status == status
+                assert not attempts  # It does not even ask for the writer.
+                assert server.contact(candidate) == recent
+                server.age(candidate, 200)
+                epoch = server.owner.epoch(candidate.enrollment_id)
+                before = int(time.time())
+                streams = [server.start(candidate, *parts) for _ in range(4)]
+                for stream in streams:
+                    await stream.finished()
+                assert [s.status for s in streams] == [status] * 4
+                contact, cutoff, revision = server.contact(candidate)
+                assert before <= contact <= time.time() and revision == 1
+                assert cutoff == contact + live.INACTIVITY
+                assert server.owner.epoch(candidate.enrollment_id) == epoch
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("later", ["free", "busy", "newer", "denied", "cancelled"])
+def test_contact_is_tried_once_more_after_the_request(tmp_path, monkeypatch, later):
+    attempts = []
+    original = live.refresh_contact
+
+    def refresh(*args):
+        attempts.append((args[3], original(*args)))
+        return attempts[-1][1]
+
+    monkeypatch.setattr(native_http, "refresh_contact", refresh)
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch).running() as server:
+            client = server.client(PRIMARY)
+            server.age(client, 7200)
+            old = server.contact(client)
+            server.plugin.finish.clear()
+            with server.owner.writer():
+                stream = server.start(client, *private_post(**OWN))
+                assert await asyncio.to_thread(server.plugin.entered.wait, 10)
+                ((contact, stored),) = attempts
+                assert stored is False and server.contact(client) == old
+                if later == "busy":
+                    server.plugin.finish.set()
+                    await stream.finished()
+            if later == "newer":
+                query(
+                    server.path,
+                    "UPDATE enrollments SET last_contact=?, inactive_after=?",
+                    contact + 5,
+                    contact + 5 + live.INACTIVITY,
+                )
+            if later == "denied":
+                query(server.path, "UPDATE enrollments SET denied=1")
+            if later == "cancelled":
+                assert stream.task is not None
+                stream.task.cancel()
+                await stream.finished()
+            changed = server.contact(client)
+            server.plugin.finish.set()
+            await stream.finished()
+            await until(lambda: not stream.holds)
+            assert stream.status == (None if later == "cancelled" else 200)
+            # Both attempts have the time of the live check.
+            assert attempts == [(contact, False), (contact, later != "busy")]
+            if later in {"free", "cancelled"}:
+                changed = (contact, contact + live.INACTIVITY, 1)
+            assert server.contact(client) == changed
+
+    asyncio.run(run())
+
+
+def test_contact_never_renews_an_ended_enrollment(tmp_path):
+    root, _, path = setup(tmp_path)
+    enrollment = ids_of(enroll(root)[0])[3]
+    owner, now = live.coordinator(root), int(time.time())
+    query(path, "UPDATE enrollments SET last_contact=1, inactive_after=?", now - 1)
+    before = path.read_bytes()
+    assert live.refresh_contact(root, owner, enrollment, now) is True
+    assert path.read_bytes() == before
+
+
+def test_grant_commands(tmp_path, monkeypatch, capsys):
+    def command(server, action, enrollment, grant="echo/primary"):
+        code = main(
+            ["enrollment", "grant", action, "--json", "--state-dir", str(server.root)]
+            + ["--enrollment-id", enrollment, "--grant", grant]
+        )
+        output = capsys.readouterr()
+        return (json.loads(output.out) if code == 0 else output.err), code
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch).running() as server:
+            client = server.client()
+            enrollment = client.enrollment_id
+
+            async def step(*args):
+                return (await asyncio.to_thread(command, server, *args))[0]
+
+            def stored():
+                return query(
+                    server.path, "SELECT plugin, account FROM enrollment_grants"
+                )
+
+            for changed, text in ((True, "added"), (False, "already granted")):
+                reply = await step("add", enrollment)
+                assert (reply["changed"], reply["result"]) == (changed, text)
+                assert "do not restrict the existing API" in reply["notice"]
+                assert server.contact(client)[2] == 2 and stored() == [PRIMARY]
+            assert (await server.request(client)).status == 200
+            for changed, text in ((True, "removed"), (False, "no such grant found")):
+                reply = await step("remove", enrollment)
+                assert (reply["changed"], reply["result"]) == (changed, text)
+                assert server.contact(client)[2] == 3 and stored() == []
+            assert (await server.request(client)).status == 404
+            # This account was granted once and then left the configuration.
+            query(
+                server.path,
+                "INSERT INTO enrollment_grants VALUES (?, 'echo', 'gone')",
+                enrollment,
+            )
+            assert "not configured" in await step("add", enrollment, "echo/gone")
+            assert stored() == [("echo", "gone")]
+            (row,) = cast(Any, live.list_enrolled(server.root, {})["enrollments"])
+            assert row["grants"] == ["echo/gone"]
+            calls = len(server.plugin.calls)
+            gone = private_post(account="gone", text="x")
+            for parts in (gone, private_post(**OWN)):
+                stream = await server.request(client, *parts)
+                # No usable account for this plugin, so no body either.
+                assert stream.status == 404 and len(stream.parts) == 1
+            assert len(server.plugin.calls) == calls
+            assert (await step("remove", enrollment, "echo/gone"))["changed"] is True
+            assert stored() == []
+            for action in ("add", "remove"):
+                unknown = await step(action, str(uuid4()))
+                assert "no client has this enrollment ID" in unknown
+                for wrong in ("echo", "echo/a/b"):
+                    assert "PLUGIN/ACCOUNT" in await step(action, enrollment, wrong)
+            # A grant is one more writer. It never works beside another.
+            with server.owner.writer():
+                assert "busy" in await step("add", enrollment)
+            assert stored() == []
+            await deny(server.root, enrollment)
+            await step("add", enrollment)
+            assert not (await server.request(client)).sent
+
+    asyncio.run(run())
+    for actions in ([], ["add"], ["remove"]):
+        with pytest.raises(SystemExit):
+            main(["enrollment", "grant", *actions, "--help"])
+        assert "do not restrict the existing API" in " ".join(
+            capsys.readouterr().out.split()
+        )
+
+
+def test_removal_and_denial_commit_against_continuous_requests(tmp_path, monkeypatch):
+    # Every request stores its contact, so the writer is busy all the time.
+    monkeypatch.setattr(live, "CONTACT_INTERVAL", -1)
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch, workers=32).running() as server:
+            client, other = server.client(PRIMARY), server.client(PRIMARY)
+            phase = "granted"
+            seen: set[tuple[str, Any]] = set()
+
+            async def repeat(candidate):
+                while phase != "stop":
+                    before = phase
+                    stream = await server.request(candidate)
+                    if candidate is other:
+                        assert stream.status == 200
+                    elif before == phase:
+                        seen.add((phase, stream.status))
+
+            tasks = [asyncio.create_task(repeat(client)) for _ in range(4)]
+            tasks += [asyncio.create_task(repeat(other)) for _ in range(2)]
+            await until(lambda: ("granted", 200) in seen)
+            # During a change, a request may already get no reply.
+            phase = "changing"
+            assert (await change_grant(server, "remove", client))["changed"] is True
+            phase = "removed"
+            await until(lambda: any(p == "removed" for p, _ in seen))
+            phase = "changing"
+            await deny(server.root, client.enrollment_id)
+            phase = "denied"
+            await until(lambda: any(p == "denied" for p, _ in seen))
+            await asyncio.sleep(0.1)
+            phase = "stop"
+            await asyncio.gather(*tasks)
+            assert {status for p, status in seen if p == "removed"} == {404}
+            assert {status for p, status in seen if p == "denied"} == {None}
+
+    asyncio.run(run())
+
+
+def test_removal_makes_only_older_snapshots_of_its_client_stale(tmp_path, monkeypatch):
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch).running() as server:
+            client, other = server.client(PRIMARY), server.client(PRIMARY)
+            read = live.read_permission
+            old = [read(server.root, server.owner, c) for c in (client, other)]
+            # Nothing changes, so nothing gets stale.
+            await change_grant(server, "remove", client, "echo/unknown")
+            await change_grant(server, "add", client)
+            carrier = fake_carrier()
+            server.owner.admit(client.enrollment_id, old[0].epoch, carrier).end()
+            await change_grant(server, "remove", client)
+            with pytest.raises(a.AuthorityBusy):
+                server.owner.admit(client.enrollment_id, old[0].epoch, carrier)
+            server.owner.admit(other.enrollment_id, old[1].epoch, carrier).end()
+            new = read(server.root, server.owner, client)
+            assert new.grants == frozenset() and old[0].grants == {PRIMARY}
+            server.owner.admit(client.enrollment_id, new.epoch, carrier).end()
+
+    asyncio.run(run())
+
+
+def test_removal_shares_the_waiting_place_with_denial(tmp_path, monkeypatch):
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch).running() as server:
+            client = server.client(PRIMARY)
+            with server.owner.writer():
+                removal = asyncio.create_task(change_grant(server, "remove", client))
+                await until(lambda: server.owner.denial_waits)
+                with pytest.raises(a.AuthorityError, match="waiting"):
+                    await deny(server.root, client.enrollment_id)
+                with pytest.raises(a.AuthorityError, match="busy"):
+                    await change_grant(server, "add", client)
+            assert (await removal)["result"] == "removed"
+
+    asyncio.run(run())
+
+
+def test_native_log_line_has_only_the_enrollment_and_the_outcome(
+    tmp_path, monkeypatch, caplog
+):
+    caplog.set_level(logging.DEBUG)
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch).running() as server:
+            client = server.client(PRIMARY)
+            for account in ("primary", "hidden-account"):
+                await server.request(
+                    client, *private_post(account=account, text="private-text")
+                )
+            await deny(server.root, client.enrollment_id)
+            await server.request(client)
+            return client
+
+    client = asyncio.run(run())
+    lines = [r.getMessage() for r in caplog.records if r.name.endswith("native_http")]
+    assert lines == [
+        f"native request: enrollment {client.enrollment_id}: {outcome}"
+        for outcome in ("status 200", "status 404", "not permitted")
+    ]
+    for private in ("private-text", "hidden-account", client.certificate_sha256):
+        assert private not in caplog.text
+
+
+def test_a_read_during_a_rollback_is_busy():
+    for code, expected in (
+        (sqlite3.SQLITE_BUSY_TIMEOUT, a.AuthorityBusy),
+        (sqlite3.SQLITE_READONLY_ROLLBACK, a.AuthorityBusy),
+        (sqlite3.SQLITE_READONLY, sqlite3.OperationalError),
+    ):
+        error = sqlite3.OperationalError("synthetic")
+        error.sqlite_errorcode = code
+        with pytest.raises(expected), live._reporting_busy("busy"):
+            raise error

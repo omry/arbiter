@@ -84,6 +84,8 @@ class AdmittedWork:
         )
         self._started = asyncio.Event()
         self._ended = False
+        # The worker runs this itself, last, also when the request was cancelled.
+        self.at_end: Callable[[], object] | None = None
 
     async def run(self, operation: Callable[[LoopBridge], Result]) -> Result:
         """Like ``HTTPWork.run``, but never refused for want of a worker."""
@@ -111,6 +113,8 @@ class AdmittedWork:
         bridge.call(start())
         while (step := self._steps.get()) is not None:
             step(bridge)
+        if self.at_end is not None:
+            self.at_end()
 
     def _end(self) -> None:
         self._ended = True

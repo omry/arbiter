@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Container, Iterable, Iterator
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
+import logging
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
@@ -16,17 +19,27 @@ from weakref import WeakValueDictionary
 
 from . import authority as a
 from .cli_errors import print_cli_error
-from .credentials import Role, parse_certificate, verify_access_certificate
+from .credentials import (
+    AccessCandidate,
+    Role,
+    parse_certificate,
+    verify_access_certificate,
+)
 from .enrollment_receipt import MAX_RESULT, result_fields
 from .generations import ACTIVE, _control, _database
+from .errors import OperationError, log_unexpected
 from .prepared import PREPARED_TAG
 
 if TYPE_CHECKING:
     from .pairing_carrier import PairingProtocol
 
+_UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 INACTIVITY = 180 * 86400
 PAGE_ROWS = 32
-# The complete time of a denial: its wait for running work and its commit.
+# Stored contact times of one enrollment are more than this far apart.
+CONTACT_INTERVAL = 3600
+# The complete time of a denial or a grant removal: its wait for running work and
+# its commit.
 DENIAL_SECONDS = 5.0
 _PREVIOUS = [
     "enrollment_id",
@@ -271,32 +284,102 @@ def _reporting_busy(message: str) -> Iterator[None]:
     try:
         yield
     except sqlite3.OperationalError as exc:
-        if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY:
+        code = getattr(exc, "sqlite_errorcode", 0)
+        # The second one meets a reader while another connection rolls back.
+        if (
+            code & 0xFF == sqlite3.SQLITE_BUSY
+            or code == sqlite3.SQLITE_READONLY_ROLLBACK
+        ):
             raise a.AuthorityBusy(message) from exc
         raise
 
 
+Grant = tuple[str, str]
+
+
 class Token:
-    """Permission to send to one enrollment, until its connection has ended."""
+    """Permission to send to one enrollment, until its connection has ended.
+
+    ``available`` are the grants of its snapshot. The token depends on those that
+    the request really uses, in ``grants``. It never gains a grant later.
+    """
 
     def __init__(
-        self, owner: Coordinator, enrollment: str, carrier: PairingProtocol
+        self,
+        owner: Coordinator,
+        enrollment: str,
+        carrier: PairingProtocol,
+        available: Iterable[Grant] = (),
     ) -> None:
         self._owner, self._carrier = owner, carrier
         self.enrollment = enrollment
-        self._revoked = False
+        self.available = set(available)
+        self.grants: set[Grant] = set()
+        self.revoked = self.ended = self.waited = False
 
     def check(self) -> None:
         """Call directly before a write, with no await in between."""
-        if self._revoked or self._owner.barrier == self.enrollment:
-            raise ValueError("Access is no longer permitted")
+        # Nobody revokes a token that has ended, so it permits nothing.
+        if self.revoked or self.ended:
+            raise NotPermitted("Access is no longer permitted")
+        enrollment, grant = self._owner.barrier or (None, None)
+        if enrollment == self.enrollment and (grant is None or grant in self.grants):
+            self.waited = True  # For the log: the change can still roll back.
+            raise a.AuthorityBusy("Access is being changed; try again later")
 
-    def revoke(self) -> None:
-        self._revoked = True
-        self._carrier.abort()  # Drops what the transport has not sent yet.
+    async def bind(
+        self, plugin: str, account: object, configured: Container[Grant]
+    ) -> bool:
+        """Depend on one exact grant, or say that the client does not have it.
+
+        A stored grant means nothing while its account is not configured.
+        """
+        if (
+            not isinstance(account, str)
+            or (plugin, account) not in configured
+            or (plugin, account) not in self.available
+        ):
+            return False
+        self.grants.add((plugin, account))
+        await self.enter()
+        return True
+
+    async def enter(self) -> None:
+        """The last check before a plugin. It orders the call against a removal."""
+        try:
+            self.check()
+        except ValueError as exc:
+            raise OperationError(
+                "resource_exhausted", str(exc), transient="yes", replay="safe"
+            ) from None
+
+    def lose(self, grant: Grant | None) -> None:
+        """Apply a committed denial, or the removal of one grant."""
+        if grant is None or grant in self.grants:
+            self.revoked = True
+            self._carrier.abort()  # Drops what the transport has not sent yet.
+        else:
+            self.available.discard(grant)
 
     def end(self) -> None:
+        self.ended = True
         self._owner.tokens.discard(self)
+
+
+@dataclass(frozen=True)
+class Caller:
+    """Who sent a private request, as proved by the inner TLS and live state."""
+
+    server_id: str
+    agent_id: str
+    enrollment_id: str
+    certificate_sha256: str
+    token: Token
+
+    def may_use(self, plugin: str, configured: Container[Grant]) -> bool:
+        return any(
+            grant[0] == plugin and grant in configured for grant in self.token.available
+        )
 
 
 class Coordinator:
@@ -312,7 +395,8 @@ class Coordinator:
         self._writing = self._denial_waits = False
         # For each enrollment, how often this process took access away from it.
         self._epochs: dict[str, int] = {}
-        self.barrier: str | None = None
+        # The enrollment, and the grant if not all of its access is taken away.
+        self.barrier: tuple[str, Grant | None] | None = None
         self.tokens: set[Token] = set()
 
     def _reserve(self, *, denial: bool = False) -> bool:
@@ -355,32 +439,42 @@ class Coordinator:
     def reserve_denial(self) -> bool:
         return self._reserve(denial=True)
 
-    async def deny(
-        self, root: Path, enrollment: str, deadline: float
+    async def take_away(
+        self, root: Path, enrollment: str, grant: Grant | None, deadline: float
     ) -> dict[str, object]:
-        """Run once, after ``reserve_denial``, and to its end."""
-        self.barrier = enrollment
+        """Deny, or remove one grant. Run once, after ``reserve_denial``."""
+        self.barrier = (enrollment, grant)
         try:
-            result = await asyncio.to_thread(_deny, root, enrollment, deadline)
-            self._epochs[enrollment] = self.epoch(enrollment) + 1
+            result = await asyncio.to_thread(
+                _take_away, root, enrollment, grant, deadline
+            )
+            if result["changed"]:
+                self._epochs[enrollment] = self.epoch(enrollment) + 1
             for token in tuple(self.tokens):
                 if token.enrollment == enrollment:
-                    token.revoke()
+                    token.lose(grant)
             return result
         finally:
             self.barrier = None
             self._writing = False
 
-    def admit(self, enrollment: str, epoch: int, carrier: PairingProtocol) -> None:
+    def admit(
+        self,
+        enrollment: str,
+        epoch: int,
+        carrier: PairingProtocol,
+        grants: Iterable[Grant] = (),
+    ) -> Token:
         """Turn a snapshot, read after ``epoch``, into permission to send."""
         if (
             carrier.closed
             or epoch != self.epoch(enrollment)
-            or enrollment == self.barrier
+            or self.barrier == (enrollment, None)
         ):
             raise a.AuthorityBusy("enrollment changed; try again")
-        carrier.token = Token(self, enrollment, carrier)
-        self.tokens.add(carrier.token)
+        token = carrier.token = Token(self, enrollment, carrier, grants)
+        self.tokens.add(token)
+        return token
 
 
 _coordinators: WeakValueDictionary[Path, Coordinator] = WeakValueDictionary()
@@ -398,60 +492,236 @@ def coordinator(root: Path) -> Coordinator:
         return found
 
 
-def _deny(root: Path, enrollment: str, deadline: float) -> dict[str, object]:
-    unchanged = "authority state is busy; access was not changed"
+class NotPermitted(ValueError):
+    """The certificate is valid, but its enrollment gives no access now."""
 
-    def wait(db: sqlite3.Connection) -> None:
-        remaining = int((deadline - time.monotonic()) * 1000)
-        if remaining <= 0:
-            raise a.AuthorityBusy(unchanged)
-        db.execute(f"PRAGMA busy_timeout={remaining}")
 
-    active = _control(root / ACTIVE)
-    if a._running_record(root) is None or active is None:
-        raise a.AuthorityError("initialize server authority before denying a client")
-    path = _database(root, active["active"])
-    # Closing the connection rolls back whatever did not commit.
+@dataclass(frozen=True)
+class Permission:
+    """One snapshot. Only a token of the coordinator makes it usable."""
+
+    epoch: int
+    grants: frozenset[Grant]
+    contact: int
+    contact_due: bool
+
+
+def read_permission(
+    root: Path, live: Coordinator, candidate: AccessCandidate
+) -> Permission:
+    """Check the client of a verified certificate against its live state.
+
+    A worker calls this. It is the only place that compares the accepted key.
+    """
+    epoch = live.epoch(candidate.enrollment_id)
+    contact = int(time.time())
     with (
-        _reporting_busy(unchanged),
-        closing(
-            sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None)
-        ) as db,
+        _reporting_busy("authority state is busy; try again later"),
+        a._reader(_active_database(root)) as db,
     ):
-        db.execute("PRAGMA synchronous=FULL")
-        wait(db)
-        db.execute("BEGIN IMMEDIATE")
+        db.execute("BEGIN")
         row = db.execute(
-            "SELECT selector, agent_id FROM enrollments "
-            "LEFT JOIN agent_enrollments USING (enrollment_id) WHERE enrollment_id=?",
-            (enrollment,),
+            "SELECT server_id, agent_id, access_sha256, denied, inactive_after, "
+            "last_contact FROM enrollments JOIN agent_enrollments "
+            "USING (enrollment_id) WHERE enrollment_id=?",
+            (candidate.enrollment_id,),
         ).fetchone()
-        if row is None:
-            raise a.AuthorityError(
-                "no client has this enrollment ID; see enrollment list --enrolled"
+        if (
+            row is None
+            or row[:4]
+            != (
+                candidate.server_id,
+                candidate.agent_id,
+                candidate.certificate_sha256,
+                0,
             )
-        changed = db.execute(
-            "UPDATE enrollments SET denied=1, live_revision=live_revision+1 "
-            "WHERE enrollment_id=? AND denied=0",
-            (enrollment,),
-        ).rowcount
-        wait(db)
-        db.commit()
-    return {
+            or row[4] <= contact
+        ):
+            raise NotPermitted("The enrollment gives no access")
+        grants = frozenset(
+            db.execute(
+                "SELECT plugin, account FROM enrollment_grants WHERE enrollment_id=?",
+                (candidate.enrollment_id,),
+            )
+        )
+    due = row[5] < contact - CONTACT_INTERVAL
+    return Permission(epoch, grants, contact, due)
+
+
+def refresh_contact(
+    root: Path, live: Coordinator, enrollment: str, contact: int
+) -> bool:
+    """Store the time of a live check. Return whether the writer was free.
+
+    The statement decides again, so simultaneous requests write once, and a late
+    one never replaces a newer contact or renews an ended enrollment.
+    """
+    try:
+        with live.writer(), closing(_writable(root, a.READ_TIMEOUT)) as db:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "UPDATE enrollments SET last_contact=?, inactive_after=? "
+                "WHERE enrollment_id=? AND denied=0 AND inactive_after>? "
+                "AND last_contact<?",
+                (
+                    contact,
+                    contact + INACTIVITY,
+                    enrollment,
+                    int(time.time()),
+                    contact - CONTACT_INTERVAL,
+                ),
+            )
+            db.commit()
+    except a.AuthorityBusy:
+        return False
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        # The request does not depend on this.
+        log_unexpected(logging.getLogger(__name__), exc)
+    return True
+
+
+def _active_database(root: Path) -> Path:
+    active = _control(root / ACTIVE)
+    if active is None:
+        raise a.AuthorityError("initialize server authority first")
+    return _database(root, active["active"])
+
+
+def _writable(root: Path, timeout: float) -> sqlite3.Connection:
+    return sqlite3.connect(
+        _active_database(root).as_uri() + "?mode=rw",
+        uri=True,
+        timeout=timeout,
+        isolation_level=None,
+    )
+
+
+def _change(
+    db: sqlite3.Connection, enrollment: str, grant: Grant | None, *, add: bool = False
+) -> dict[str, object]:
+    """Change one enrollment in the open transaction. Repeating it is harmless."""
+    row = db.execute(
+        "SELECT selector, agent_id FROM enrollments "
+        "LEFT JOIN agent_enrollments USING (enrollment_id) WHERE enrollment_id=?",
+        (enrollment,),
+    ).fetchone()
+    if row is None:
+        raise a.AuthorityError(
+            "no client has this enrollment ID; see enrollment list --enrolled"
+        )
+    result: dict[str, object] = {
         "initialized": True,
         "enrollment_id": enrollment,
         "selector": row[0],
         "agent_id": row[1],
-        "denied": True,
-        "changed": bool(changed),
     }
+    if grant is None:
+        changed = db.execute(
+            "UPDATE enrollments SET denied=1 WHERE enrollment_id=? AND denied=0",
+            (enrollment,),
+        ).rowcount
+        result["denied"] = True
+    else:
+        changed = db.execute(
+            (
+                "INSERT OR IGNORE INTO enrollment_grants VALUES (?, ?, ?)"
+                if add
+                else "DELETE FROM enrollment_grants WHERE enrollment_id=? AND plugin=? "
+                "AND account=?"
+            ),
+            (enrollment, *grant),
+        ).rowcount
+        result["grant"] = "/".join(grant)
+        result["result"] = (
+            ("added" if changed else "already granted")
+            if add
+            else ("removed" if changed else "no such grant found")
+        )
+    if changed:
+        db.execute(
+            "UPDATE enrollments SET live_revision=live_revision+1 "
+            "WHERE enrollment_id=?",
+            (enrollment,),
+        )
+    return {**result, "changed": bool(changed)}
 
 
-def deny_cli(state_dir: Path, enrollment: str, *, notice: str, as_json: bool) -> int:
+def _take_away(
+    root: Path, enrollment: str, grant: Grant | None, deadline: float
+) -> dict[str, object]:
+    unchanged = "authority state is busy; access was not changed"
+
+    def remaining() -> int:
+        left = int((deadline - time.monotonic()) * 1000)
+        if left <= 0:
+            raise a.AuthorityBusy(unchanged)
+        return left
+
+    a._running_record(root)
+    # Closing the connection rolls back whatever did not commit.
+    with _reporting_busy(unchanged), closing(_writable(root, 0)) as db:
+        # First, because already the next statement reads the database.
+        db.execute(f"PRAGMA busy_timeout={remaining()}")
+        # Also sync the directory after the journal is gone. Otherwise a power
+        # loss directly after the reported success could bring the access back.
+        db.execute("PRAGMA synchronous=EXTRA")
+        db.execute("BEGIN IMMEDIATE")
+        result = _change(db, enrollment, grant)
+        db.execute(f"PRAGMA busy_timeout={remaining()}")
+        db.commit()
+    return result
+
+
+def parse_grant(value: object) -> Grant:
+    """Read ``PLUGIN/ACCOUNT``, in the form that approval takes."""
+    if not isinstance(value, str) or value.count("/") != 1:
+        raise a.AuthorityError("give the grant as PLUGIN/ACCOUNT")
+    plugin, account = value.split("/")
+    return plugin, account
+
+
+def check_enrollment_id(value: object) -> str:
+    if not isinstance(value, str) or not _UUID.fullmatch(value):
+        raise a.AuthorityError(
+            "give the exact enrollment ID from enrollment list --enrolled"
+        )
+    return value
+
+
+def add_grant(
+    root: Path, arguments: dict[str, object], accounts: set[Grant]
+) -> dict[str, object]:
+    """Grant one configured account. Local control calls this in its worker."""
+    if set(arguments) != {"enrollment_id", "grant"}:
+        raise a.AuthorityError("invalid enrollment control request")
+    enrollment = check_enrollment_id(arguments["enrollment_id"])
+    grant = parse_grant(arguments["grant"])
+    if grant not in accounts:
+        raise a.AuthorityError("this account is not configured; no grant was changed")
+    with (
+        coordinator(root).writer(),
+        closing(_writable(root, a.READ_TIMEOUT)) as db,
+    ):
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        result = _change(db, enrollment, grant, add=True)
+        db.commit()
+    return result
+
+
+def change_cli(
+    state_dir: Path,
+    command: str,
+    arguments: dict[str, object],
+    *,
+    notice: str,
+    as_json: bool,
+) -> int:
     from .local_control import enrollment_request
 
     try:
-        result = enrollment_request(state_dir, "deny", {"enrollment_id": enrollment})
+        result = enrollment_request(state_dir, command, arguments)
     except (FileNotFoundError, ConnectionRefusedError):
         print_cli_error(
             "The server is not running, so access was not changed. Start it and "
@@ -462,7 +732,7 @@ def deny_cli(state_dir: Path, enrollment: str, *, notice: str, as_json: bool) ->
     except TimeoutError:
         print_cli_error(
             "The server did not answer in time, so the result is unknown. Check it "
-            "with enrollment list --enrolled. A repeated denial does no harm.",
+            "with enrollment list --enrolled. Repeating the command does no harm.",
             area="enrollment",
         )
         return 1

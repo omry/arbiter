@@ -28,7 +28,7 @@ from contextlib import ExitStack, asynccontextmanager
 from ipaddress import ip_address
 from pathlib import Path, PurePath
 from tempfile import mkstemp
-from typing import Any, Literal, TextIO, cast
+from typing import TYPE_CHECKING, Any, Literal, TextIO, cast
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from hydra import compose, initialize_config_dir
@@ -45,7 +45,7 @@ from .artifacts import (
 )
 from .cli_errors import print_cli_error
 from .blocking import BlockingOperationPool, validate_worker_limit
-from .http_work import BlockingStreamingResponse, HTTPWork, LoopBridge
+from .http_work import AdmittedWork, BlockingStreamingResponse, HTTPWork, LoopBridge
 from .config import (
     AppConfig,
     ArbiterConfig,
@@ -85,6 +85,9 @@ from .services import (
 )
 from .storage import PluginStorage, default_plugin_data_root, default_server_data_root
 from .version import arbiter_server_version, source_info
+
+if TYPE_CHECKING:
+    from .live_authority import Caller
 
 LOGGER = logging.getLogger(__name__)
 TransportMode = Literal["https"]
@@ -2322,6 +2325,7 @@ def _create_native_http_app(
     operation_pool = BlockingOperationPool(max_blocking_workers)
     http_work = HTTPWork(operation_pool)
     enrollment_requests = EnrollmentRequests(cfg.arbiter.limits.max_pending_enrollments)
+    from .live_authority import add_grant
     from .pairing import PairingResponder
     from .pairing_carrier import PairingChannel, http_protocol_factory, protocol_factory
     from .limits import NativeTransportLimitsConfig
@@ -2359,6 +2363,12 @@ def _create_native_http_app(
     def enrollment_control(
         command: str, arguments: dict[str, object]
     ) -> dict[str, object]:
+        if command == "grant-add":
+            return add_grant(
+                _server_data_root(_storage_config(cfg)) / "authority",
+                arguments,
+                enrollment_accounts(),
+            )
         return enrollment_requests.control(
             command,
             arguments,
@@ -2559,6 +2569,25 @@ def _create_native_http_app(
             return _native_exception_response(exc)
 
     async def invoke_operation(request: Request) -> object:
+        return await run_operation(request, http_work)
+
+    async def invoke_private_operation(request: Request) -> object:
+        caller = request.scope["arbiter.caller"]
+        plugin, separator, _ = request.path_params["operation_id"].partition(":")
+        # Before the body: some grant for this plugin. After it: the exact account.
+        if not separator or not caller.may_use(plugin, enrollment_accounts()):
+            return hidden(request)
+        return await run_operation(request, request.scope["arbiter.work"], caller)
+
+    def hidden(_request: Request, _exc: Exception | None = None) -> Any:
+        """The one reply for everything that this caller may not know about."""
+        return _native_error_response(
+            status_code=404, code="not_found", message="Not found."
+        )
+
+    async def run_operation(
+        request: Request, work: HTTPWork | AdmittedWork, caller: Caller | None = None
+    ) -> object:
         operation_id_value = request.path_params["operation_id"]
         try:
             _check_operation_content_length(
@@ -2596,7 +2625,19 @@ def _create_native_http_app(
             except Exception as exc:
                 return _native_exception_response(exc)
             try:
-                result = catalog.invoke_operation(operation_id_value, args)
+                enter = None
+                if caller is not None:
+                    token = caller.token
+                    plugin = operation_id_value.partition(":")[0]
+                    if not bridge.call(
+                        token.bind(plugin, args.get("account"), enrollment_accounts())
+                    ):
+                        return hidden(request)
+
+                    def enter() -> None:
+                        bridge.call(token.enter())
+
+                result = catalog.invoke_operation(operation_id_value, args, enter=enter)
                 return _native_response(
                     _operation_response_payload(result, artifact_store=artifact_store)
                 )
@@ -2604,7 +2645,7 @@ def _create_native_http_app(
                 return _native_exception_response(exc, validation_status_code=422)
 
         try:
-            return await http_work.run(invoke_and_prepare_response)
+            return await work.run(invoke_and_prepare_response)
         except Exception as exc:
             return _native_exception_response(exc, validation_status_code=422)
 
@@ -2741,6 +2782,21 @@ def _create_native_http_app(
             ),
         ],
     )
+    # What a verified client reaches. Private test peers use it only. Discovery
+    # joins it when it is limited to the accounts of the caller.
+    private = Starlette(
+        routes=[
+            Route(
+                f"{API_ROUTE_PREFIX}/operations/{{operation_id}}",
+                invoke_private_operation,
+                methods=["POST"],
+            )
+        ],
+        exception_handlers={404: hidden, 405: hidden},
+    )
+    private.router.redirect_slashes = False
+    application.state.private_application = private
+    application.state.http_work = http_work
     application.state.enrollment_requests = enrollment_requests
     application.state.pairing_responder = pairing_responder
     application.state.native_transport_limits = native_limits
@@ -4895,6 +4951,9 @@ def _extract_global_config_args(args: Sequence[str]) -> list[str]:
     return [*extracted, *remaining]
 
 
+GRANT_NOTICE = (
+    "Grants do not restrict the existing API yet. It does not check enrollments."
+)
 DENIAL_NOTICE = (
     "The denial is permanent. This agent identity cannot enroll again at this "
     "server. The existing API does not check enrollments yet, so the denial does "
@@ -4998,6 +5057,31 @@ def _build_parser() -> argparse.ArgumentParser:
                 metavar="PLUGIN/ACCOUNT",
                 help="grant this configured account; repeat for multiple accounts",
             )
+
+    grant = enrollment_commands.add_parser(
+        "grant",
+        help="add or remove one account of an enrolled client",
+        description=f"Add or remove one account of an enrolled client. {GRANT_NOTICE}",
+    ).add_subparsers(dest="grant_command", required=True)
+    for action, text in (
+        ("add", "Give one enrolled client one more configured account."),
+        (
+            "remove",
+            "Take one account from one enrolled client, also if the account "
+            "is no longer configured.",
+        ),
+    ):
+        command = grant.add_parser(
+            action, help=text, description=f"{text} {GRANT_NOTICE}"
+        )
+        command.add_argument("--state-dir", type=Path, required=True)
+        command.add_argument("--json", action="store_true")
+        command.add_argument(
+            "--enrollment-id",
+            required=True,
+            help="exact enrollment ID from enrollment list --enrolled",
+        )
+        command.add_argument("--grant", required=True, metavar="PLUGIN/ACCOUNT")
 
     deny = enrollment_commands.add_parser(
         "deny",
@@ -5266,13 +5350,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     namespace = parser.parse_args(args)
-    if namespace.command == "enrollment" and namespace.enrollment_command == "deny":
-        from .live_authority import deny_cli
+    if namespace.command == "enrollment" and namespace.enrollment_command in {
+        "deny",
+        "grant",
+    }:
+        from .live_authority import change_cli
 
-        return deny_cli(
+        denial = namespace.enrollment_command == "deny"
+        arguments: dict[str, object] = {"enrollment_id": namespace.enrollment_id}
+        if not denial:
+            arguments["grant"] = namespace.grant
+        return change_cli(
             namespace.state_dir,
-            namespace.enrollment_id,
-            notice=DENIAL_NOTICE,
+            "deny" if denial else f"grant-{namespace.grant_command}",
+            arguments,
+            notice=DENIAL_NOTICE if denial else GRANT_NOTICE,
             as_json=namespace.json,
         )
     if namespace.command == "enrollment":
