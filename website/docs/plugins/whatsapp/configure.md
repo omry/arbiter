@@ -5,7 +5,7 @@ title: Configure
 A WhatsApp account describes which WhatsApp agent Arbiter uses and how long it
 keeps message history. The matching policy decides which operations are allowed.
 
-The plugin needs `arbiter-server` 0.9.4.dev6 or newer and a WhatsApp account that
+The plugin needs `arbiter-server` 0.9.4.dev7 or newer and a WhatsApp account that
 can create agents. Create the agent in WhatsApp first and copy its API key.
 Arbiter calls this key the token.
 

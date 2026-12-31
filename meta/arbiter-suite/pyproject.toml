@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "arbiter-suite"
-version = "0.9.4.dev6"
+version = "0.9.4.dev7"
 description = "Policy-controlled access to configured services for agents"
 readme = { text = "Arbiter suite meta package.", content-type = "text/markdown" }
 requires-python = ">=3.11,<3.16"
@@ -30,11 +30,11 @@ classifiers = [
   "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = [
-  "arbiter-server[tui]==0.9.4.dev6",
-  "arbiter-client==0.9.4.dev6",
-  "arbiter-smtp==0.9.4.dev6",
-  "arbiter-imap==0.9.4.dev6",
-  "arbiter-whatsapp==0.9.4.dev6",
+  "arbiter-server[tui]==0.9.4.dev7",
+  "arbiter-client==0.9.4.dev7",
+  "arbiter-smtp==0.9.4.dev7",
+  "arbiter-imap==0.9.4.dev7",
+  "arbiter-whatsapp==0.9.4.dev7",
 ]
 
 [project.urls]

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "arbiter-imap"
-version = "0.9.4.dev6"
+version = "0.9.4.dev7"
 description = "IMAP service plugin for Arbiter"
 readme = { text = "IMAP service plugin for Arbiter.", content-type = "text/markdown" }
 requires-python = ">=3.11,<3.16"
@@ -29,7 +29,7 @@ classifiers = [
   "Topic :: Communications :: Email",
 ]
 dependencies = [
-  "arbiter-server>=0.9.4.dev5,<0.10.0",
+  "arbiter-server>=0.9.4.dev7,<0.10.0",
 ]
 
 [project.urls]
