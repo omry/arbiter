@@ -10,6 +10,9 @@ history. Agents can discover and use the allowed operations, but they do not
 provide WhatsApp credentials. An agent can message only its creator, not other
 numbers or groups.
 
+The plugin needs a WhatsApp agent that already exists, because
+[WhatsApp no longer supports adding new ones](https://faq.whatsapp.com/1050934623978152).
+
 ## Operations
 
 | Operation | Use |
