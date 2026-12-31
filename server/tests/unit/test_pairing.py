@@ -3,6 +3,7 @@
 import asyncio
 import base64
 from dataclasses import replace
+from functools import partial
 import json
 import os
 import threading
@@ -576,6 +577,105 @@ def test_authenticated_message_tampering_closes_the_owner():
             with pytest.raises(ValueError):
                 await responder.message(session, encrypted)
         finally:
+            responder.close()
+
+    asyncio.run(run())
+
+
+async def _busy_workers(responder, count):
+    """Keep ``count`` crypto workers busy with admitted carriers."""
+    leases = [await _admitted(responder) for _ in range(count)]
+    release = threading.Event()
+    entered = threading.Semaphore(0)
+
+    def blocked():
+        entered.release()
+        assert release.wait(5)
+
+    tasks = [asyncio.create_task(responder._run(lease, blocked)) for lease in leases]
+    for _ in range(count):
+        assert await asyncio.to_thread(entered.acquire, timeout=5)
+    return tasks, release
+
+
+async def _admitted(responder):
+    """A carrier past its first crypto step and its handshake, like a live stream."""
+    lease = responder.reserve()
+    await responder._run(lease, lambda: None)
+    with responder._lock:
+        responder._handshakes.discard(lease)
+    return lease
+
+
+def test_busy_crypto_workers_refuse_only_new_handshakes():
+    async def run():
+        responder = p.PairingResponder(EnrollmentRequests(), Limits())
+        order = []
+        streams = [await _admitted(responder) for _ in range(3)]
+        tasks, release = await _busy_workers(responder, 4)
+        try:
+            steps = []
+            for number, lease in enumerate(streams):
+                steps.append(
+                    asyncio.create_task(
+                        responder._run(lease, partial(order.append, number))
+                    )
+                )
+                await asyncio.sleep(0.01)
+            for _ in range(20):
+                with pytest.raises(OperationError):
+                    await responder._run(
+                        responder.reserve(), lambda: pytest.fail("handshake ran")
+                    )
+            # The burst cost no lease and ended no admitted stream.
+            assert len(responder._leases) == 7 and not any(s.done() for s in steps)
+            release.set()
+            await asyncio.gather(*tasks, *steps)
+            assert sorted(order) == [0, 1, 2]
+            assert not any(lease._closed for lease in streams)
+            await responder._run(responder.reserve(), lambda: None)
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            responder.close()
+        for lease in tuple(responder._leases):
+            lease.close()
+        assert not responder._leases
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ending", ["deadline", "cancel", "shutdown"])
+def test_a_waiting_crypto_step_ends_without_a_worker_or_lease_leak(ending):
+    async def run():
+        responder = p.PairingResponder(EnrollmentRequests(), Limits(max_handshakes=1))
+        lease = await _admitted(responder)
+        tasks, release = await _busy_workers(responder, 1)
+        try:
+            if ending == "deadline":
+                lease.deadline = responder._clock() + 0.05
+            step = asyncio.create_task(
+                responder._run(lease, lambda: pytest.fail("late step ran"))
+            )
+            await asyncio.sleep(0.01)
+            assert len(responder._pool._waiting) == 1
+            if ending == "cancel":
+                step.cancel()
+            elif ending == "shutdown":
+                responder.close()
+            with pytest.raises(
+                {
+                    "deadline": asyncio.TimeoutError,
+                    "cancel": asyncio.CancelledError,
+                    "shutdown": RuntimeError,
+                }[ending]
+            ):
+                await step
+            assert lease._closed and lease not in responder._leases
+            assert not responder._pool._waiting
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
             responder.close()
 
     asyncio.run(run())

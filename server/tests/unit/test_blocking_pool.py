@@ -1,12 +1,15 @@
 import asyncio
+from functools import partial
 import subprocess
 import sys
 import textwrap
 import threading
+import time
 
 import pytest
 
 from arbiter_server.blocking import BlockingOperationPool
+from arbiter_server.errors import OperationError
 
 
 def test_process_can_exit_with_a_cancelled_request_and_a_hung_operation():
@@ -136,3 +139,134 @@ def test_operation_exception_releases_capacity():
         asyncio.run(exercise())
     finally:
         pool.close()
+
+
+def _hold(pool):
+    """Occupy one worker until the returned event is set."""
+    entered, release = threading.Event(), threading.Event()
+
+    def held():
+        entered.set()
+        assert release.wait(5)
+
+    task = asyncio.create_task(pool.run(held))
+    return task, entered, release
+
+
+async def _until(condition):
+    deadline = time.monotonic() + 5
+    while not condition():
+        assert time.monotonic() < deadline
+        await asyncio.sleep(0.001)
+
+
+def test_admitted_steps_take_a_worker_in_arrival_order_and_new_work_is_refused():
+    pool = BlockingOperationPool(1)
+    order = []
+
+    async def exercise():
+        held, entered, release = _hold(pool)
+        await _until(entered.is_set)
+        steps = []
+        for number in range(3):
+            steps.append(
+                asyncio.create_task(pool.run(partial(order.append, number), wait=True))
+            )
+            await _until(lambda: len(pool._waiting) == number + 1)
+        finished = []
+        with pytest.raises(OperationError) as refused:
+            await pool.run(
+                lambda: pytest.fail("new work ran"),
+                on_finished=lambda: finished.append(True),
+            )
+        assert refused.value.code == "resource_exhausted" and finished == [True]
+        release.set()
+        await asyncio.gather(held, *steps)
+        assert order == [0, 1, 2]
+        assert await pool.run(lambda: "free") == "free"
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        pool.close()
+
+
+def test_leaving_the_line_keeps_every_slot():
+    pool = BlockingOperationPool(1)
+    finished = []
+
+    async def exercise():
+        held, entered, release = _hold(pool)
+        await _until(entered.is_set)
+
+        def step(name):
+            return asyncio.create_task(
+                pool.run(
+                    lambda: name, wait=True, on_finished=lambda: finished.append(name)
+                )
+            )
+
+        # Cancelled while it still waits.
+        first, second = step("first"), step("second")
+        await _until(lambda: len(pool._waiting) == 2)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert finished == ["first"] and len(pool._waiting) == 1
+
+        # Cancelled after the slot arrived, before the waiter could run.
+        third = step("third")
+        await _until(lambda: len(pool._waiting) == 2)
+        release.set()
+        while len(pool._waiting) == 2:
+            time.sleep(0.001)
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        assert await third == "third"
+        await held
+
+        # The wait itself ended before the pool looked at it.
+        held, entered, release = _hold(pool)
+        await _until(entered.is_set)
+        fourth = step("fourth")
+        await _until(lambda: len(pool._waiting) == 1)
+        pool._waiting[0].cancel()
+        release.set()
+        while pool._waiting:
+            time.sleep(0.001)
+        with pytest.raises(asyncio.CancelledError):
+            await fourth
+        await held
+        assert finished == ["first", "second", "third", "fourth"]
+        assert await pool.run(lambda: "free") == "free"
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        pool.close()
+
+
+def test_close_ends_waiting_steps():
+    pool = BlockingOperationPool(1)
+    finished = []
+
+    async def exercise():
+        held, entered, release = _hold(pool)
+        await _until(entered.is_set)
+        waiting = asyncio.create_task(
+            pool.run(
+                lambda: pytest.fail("step ran after close"),
+                wait=True,
+                on_finished=lambda: finished.append(True),
+            )
+        )
+        await _until(lambda: len(pool._waiting) == 1)
+        pool.close()
+        with pytest.raises(RuntimeError, match="shut down"):
+            await waiting
+        assert finished == [True] and not pool._waiting
+        release.set()
+        await held
+
+    asyncio.run(exercise())

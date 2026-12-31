@@ -215,6 +215,9 @@ class PairingResponder:
                 raise
             if lease._busy:
                 raise _busy()
+            # Only a carrier's first step can be refused for want of a worker.
+            # Its later steps wait in arrival order, within its deadline.
+            admitted = lease._handshake
             if not lease._handshake:
                 if len(self._handshakes) >= self._limits.max_handshakes:
                     lease.close()
@@ -236,7 +239,9 @@ class PairingResponder:
         async def dispatch() -> Result:
             nonlocal submitted
             submitted = True
-            return await self._pool.run(work, on_finished=lambda: self._finished(lease))
+            return await self._pool.run(
+                work, on_finished=lambda: self._finished(lease), wait=admitted
+            )
 
         try:
             return await asyncio.wait_for(
