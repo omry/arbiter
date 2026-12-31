@@ -6,6 +6,7 @@ import getpass
 import json
 from pathlib import Path
 import sys
+from typing import Any
 import warnings
 
 from .cli_errors import print_cli_error
@@ -29,12 +30,33 @@ def _list_all(state_dir: Path) -> dict[str, object]:
         arguments = {"cursor": cursor}
 
 
+def _list_enrolled(state_dir: Path) -> dict[str, object]:
+    arguments: dict[str, object] = {}
+    rows: list[dict[str, Any]] = []
+    while True:
+        result = enrollment_request(state_dir, "list-enrolled", arguments)
+        page, cursor = result.get("enrollments"), result.get("next_cursor")
+        if not isinstance(page, list) or (
+            cursor is not None and (not page or arguments == {"cursor": cursor})
+        ):
+            raise ValueError("Invalid enrolled list response.")
+        for row in page:
+            if rows and rows[-1]["enrollment_id"] == row["enrollment_id"]:
+                # The grants of one enrollment did not fit in one message.
+                row["grants"] = [*rows.pop()["grants"], *row["grants"]]
+            rows.append(row)
+        if cursor is None:
+            return {"initialized": True, "enrollments": rows}
+        arguments = {"cursor": cursor}
+
+
 def enrollment_cli(
     command: str,
     state_dir: Path,
     *,
     selector: str | None = None,
     grants: list[str] | None = None,
+    enrolled: bool = False,
     as_json: bool = False,
 ) -> int:
     try:
@@ -69,7 +91,7 @@ def enrollment_cli(
                     secret = getpass.getpass("Pairing secret (input hidden): ")
                 arguments.update(psk=secret, grants=grants or [])
         result = (
-            _list_all(state_dir)
+            (_list_enrolled if enrolled else _list_all)(state_dir)
             if command == "list"
             else enrollment_request(state_dir, command, arguments)
         )

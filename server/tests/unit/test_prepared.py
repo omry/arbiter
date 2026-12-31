@@ -109,9 +109,7 @@ def test_prepare_and_ready_never_activate(
             with closing(sqlite3.connect(path)) as db, db:
                 assert db.execute("SELECT COUNT(*) FROM credentials").fetchone() == (3,)
                 assert (
-                    db.execute(
-                        "SELECT name FROM sqlite_master WHERE name='enrollments'"
-                    ).fetchone()
+                    db.execute("SELECT enrollment_id FROM enrollments").fetchone()
                     is None
                 )
         finally:

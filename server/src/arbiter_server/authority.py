@@ -16,7 +16,9 @@ from uuid import UUID, uuid4
 DATABASE = "authority.sqlite3"
 _PENDING = ".authority.pending.sqlite3"
 _LOCK = ".authority.lock"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+# A read in a running server waits this long for a commit by another connection.
+READ_TIMEOUT = 1.0
 # Windows Modules Installer is part of the trusted host OS. This exception is
 # for ancestors only; authority-root and file ACL allowlists remain unchanged.
 _TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
@@ -268,9 +270,10 @@ def _write_database(path: Path, record: AuthorityRecord) -> None:
             record.server_id,
             datetime.fromisoformat(record.created_at),
         )
-        from .owner_issuers import create_tables
+        from . import live_authority, owner_issuers
 
-        create_tables(db, record)
+        owner_issuers.create_tables(db, record)
+        live_authority.create_tables(db)
         db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         db.commit()
     with path.open("r+b") as handle:
@@ -385,10 +388,45 @@ def _current_record(root: Path) -> AuthorityRecord | None:
     if path is None:
         return None
     record = _read_record(path, allow_previous=True)
-    from .owner_issuers import upgrade
+    from . import live_authority, owner_issuers
 
-    upgrade(path, record)
+    owner_issuers.upgrade(path, record)
+    live_authority.upgrade(path, record)
     return _read_record(path)
+
+
+def _running_record(root: Path) -> AuthorityRecord | None:
+    """Check the record inside the running server without any recovery.
+
+    A journal seen here can belong to another connection's normal commit.
+    """
+    from .generations import ACTIVE, _control, _database
+
+    active = _control(root / ACTIVE)
+    return None if active is None else _read_record(_database(root, active["active"]))
+
+
+@contextmanager
+def _reader(path: Path) -> Iterator[sqlite3.Connection]:
+    """Read while another connection may commit: wait shortly, then report busy.
+
+    Start a transaction only for reads that must agree with each other. It keeps
+    its lock between them, and that makes a commit fail.
+    """
+    with closing(
+        sqlite3.connect(
+            path.as_uri() + "?mode=ro",
+            uri=True,
+            timeout=READ_TIMEOUT,
+            isolation_level=None,
+        )
+    ) as db:
+        try:
+            yield db
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY:
+                raise AuthorityBusy("authority state is busy; try again later") from exc
+            raise
 
 
 @contextmanager
@@ -407,18 +445,23 @@ def _read_record(path: Path, *, allow_previous: bool = False) -> AuthorityRecord
     # Keep database verification separate from instance-lock acquisition so the
     # owning server can inspect its live state without trying to lock itself.
     try:
-        with closing(
-            sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)
-        ) as db:
+        with _reader(path) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version != SCHEMA_VERSION and not (allow_previous and version == 3):
+            if version != SCHEMA_VERSION and not (allow_previous and version in (3, 4)):
                 raise AuthorityError("unsupported authority database schema version")
-            if version == SCHEMA_VERSION:
+            if version >= 4:
                 db.execute(
                     "SELECT issuer_sha256, owner_id, certificate_der, active, revision FROM owner_issuers LIMIT 0"
                 )
                 db.execute(
                     "SELECT agent_id, enrollment_id FROM agent_enrollments LIMIT 0"
+                )
+            if version == SCHEMA_VERSION:
+                db.execute(
+                    "SELECT server_id, access_sha256, last_contact, live_revision FROM enrollments LIMIT 0"
+                )
+                db.execute(
+                    "SELECT enrollment_id, plugin, account FROM enrollment_grants LIMIT 0"
                 )
             rows = db.execute(
                 "SELECT singleton, owner_id, server_id, created_at FROM authority"
