@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -21,8 +22,15 @@ from arbiter_server.artifacts import (
     ArtifactError,
     ArtifactNotFound,
     ArtifactStore,
+    ClosedArtifactStore,
+    PluginArtifactStore,
+    remove_legacy_artifacts,
 )
 from arbiter_server.errors import OperationError
+from arbiter_server.limits import (
+    DEFAULT_MAX_ARTIFACT_COUNT,
+    DEFAULT_MAX_ARTIFACT_STORAGE_BYTES,
+)
 
 
 @pytest.mark.parametrize("replay", ["unknown", "safe"])
@@ -1213,3 +1221,253 @@ def test_read_once_preserves_filename_metadata_without_printing_it(tmp_path):
     )
     assert result.filename == "filename-canary.pdf"
     assert "filename-canary" not in repr(result)
+
+
+def test_closed_store_refuses_everything_and_touches_nothing(tmp_path, monkeypatch):
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("the closed store used the artifact store")
+
+    for name in ("__init__", "create", "read_once", "inspect", "open_once"):
+        monkeypatch.setattr(ArtifactStore, name, forbidden)
+    monkeypatch.chdir(tmp_path)
+    store = ClosedArtifactStore(max_artifact_bytes=7).for_plugin("echo")
+    assert isinstance(store, PluginArtifactStore) and not store.available
+    assert store.max_artifact_bytes == 7
+    assert store.max_artifact_storage_bytes == DEFAULT_MAX_ARTIFACT_STORAGE_BYTES
+    assert store.max_artifact_count == DEFAULT_MAX_ARTIFACT_COUNT
+    file: Any = {
+        "content": b"secret",
+        "filename": "a.txt",
+        "content_type": "text/plain",
+        "source": {},
+    }
+    for call, replay in (
+        (lambda: store.create(**file), "unknown"),
+        (lambda: store.deliver(**file), "unknown"),
+        (lambda: store.deliver(**file, replay="safe"), "safe"),
+        (lambda: store.require_available(replay="safe"), "safe"),
+        (
+            lambda: store.read_once(
+                "id", "/?nonce=x", allowed_content_types={"text/plain"}, max_bytes=9
+            ),
+            "unknown",
+        ),
+    ):
+        with pytest.raises(OperationError) as caught:
+            call()
+        error = caught.value.to_dict()["error"]
+        assert error["code"] == "policy_denied" and error["plugin"] == "echo"
+        assert error["domain_code"] == "artifact_unavailable"
+        assert error["retry"] == {"transient": "no", "replay": replay}
+        assert "secret" not in json.dumps(error)
+    assert not list(tmp_path.iterdir())
+
+
+def legacy_artifacts(root):
+    """Two plugins with files, one of them read already, and their other data."""
+    store = ArtifactStore(root=root, base_url="https://localhost/artifacts")
+    made = [
+        store.create(
+            plugin=plugin,
+            content=b"content-canary",
+            filename="a.txt",
+            content_type="text/plain",
+            source={"account": "one"},
+        )
+        for plugin in ("echo", "echo", "imap")
+    ]
+    nonce = parse_qs(urlparse(made[0].url).query)["nonce"][0]
+    store.open_once(made[0].id, nonce)
+    (root / "echo" / "cache").mkdir()
+    (root / "echo" / "cache" / "payload").write_text("keep")
+    (root / "notes").write_text("keep")
+    return [
+        root / plugin / "artifacts" / artifact.id
+        for plugin, artifact in zip(("echo", "echo", "imap"), made)
+    ]
+
+
+def kept(root):
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and path.name != ".artifact-storage.lock"
+    }
+
+
+def test_cleanup_removes_every_managed_artifact_and_nothing_else(tmp_path):
+    assert remove_legacy_artifacts(tmp_path / "missing") == 0
+    first, second, _ = legacy_artifacts(tmp_path)
+    # What an interrupted creation, access or cleanup can leave.
+    (first / "metadata.json").unlink()
+    (second / ".metadata.tmp").write_text("{")
+    (tmp_path / "echo" / "artifacts" / "empty").mkdir()
+    assert remove_legacy_artifacts(tmp_path) == 4
+    assert kept(tmp_path) == {"echo/cache/payload".replace("/", os.sep): b"keep"} | {
+        "notes": b"keep"
+    }
+    assert remove_legacy_artifacts(tmp_path) == 0
+
+
+def link_directory(link, target):
+    """On Windows a junction, which needs no privilege and is no symlink."""
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+@pytest.mark.parametrize("linked", ["root", "plugin"])
+def test_cleanup_names_a_link_that_files_could_be_behind(tmp_path, linked):
+    outside, root = tmp_path / "outside", tmp_path / "root"
+    legacy_artifacts(outside)
+    if linked == "plugin":
+        root.mkdir()
+    link = root if linked == "root" else root / "imap"
+    link_directory(link, outside if linked == "root" else outside / "imap")
+    before = kept(outside)
+    with pytest.raises(ArtifactError) as caught:
+        remove_legacy_artifacts(root)
+    assert str(caught.value).endswith(f"check and remove: {link}")
+    assert kept(outside) == before and link.exists()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows has no pipes in a directory"
+)
+def test_cleanup_does_not_wait_for_a_pipe(tmp_path):
+    entry = legacy_artifacts(tmp_path)[2]
+    (entry / "metadata.json").unlink()
+    os.mkfifo(entry / "metadata.json")
+    with pytest.raises(ArtifactError, match="imap"):
+        remove_legacy_artifacts(tmp_path)
+
+
+def test_cleanup_does_not_call_a_hidden_directory_empty(tmp_path, monkeypatch):
+    root = tmp_path / "parent" / "root"
+    legacy_artifacts(root)
+    before = kept(root)
+    original = Path.lstat
+
+    def lstat(self):
+        # What a parent without search permission gives, on every platform.
+        if self == root:
+            raise PermissionError(errno.EACCES, "denied", str(root))
+        return original(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", lstat)
+        with pytest.raises(PermissionError):
+            remove_legacy_artifacts(root)
+    assert kept(root) == before
+    if sys.platform != "win32":  # Windows calls a path below a file missing.
+        with pytest.raises(NotADirectoryError):
+            remove_legacy_artifacts(root / "notes" / "x")
+
+
+def test_cleanup_needs_a_directory(tmp_path):
+    (tmp_path / "root").write_text("keep")
+    with pytest.raises(ArtifactError):
+        remove_legacy_artifacts(tmp_path / "root")
+    assert (tmp_path / "root").read_text() == "keep"
+
+
+@pytest.mark.parametrize("failing", ["payload", "consumed", "metadata.json"])
+def test_cleanup_continues_after_a_failed_removal(tmp_path, monkeypatch, failing):
+    legacy_artifacts(tmp_path)
+    original, failures = Path.unlink, []
+
+    def unlink(self, *args, **kwargs):
+        if self.name == failing and not failures:
+            failures.append(self)
+            raise PermissionError("in use")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(PermissionError):
+        remove_legacy_artifacts(tmp_path)
+    # Its metadata goes last, so the entry is still known.
+    assert (failures[0].parent / "metadata.json").exists()
+    assert remove_legacy_artifacts(tmp_path) >= 1
+    assert not list(tmp_path.glob("*/artifacts/*"))
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "extra-file",
+        "directory",
+        "not-json",
+        "deep-json",
+        "not-an-object",
+        "other-id",
+        "other-plugin",
+        "odd-name",
+        "file-entry",
+        "linked-entry",
+        "linked-payload",
+        "linked-artifacts",
+    ],
+)
+def test_cleanup_never_guesses_and_never_follows_a_link(tmp_path, damage):
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    entry = legacy_artifacts(root)[2]
+    outside.mkdir()
+    (outside / "payload").write_text("not ours")
+    metadata = entry / "metadata.json"
+
+    def change(**values):
+        metadata.write_text(json.dumps({**json.loads(metadata.read_text()), **values}))
+
+    try:
+        if damage == "extra-file":
+            (entry / "mail.eml").write_text("x")
+        elif damage == "directory":
+            (entry / "consumed").mkdir()
+        elif damage == "not-json":
+            metadata.write_text("{")
+        elif damage == "deep-json":
+            metadata.write_text("[" * 200_000)
+        elif damage == "not-an-object":
+            metadata.write_text("[]")
+        elif damage == "other-id":
+            change(id="other")
+        elif damage == "other-plugin":
+            change(plugin="echo")
+        elif damage == "odd-name":
+            (entry.parent / "not managed").mkdir()
+        elif damage == "file-entry":
+            (entry.parent / "payload").write_text("x")
+        elif damage == "linked-entry":
+            link_directory(entry.parent / "link", outside)
+        elif damage == "linked-payload":
+            (entry / "payload").unlink()
+            (entry / "payload").symlink_to(outside / "payload")
+        else:
+            moved = outside / "artifacts"
+            entry.parent.rename(moved)
+            link_directory(entry.parent, moved)
+    except OSError:
+        # A link to a file needs a privilege on Windows. A junction does not.
+        if damage == "linked-payload" and sys.platform == "win32":
+            pytest.skip("this account cannot create links to files")
+        raise
+    others: dict[str, Path] = {
+        "odd-name": entry.parent / "not managed",
+        "file-entry": entry.parent / "payload",
+        "linked-entry": entry.parent / "link",
+        "linked-artifacts": entry.parent,
+    }
+    stays = others.get(damage) or metadata
+    before = kept(outside)
+    with pytest.raises(ArtifactError, match="check and remove: .*imap") as caught:
+        remove_legacy_artifacts(root)
+    assert "content-canary" not in str(caught.value)
+    assert kept(outside) == before
+    assert os.path.lexists(stays)
+    # A second start says the same.
+    with pytest.raises(ArtifactError):
+        remove_legacy_artifacts(root)
+    assert os.path.lexists(stays) and kept(outside) == before
