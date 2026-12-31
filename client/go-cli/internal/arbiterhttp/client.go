@@ -6,8 +6,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -80,6 +82,32 @@ func NewHTTPClientWithTLSCAFile(caFile string) (*http.Client, error) {
 	}
 	ConfigureTimeouts(client, DefaultConnectTimeout, DefaultTimeout, DefaultDownloadIdleTimeout)
 	return client, nil
+}
+
+var (
+	errPrivateOnly     = errors.New("private access uses only the verified connection to an https server URL")
+	errPrivateRedirect = errors.New("the server sent a redirect, which private access never follows")
+)
+
+// NewPrivateHTTPClient sends every request on its own connection from dial,
+// which returns only after the enrolled server has proved its identity. There
+// is no proxy, plain connection, redirect or second attempt.
+func NewPrivateHTTPClient(dial func(context.Context) (net.Conn, error)) *http.Client {
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return nil, errPrivateOnly
+			},
+			DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return dial(requestContext(ctx))
+			},
+			DisableKeepAlives:      true,
+			MaxResponseHeaderBytes: 32768,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return errPrivateRedirect },
+	}
+	ConfigureTimeouts(client, DefaultConnectTimeout, DefaultTimeout, DefaultDownloadIdleTimeout)
+	return client
 }
 
 func NewClientWithHTTP(baseURL string, httpClient *http.Client) *Client {
