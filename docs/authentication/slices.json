@@ -4169,8 +4169,10 @@
           "server/tests/unit/test_artifact_http_admission.py",
           "server/tests/unit/test_artifacts.py",
           "server/tests/unit/test_discovery_projections.py",
+          "server/tests/unit/test_enrollment_live.py",
           "server/tests/unit/test_main.py",
-          "server/tests/unit/test_native_http_protocol.py"
+          "server/tests/unit/test_native_http_protocol.py",
+          "server/tests/unit/test_services.py"
         ],
         "acceptance": [
           "On the isolated application use a spy and actual fixture files to prove no legacy reads or publication and confined repeatable fail-closed cleanup.",
@@ -4212,6 +4214,7 @@
           "server/src/arbiter_server/native_http.py",
           "server/src/arbiter_server/native_stream.py",
           "server/tests/integration/test_authentication_peer.py",
+          "server/tests/unit/test_enrollment_live.py",
           "server/tests/unit/test_live_authority.py",
           "server/tests/unit/test_native_http_protocol.py",
           "server/tests/unit/test_native_stream.py"
@@ -4254,6 +4257,7 @@
           "server/src/arbiter_server/native_http.py",
           "server/src/arbiter_server/native_stream.py",
           "server/tests/integration/test_authentication_peer.py",
+          "server/tests/unit/test_enrollment_live.py",
           "server/tests/unit/test_live_authority.py",
           "server/tests/unit/test_native_http_protocol.py",
           "server/tests/unit/test_native_stream.py"
