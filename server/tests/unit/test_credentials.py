@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import base64
 from contextlib import closing
+from dataclasses import FrozenInstanceError
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
+from typing import cast
 
 import pytest
 from cryptography import x509
@@ -545,3 +548,112 @@ def test_shared_profile_fixtures():
                     issuer_id=case.get("issuer_id"),
                     now=now,
                 )
+
+
+def test_access_certificate_names_one_candidate_of_this_server(issuers):
+    _, data, issuer = leaf(issuers)
+    candidate = c.verify_access_certificate(
+        data, SERVER, issuer.certificate_der, now=NOW
+    )
+    digest = hashlib.sha256(data).hexdigest()
+    assert candidate == c.AccessCandidate(SERVER, AGENT, ENROLLMENT, digest)
+    with pytest.raises(FrozenInstanceError):
+        candidate.agent_id = OWNER  # type: ignore[misc]
+    assert c.is_accepted(candidate, digest)
+    # The same key and names in a new certificate are a different credential.
+    key = c.parse_certificate(data).public_key()
+    renewed = c.issue_certificate(
+        c.Identity(c.Role.ACCESS, AGENT, SERVER, ENROLLMENT),
+        cast(ec.EllipticCurvePublicKey, key),
+        issuer,
+        now=NOW,
+    )
+    other = c.verify_access_certificate(
+        renewed, SERVER, issuer.certificate_der, now=NOW
+    )
+    assert not c.is_accepted(other, digest)
+    for wrong in ("", digest.upper(), digest[:-1], digest + "0", "é" * 64):
+        assert not c.is_accepted(candidate, wrong)
+
+
+@pytest.mark.parametrize("role", [c.Role.PORTABLE, c.Role.SERVER_TLS])
+def test_another_role_is_not_an_access_candidate(issuers, role):
+    _, data, issuer = leaf(issuers, role)
+    with pytest.raises(c.CredentialError):
+        c.verify_access_certificate(data, SERVER, issuer.certificate_der, now=NOW)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        [],
+        ["access"],
+        ["access", "server"],
+        ["access", "enrollment", "server"],
+        ["access", "server", "enrollment", "extra"],
+        ["access", "server", "enrollment", "dns"],
+        ["dns", "server", "enrollment"],
+        ["bad-uuid", "server", "enrollment"],
+        ["access", "other-server", "enrollment"],
+    ],
+)
+def test_access_names_are_exact(issuers, names):
+    known = {
+        "access": f"urn:arbiter:access:{AGENT}",
+        "server": f"urn:arbiter:server:{SERVER}",
+        "enrollment": f"urn:arbiter:enrollment:{ENROLLMENT}",
+        "extra": f"urn:arbiter:enrollment:{OWNER}",
+        "bad-uuid": "urn:arbiter:access:agent",
+        "other-server": f"urn:arbiter:server:{OWNER}",
+    }
+    entries = [
+        (
+            x509.DNSName("localhost")
+            if name == "dns"
+            else x509.UniformResourceIdentifier(known[name])
+        )
+        for name in names
+    ]
+    issuer = issuers[1]
+    parent = c.parse_certificate(issuer.certificate_der)
+    key = ec.generate_private_key(ec.SECP256R1())
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(parent.subject)
+        .issuer_name(parent.subject)
+        .public_key(key.public_key())
+        .serial_number(1)
+        .not_valid_before(NOW - timedelta(minutes=1))
+        .not_valid_after(NOW + timedelta(days=1))
+        .add_extension(x509.BasicConstraints(False, None), critical=True)
+        .add_extension(c._key_usage(False), critical=True)
+        .add_extension(
+            x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=True
+        )
+    )
+    if entries:
+        builder = builder.add_extension(
+            x509.SubjectAlternativeName(entries), critical=True
+        )
+    data = builder.sign(issuer.private_key, hashes.SHA256()).public_bytes(
+        serialization.Encoding.DER
+    )
+    with pytest.raises(c.CredentialError):
+        c.verify_access_certificate(data, SERVER, issuer.certificate_der, now=NOW)
+
+
+def test_access_certificate_time_is_exact(issuers):
+    _, data, issuer = leaf(issuers)
+    cert = c.parse_certificate(data)
+    second = timedelta(seconds=1)
+    for when, valid in (
+        (cert.not_valid_before_utc - second, False),
+        (cert.not_valid_before_utc, True),
+        (cert.not_valid_after_utc, True),
+        (cert.not_valid_after_utc + second, False),
+    ):
+        if valid:
+            c.verify_access_certificate(data, SERVER, issuer.certificate_der, now=when)
+            continue
+        with pytest.raises(c.CredentialError):
+            c.verify_access_certificate(data, SERVER, issuer.certificate_der, now=when)

@@ -7,15 +7,23 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from OpenSSL import SSL
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding
+from OpenSSL import SSL, crypto
+
+from .credentials import AccessCandidate, verify_access_certificate
+from .pairing_identity import load_pairing_identity
 
 if TYPE_CHECKING:
     from .pairing_carrier import PairingProtocol
 
 CHUNK = 16384
 PARSE = 4096
+NATIVE_ALPN = b"arbiter-native-v1"
+MAX_NATIVE_HANDSHAKE = 32768
 
 
 class CarrierCredits:
@@ -198,8 +206,10 @@ class StreamCredits(CarrierCredits):
                 raise ValueError("Stream output exceeded limit")
 
     def reserve_worker(self, size: int, *, outbound: int = 0) -> None:
-        self.set_worker(size)
-        self.check(outbound)
+        with self.lock:
+            if size + outbound > self.maximum:
+                raise ValueError("Stream output exceeded limit")
+            self.worker = size
 
     def update_pending(
         self, size: int, *, worker: int | None = None, outbound: int = 0
@@ -214,7 +224,8 @@ class TLSStream:
     Waiter cancellation or disconnect closes the carrier while the running
     worker retains its lease, capacity slot, adapter input, and worker chunk
     credits until the worker thread actually exits. Outgoing BIO data drains
-    before any new input or application write.
+    before any new input or application write. Only one of ``read``, ``write``
+    and ``close`` runs at a time, so a caller finishes reading before it writes.
     """
 
     def __init__(self, carrier: PairingProtocol, connection: SSL.Connection) -> None:
@@ -239,12 +250,14 @@ class TLSStream:
 
         def receive() -> bytes:
             try:
-                return self.connection.recv(max(1, min(size, CHUNK)))
+                return self.connection.recv(min(size, CHUNK))
             except SSL.ZeroReturnError:
                 return b""
 
+        if size < 0:
+            raise ValueError("TLS read size must not be negative")
         with self._exclusive():
-            return await self._call(receive)
+            return await self._call(receive) if size else b""
 
     async def write(self, data: bytes | bytearray | memoryview) -> None:
         """Return when the carrier has taken every byte of ``data``."""
@@ -356,3 +369,87 @@ class TLSStream:
         if self._offset == len(self._input):
             self._input = b""  # Drop the adapter owner before another read.
             carrier.credits.set_adapter(0)
+
+
+def _native_connection(root: Path, found: list[AccessCandidate]) -> SSL.Connection:
+    """Load this server's certificate now, never once at startup."""
+    material = load_pairing_identity(root)
+    if material is None:
+        raise ValueError("Native identity unavailable")
+    credential, authority = material
+    context = SSL.Context(SSL.TLS_SERVER_METHOD)
+    context.set_min_proto_version(SSL.TLS1_3_VERSION)
+    context.set_max_proto_version(SSL.TLS1_3_VERSION)
+    context.set_options(SSL.OP_NO_TICKET)
+    context.set_session_cache_mode(SSL.SESS_CACHE_OFF)
+    context.use_certificate(x509.load_der_x509_certificate(credential.certificate_der))
+    context.use_privatekey(credential.private_key)
+    context.check_privatekey()
+
+    def select(_connection: SSL.Connection, protocols: list[bytes]) -> bytes:
+        if protocols != [NATIVE_ALPN]:
+            raise ValueError("Invalid native protocol")
+        return NATIVE_ALPN
+
+    def verify(
+        _connection: SSL.Connection,
+        certificate: crypto.X509,
+        _error: int,
+        depth: int,
+        _trusted: int,
+    ) -> bool:
+        # OpenSSL knows no issuer here, so its own verdict is always negative.
+        # The exact access profile decides instead, and it checks the signature.
+        # OpenSSL still proves that the client holds the private key.
+        if depth:
+            return False
+        data = certificate.to_cryptography().public_bytes(Encoding.DER)
+        # OpenSSL can ask more than once. Every answer is a complete check.
+        found[:] = [
+            verify_access_certificate(data, credential.identity.subject_id, authority)
+        ]
+        return True
+
+    context.set_alpn_select_callback(select)
+    context.set_verify(SSL.VERIFY_PEER | SSL.VERIFY_FAIL_IF_NO_PEER_CERT, verify)
+    connection = SSL.Connection(context, None)
+    connection.set_accept_state()
+    return connection
+
+
+class NativeTLS(TLSStream):
+    """An ordinary mutual TLS stream. ``candidate`` names the client.
+
+    The candidate is not an authorized caller yet. No HTTP header, outer TLS or
+    WebSocket value takes part in it.
+    """
+
+    candidate: AccessCandidate
+
+    @classmethod
+    async def accept(cls, carrier: PairingProtocol, root: Path) -> NativeTLS:
+        assert carrier.lease is not None
+        found: list[AccessCandidate] = []
+        connection = await carrier.responder._run(
+            carrier.lease, lambda: _native_connection(root, found)
+        )
+        stream = cls(carrier, connection)
+        # Client certificates may take 32 KiB. pyOpenSSL cannot set that limit,
+        # so it covers all client bytes that TLS takes in the handshake. A valid
+        # client needs far less, also with a chunk of early data right behind.
+        carrier.limits.max_handshake_bytes = min(
+            carrier.limits.max_handshake_bytes, carrier.received + MAX_NATIVE_HANDSHAKE
+        )
+        await stream._call(connection.do_handshake)
+        if (
+            connection.get_protocol_version() != SSL.TLS1_3_VERSION
+            or connection.get_alpn_proto_negotiated() != NATIVE_ALPN
+            # On the server side this list holds only certificates that the
+            # client added to its own. None is allowed.
+            or connection.get_peer_cert_chain()
+            or len(found) != 1
+        ):
+            raise ValueError("Invalid native handshake")
+        stream.candidate = found[0]
+        carrier.begin_stream()
+        return stream
