@@ -1,21 +1,33 @@
-"""Live enrollment state in the authority database: contact, revision and grants."""
+"""Live enrollment state in the authority database, and who may change or use it."""
 
 from __future__ import annotations
 
-from contextlib import closing
+import asyncio
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import threading
+import time
+from typing import TYPE_CHECKING
+from weakref import WeakValueDictionary
 
 from . import authority as a
-from .credentials import Identity, Role, parse_certificate, verify_certificate
+from .cli_errors import print_cli_error
+from .credentials import Role, parse_certificate, verify_access_certificate
 from .enrollment_receipt import MAX_RESULT, result_fields
 from .generations import ACTIVE, _control, _database
 from .prepared import PREPARED_TAG
 
+if TYPE_CHECKING:
+    from .pairing_carrier import PairingProtocol
+
 INACTIVITY = 180 * 86400
 PAGE_ROWS = 32
+# The complete time of a denial: its wait for running work and its commit.
+DENIAL_SECONDS = 5.0
 _PREVIOUS = [
     "enrollment_id",
     "prepared",
@@ -143,11 +155,10 @@ def _migrate(db: sqlite3.Connection, record: a.AuthorityRecord) -> None:
             ).fetchone()
             # The client may have been away until its certificate expired. So check
             # the certificate at its own start and not at the current time.
-            verify_certificate(
+            client = verify_access_certificate(
                 fields[4],
-                Identity(Role.ACCESS, ids[2], record.server_id, enrollment),
-                issuer_der=issuer,
-                issuer_id=record.server_id,
+                record.server_id,
+                issuer,
                 now=parse_certificate(fields[4]).not_valid_before_utc,
             )
             if (ids[0], ids[3], fields[0], binding) != (
@@ -155,7 +166,7 @@ def _migrate(db: sqlite3.Connection, record: a.AuthorityRecord) -> None:
                 enrollment,
                 issuer,
                 (enrollment,),
-            ):
+            ) or (client.agent_id, client.enrollment_id) != (ids[2], enrollment):
                 raise ValueError("enrollment identity mismatch")
             count += 1
         db.execute("DROP TABLE previous_enrollments")
@@ -216,7 +227,11 @@ def list_enrolled(root: Path, arguments: dict[str, object]) -> dict[str, object]
             (cursor[0], PAGE_ROWS + 1),
         )
         for enrollment, agent, selector, denied, cutoff, contact, raw in rows:
-            certificate = parse_certificate(result_fields(raw)[1][4])
+            try:
+                end = parse_certificate(result_fields(raw)[1][4]).not_valid_after_utc
+                expires = end.strftime("%Y-%m-%dT%H:%M:%SZ")
+            except (TypeError, ValueError):
+                expires = None
             grants: list[str] = []
             row = {
                 "enrollment_id": enrollment,
@@ -225,11 +240,12 @@ def list_enrolled(root: Path, arguments: dict[str, object]) -> dict[str, object]
                 "denied": bool(denied),
                 "inactive_after": cutoff,
                 "last_contact": contact,
-                "access_certificate_expires": certificate.not_valid_after_utc.strftime(
-                    "%Y-%m-%dT%H:%M:%SZ"
-                ),
+                "access_certificate_expires": expires,
                 "grants": grants,
             }
+            if agent is None or expires is None:
+                # Show it, so that the owner can still deny it by its ID.
+                row["damaged"] = True
             room -= len(json.dumps(row))
             if page and (room < 0 or len(page) == PAGE_ROWS):
                 return reply([enrollment, "", ""])
@@ -248,3 +264,211 @@ def list_enrolled(root: Path, arguments: dict[str, object]) -> dict[str, object]
                 grants.append(f"{plugin}/{account}")
                 sent = [plugin, account]
     return reply(None)
+
+
+@contextmanager
+def _reporting_busy(message: str) -> Iterator[None]:
+    try:
+        yield
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY:
+            raise a.AuthorityBusy(message) from exc
+        raise
+
+
+class Token:
+    """Permission to send to one enrollment, until its connection has ended."""
+
+    def __init__(
+        self, owner: Coordinator, enrollment: str, carrier: PairingProtocol
+    ) -> None:
+        self._owner, self._carrier = owner, carrier
+        self.enrollment = enrollment
+        self._revoked = False
+
+    def check(self) -> None:
+        """Call directly before a write, with no await in between."""
+        if self._revoked or self._owner.barrier == self.enrollment:
+            raise ValueError("Access is no longer permitted")
+
+    def revoke(self) -> None:
+        self._revoked = True
+        self._carrier.abort()  # Drops what the transport has not sent yet.
+
+    def end(self) -> None:
+        self._owner.tokens.discard(self)
+
+
+class Coordinator:
+    """Order the writers of one running authority against live permissions.
+
+    Any thread can reserve the one writer; it never waits. Tokens, the barrier
+    and the epochs belong to the event loop. A worker only reads an epoch, before
+    it reads the database.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._writing = self._denial_waits = False
+        # For each enrollment, how often this process took access away from it.
+        self._epochs: dict[str, int] = {}
+        self.barrier: str | None = None
+        self.tokens: set[Token] = set()
+
+    def _reserve(self, *, denial: bool = False) -> bool:
+        with self._lock:
+            if self._writing or (self._denial_waits and not denial):
+                return False
+            self._writing = True
+            return True
+
+    @contextmanager
+    def writer(self) -> Iterator[None]:
+        """Reserve the authority database for one change, or fail at once."""
+        if not self._reserve():
+            raise a.AuthorityBusy("authority state is busy; try again later")
+        try:
+            with _reporting_busy("authority state is busy; try again later"):
+                yield
+        finally:
+            self._writing = False
+
+    @property
+    def denial_waits(self) -> bool:
+        return self._denial_waits
+
+    @contextmanager
+    def denial_place(self) -> Iterator[None]:
+        """The one waiting place. While it is taken, no other work can start."""
+        with self._lock:
+            if self._denial_waits:
+                raise a.AuthorityBusy("another denial is waiting; try again later")
+            self._denial_waits = True
+        try:
+            yield
+        finally:
+            self._denial_waits = False
+
+    def epoch(self, enrollment: str) -> int:
+        return self._epochs.get(enrollment, 0)
+
+    def reserve_denial(self) -> bool:
+        return self._reserve(denial=True)
+
+    async def deny(
+        self, root: Path, enrollment: str, deadline: float
+    ) -> dict[str, object]:
+        """Run once, after ``reserve_denial``, and to its end."""
+        self.barrier = enrollment
+        try:
+            result = await asyncio.to_thread(_deny, root, enrollment, deadline)
+            self._epochs[enrollment] = self.epoch(enrollment) + 1
+            for token in tuple(self.tokens):
+                if token.enrollment == enrollment:
+                    token.revoke()
+            return result
+        finally:
+            self.barrier = None
+            self._writing = False
+
+    def admit(self, enrollment: str, epoch: int, carrier: PairingProtocol) -> None:
+        """Turn a snapshot, read after ``epoch``, into permission to send."""
+        if (
+            carrier.closed
+            or epoch != self.epoch(enrollment)
+            or enrollment == self.barrier
+        ):
+            raise a.AuthorityBusy("enrollment changed; try again")
+        carrier.token = Token(self, enrollment, carrier)
+        self.tokens.add(carrier.token)
+
+
+_coordinators: WeakValueDictionary[Path, Coordinator] = WeakValueDictionary()
+_coordinators_lock = threading.Lock()
+
+
+def coordinator(root: Path) -> Coordinator:
+    """The one coordinator of this authority directory in this process."""
+    root = root.expanduser().absolute()
+    root = root.parent.resolve() / root.name
+    with _coordinators_lock:
+        found = _coordinators.get(root)
+        if found is None:
+            found = _coordinators[root] = Coordinator()
+        return found
+
+
+def _deny(root: Path, enrollment: str, deadline: float) -> dict[str, object]:
+    unchanged = "authority state is busy; access was not changed"
+
+    def wait(db: sqlite3.Connection) -> None:
+        remaining = int((deadline - time.monotonic()) * 1000)
+        if remaining <= 0:
+            raise a.AuthorityBusy(unchanged)
+        db.execute(f"PRAGMA busy_timeout={remaining}")
+
+    active = _control(root / ACTIVE)
+    if a._running_record(root) is None or active is None:
+        raise a.AuthorityError("initialize server authority before denying a client")
+    path = _database(root, active["active"])
+    # Closing the connection rolls back whatever did not commit.
+    with (
+        _reporting_busy(unchanged),
+        closing(
+            sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None)
+        ) as db,
+    ):
+        db.execute("PRAGMA synchronous=FULL")
+        wait(db)
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT selector, agent_id FROM enrollments "
+            "LEFT JOIN agent_enrollments USING (enrollment_id) WHERE enrollment_id=?",
+            (enrollment,),
+        ).fetchone()
+        if row is None:
+            raise a.AuthorityError(
+                "no client has this enrollment ID; see enrollment list --enrolled"
+            )
+        changed = db.execute(
+            "UPDATE enrollments SET denied=1, live_revision=live_revision+1 "
+            "WHERE enrollment_id=? AND denied=0",
+            (enrollment,),
+        ).rowcount
+        wait(db)
+        db.commit()
+    return {
+        "initialized": True,
+        "enrollment_id": enrollment,
+        "selector": row[0],
+        "agent_id": row[1],
+        "denied": True,
+        "changed": bool(changed),
+    }
+
+
+def deny_cli(state_dir: Path, enrollment: str, *, notice: str, as_json: bool) -> int:
+    from .local_control import enrollment_request
+
+    try:
+        result = enrollment_request(state_dir, "deny", {"enrollment_id": enrollment})
+    except (FileNotFoundError, ConnectionRefusedError):
+        print_cli_error(
+            "The server is not running, so access was not changed. Start it and "
+            "try again.",
+            area="enrollment",
+        )
+        return 1
+    except TimeoutError:
+        print_cli_error(
+            "The server did not answer in time, so the result is unknown. Check it "
+            "with enrollment list --enrolled. A repeated denial does no harm.",
+            area="enrollment",
+        )
+        return 1
+    except (OSError, ValueError) as exc:
+        print_cli_error(str(exc), area="enrollment")
+        return 1
+    result["notice"] = notice
+    print(json.dumps(result, sort_keys=True, indent=None if as_json else 2))
+    return 0

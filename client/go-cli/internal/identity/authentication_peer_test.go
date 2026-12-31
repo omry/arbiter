@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -220,6 +221,40 @@ func TestPythonNativeHTTPPeer(t *testing.T) {
 		}
 		n = &NativeIdentity{ServerID: input.ServerID, authority: input.Authority,
 			access: input.Access, material: &Provisional{access: key.(*ecdsa.PrivateKey)}}
+	}
+	if input.Mode == "receipts-until-denied" {
+		// As ReconcileEnrollment does, but the server has moved since enrollment.
+		material, prepared, err := loadPrepared(filepath.Join(input.Directory, "enrolled"), input.Selector, time.Now().UTC(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fetch := func() bool {
+			stream, err := DialControl(context.Background(), input.URL,
+				PairingServer{ServerID: n.ServerID, AuthorityDER: n.authority}, 10*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			request, err := receiptRequest(material, prepared, stream.Exporter())
+			if err != nil {
+				t.Fatal(err)
+			}
+			reply, err := stream.Exchange(request)
+			return err == nil && bytes.Equal(reply, prepared.raw)
+		}
+		received := 0
+		for fetch() {
+			received++
+		}
+		if received == 0 {
+			t.Fatal("no receipt before the denial")
+		}
+		for range 3 {
+			if fetch() {
+				t.Fatal("receipt after the denial")
+			}
+		}
+		return
 	}
 	client := arbiterhttp.NewPrivateHTTPClient(func(ctx context.Context) (net.Conn, error) {
 		return n.dial(ctx, input.URL, input.Path)
