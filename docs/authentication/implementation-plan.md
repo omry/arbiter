@@ -1,7 +1,7 @@
 ---
 plan_key: arbiter-authentication
 slice_convention: hierarchical-v1
-slice_inventory: {"executable": false, "path": "slices.json", "sha256": "de57377201c7ab3c61a5176d56a034f8b0b15109c794faaaae9a515b7de0520a"}
+slice_inventory: {"executable": false, "path": "slices.json", "sha256": "05c50b3cdc4caf057e55c853f209573824be630d7f2db2c9309cd9ddbd0506c5"}
 ---
 
 # Authentication: milestone 3 implementation design

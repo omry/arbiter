@@ -4119,6 +4119,7 @@
           "server/tests/integration/test_authentication_peer.py",
           "server/tests/unit/test_app.py",
           "server/tests/unit/test_discovery_projections.py",
+          "server/tests/unit/test_enrollment_live.py",
           "server/tests/unit/test_main.py",
           "server/tests/unit/test_native_http_protocol.py",
           "server/tests/unit/test_services.py"
