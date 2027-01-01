@@ -99,6 +99,8 @@ class ConfigCheckIssue:
     message: str
     account: str | None = None
     policy: str | None = None
+    # The setting inside the account or policy, such as "limits.max_messages".
+    setting: str | None = None
 
 
 @dataclass(frozen=True)
