@@ -358,6 +358,21 @@ func TestPythonNativeHTTPPeer(t *testing.T) {
 		default:
 			t.Fatal("unexpected result: ", reply, err)
 		}
+	case "several-cut":
+		// The server takes the access away while all of these calls run.
+		results := make(chan error)
+		for range 3 {
+			go func() {
+				_, err := api.RunOperation(context.Background(), "echo:send",
+					map[string]any{"account": input.Account, "text": "blocked"})
+				results <- err
+			}()
+		}
+		for range 3 {
+			if err := <-results; !errors.As(err, &none) || none != (NativeNoReply{Sent: true}) {
+				t.Error("unexpected result: ", err)
+			}
+		}
 	case "no-file":
 		// The operation runs, but the server has no way to return a file.
 		_, err := api.RunOperation(context.Background(), "echo:send",

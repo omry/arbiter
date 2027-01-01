@@ -18,6 +18,7 @@ import ssl
 import subprocess
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, cast
 from uuid import uuid4
 
@@ -40,7 +41,7 @@ from arbiter_server.main import (
     _generate_self_signed_tls_certificate,
     main,
 )
-from arbiter_server import native_http
+from arbiter_server import live_authority, native_http, native_stream, services
 from arbiter_server.native_http import private_requests
 from arbiter_server.native_stream import NATIVE_ALPN, NativeTLS
 from arbiter_server.pairing_carrier import CONTROL_PATH, protocol_factory
@@ -366,13 +367,19 @@ def test_enrolled_client_uses_only_its_granted_account(
             artifact_store=ClosedArtifactStore(),
         )._app,
     )
-    handler = private_requests(
+    serve = private_requests(
         root,
         app.state.private_application,
         app.state.http_work,
         limits,
         max_body=1024 * 1024,
     )
+    carriers: list[Any] = []
+
+    async def handler(carrier):
+        carriers.append(carrier)  # Every connection that the client opens.
+        await serve(carrier)
+
     cert, key = tmp_path / "grants.pem", tmp_path / "grants.key"
     _generate_self_signed_tls_certificate(
         cert_path=cert, key_path=key, names=("127.0.0.1",)
@@ -416,14 +423,29 @@ def test_enrolled_client_uses_only_its_granted_account(
         client("granted")
         client("no-file")
         client("hidden", "other")
-        assert operator("grant", "remove", *grant)["result"] == "removed"
+        # Three calls run on three connections. All of them lose the access at
+        # once, although the upstream still blocks. None is sent again.
+        plugin.finish.clear()
+        before = len(carriers)
+        with ThreadPoolExecutor(1) as pool:
+            several = pool.submit(client, "several-cut")
+            try:
+                wait_until(lambda: len(plugin.calls) == 5 or several.done())
+                assert not several.done(), several.exception()
+                assert operator("grant", "remove", *grant)["result"] == "removed"
+                several.result()
+                assert len(carriers) == before + 3
+                assert len(app.state.http_work._pool._pending) == 3
+            finally:
+                plugin.finish.set()
         client("hidden")
         client("nothing-shown")
         operator("grant", "add", *grant)
         operator("deny", *exact)
         client("no-access")
     assert plugin.calls == [
-        {"account": "primary", "text": text} for text in (SECRET, "a file")
+        {"account": "primary", "text": text}
+        for text in (SECRET, "a file", "blocked", "blocked", "blocked")
     ]
     assert not list(tmp_path.glob("**/artifacts"))
 
@@ -454,6 +476,20 @@ def enroll_access(root):
         )
         db.commit()
     return access
+
+
+def local_grant(root, access):
+    """Grant the one configured account while the server does not run yet."""
+    active = generations._control(root / generations.ACTIVE)
+    assert active is not None
+    with contextlib.closing(
+        sqlite3.connect(generations._database(root, active["active"]))
+    ) as db:
+        db.execute(
+            "INSERT INTO enrollment_grants VALUES (?, 'echo', 'primary')",
+            (access.enrollment_id,),
+        )
+        db.commit()
 
 
 def run_http_peer(tmp_path, fields):
@@ -860,6 +896,406 @@ def test_go_request_owns_one_worker(
     # A request that missed its deadline never got past its body.
     if mode in {"silent-body", "drip-body"}:
         assert not finished
+
+
+class SocketClient:
+    """An enrolled client on a plain socket that stops wherever a test wants."""
+
+    def __init__(self, port, access, opened):
+        self.raw = socket.create_connection(("127.0.0.1", port), timeout=20)
+        opened.callback(self.raw.close)
+        self.ws = WSConnection(ConnectionType.CLIENT)
+        self.tls = client_connection(NATIVE_ALPN, access=access)
+        self.raw.sendall(
+            self.ws.send(events.Request(host="localhost", target=CONTROL_PATH))
+        )
+        self.accepted = False
+        while not self.accepted:
+            assert not self.take()
+
+    def take(self):
+        """Read once. Return whether the server has ended the connection."""
+        try:
+            data = self.raw.recv(65536)
+        except ConnectionError:
+            return True
+        self.ws.receive_data(data or None)
+        for event in self.ws.events():
+            if isinstance(event, events.BytesMessage):
+                self.tls.bio_write(event.data)
+            elif isinstance(event, events.AcceptConnection):
+                self.accepted = True
+            elif isinstance(event, events.CloseConnection):
+                return True
+        return not data
+
+    def flush(self):
+        with contextlib.suppress(SSL.WantReadError):
+            while True:
+                frame = events.BytesMessage(data=self.tls.bio_read(16384))
+                self.raw.sendall(self.ws.send(frame))
+
+    def hello(self):
+        with contextlib.suppress(SSL.WantReadError):
+            self.tls.do_handshake()
+        self.flush()
+
+    def connect(self):
+        while True:
+            try:
+                self.tls.do_handshake()
+                break
+            except SSL.WantReadError:
+                self.flush()
+                assert not self.take()
+        self.flush()
+        return self
+
+    def send(self, data):
+        self.tls.send(data)
+        self.flush()
+
+    def reply(self):
+        """All that the server sends until it ends the connection."""
+        body, ended = b"", False
+        while not ended:
+            ended = self.take()
+            with contextlib.suppress(SSL.WantReadError, SSL.ZeroReturnError):
+                while True:
+                    body += self.tls.recv(65536)
+        return body
+
+
+def send_request(text, account="primary"):
+    """The header and the body of one call."""
+    body = json.dumps({"args": {"account": account, "text": text}}).encode()
+    return (
+        b"POST /api/v1/operations/echo:send HTTP/1.1\r\nHost: a\r\n"
+        b"Content-Length: %d\r\n\r\n" % len(body)
+    ), body
+
+
+def wait_until(condition):
+    deadline = time.monotonic() + 20
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def take_away(root, change, access):
+    """Run the operator's command against the running server."""
+    arguments = {"enrollment_id": access.enrollment_id}
+    if change == "grant":
+        arguments["grant"] = "echo/primary"
+    command = "deny" if change == "deny" else "grant-remove"
+    done = local_control.enrollment_request(root, command, arguments)
+    assert done["changed"] is True
+
+
+@contextmanager
+def private_server(tmp_path):
+    """The private application behind a real listener, with live clients."""
+    root = tmp_path / "server" / "authority"
+    authority.initialize_authority(root, recovery_file=tmp_path / "operator.json")
+    limits, plugin = NativeTransportLimitsConfig(), SendPlugin()
+    limits.request_receive_timeout = 120  # A test machine can be slow.
+    limits.handshake_timeout_seconds = 60
+    app = cast(
+        Starlette, _client(tmp_path, native_transport=limits, plugin=plugin)._app
+    )
+    *clients, spare = [enroll_access(root) for _ in range(3)]
+    for access in clients:
+        local_grant(root, access)
+    handler = private_requests(
+        root,
+        app.state.private_application,
+        app.state.http_work,
+        limits,
+        max_body=1024 * 1024,
+    )
+    with (
+        live_server(
+            app,
+            http=app.state.native_http_protocol,
+            ws=protocol_factory(
+                app.state.pairing_responder, limits, continue_stream=handler
+            ),
+        ) as port,
+        contextlib.ExitStack() as opened,  # Sockets and gates, also on failure.
+    ):
+        opened.callback(plugin.finish.set)
+        yield SimpleNamespace(
+            root=root,
+            port=port,
+            plugin=plugin,
+            limits=limits,
+            clients=clients,
+            spare=spare,
+            opened=opened,
+            leases=app.state.pairing_responder._leases,
+            pool=app.state.http_work._pool,
+        )
+
+
+@pytest.mark.parametrize("change", ["deny", "grant"])
+@pytest.mark.parametrize("moment", ["admission", "body", "dispatch"])
+def test_change_stops_a_real_connection_before_the_plugin(
+    tmp_path, private_windows_test_parent, monkeypatch, moment, change
+):
+    """Each connection waits at one exact point while the real command commits."""
+    waiting, go_on = threading.Semaphore(0), threading.Event()
+
+    def gate(original):
+        def gated(*args):
+            result = original(*args)
+            waiting.release()
+            assert go_on.wait(60)
+            return result
+
+        return gated
+
+    if moment == "admission":  # The snapshot is read, but it is no token yet.
+        gated = gate(native_http.read_permission)
+        monkeypatch.setattr(native_http, "read_permission", gated)
+    elif moment == "dispatch":  # The account is bound. The last check follows.
+        gated = gate(services._validate_operation_arguments)
+        monkeypatch.setattr(services, "_validate_operation_arguments", gated)
+    else:
+        original = native_http._PrivateRequest._read_body
+
+        async def reading(private):
+            waiting.release()
+            return await original(private)
+
+        monkeypatch.setattr(native_http._PrivateRequest, "_read_body", reading)
+    with private_server(tmp_path) as server:
+        server.opened.callback(go_on.set)
+        peers = []
+        head, body = send_request(moment)
+        for access in server.clients:
+            peer = SocketClient(server.port, access, server.opened).connect()
+            peer.send(head + (b"" if moment == "body" else body))
+            peers.append(peer)
+        for _ in peers:
+            assert waiting.acquire(timeout=20)
+        affected, bystander = peers
+        take_away(server.root, change, server.clients[0])
+        assert not server.plugin.calls
+        # Nothing binds the first request to an account before its body is here.
+        lives_on = moment == "body" and change == "grant"
+        # Before its admission it is no request yet, and the old snapshot fails.
+        if moment != "admission" and not lives_on:
+            assert affected.reply() == b""  # At once, while its worker waits.
+        go_on.set()
+        if moment == "body":
+            bystander.send(body)
+            if lives_on:
+                affected.send(body)
+        if moment == "admission":
+            assert affected.reply() == b""
+        if lives_on:  # It learns no more than that the account is unknown.
+            assert affected.reply().startswith(b"HTTP/1.1 404 ")
+        assert bystander.reply().startswith(b"HTTP/1.1 200 ")
+        assert [call["text"] for call in server.plugin.calls] == [moment]
+        wait_until(lambda: not server.leases and not server.pool._pending)
+
+
+@pytest.mark.parametrize("end", ["commit", "rollback"])
+@pytest.mark.parametrize("change", ["deny", "grant"])
+def test_no_call_starts_while_a_change_is_being_saved(
+    tmp_path, private_windows_test_parent, monkeypatch, change, end
+):
+    """The last check meets the change before the database has decided."""
+    waiting, go_on = threading.Semaphore(0), threading.Event()
+    original = services._validate_operation_arguments
+
+    def gated(*args):
+        result = original(*args)
+        if args[2]["text"] == "first":
+            waiting.release()
+            assert go_on.wait(60)
+        return result
+
+    monkeypatch.setattr(services, "_validate_operation_arguments", gated)
+    monkeypatch.setattr(local_control, "DENIAL_SECONDS", 3 if end == "rollback" else 8)
+    with private_server(tmp_path) as server, ThreadPoolExecutor(1) as pool:
+        server.opened.callback(go_on.set)
+        peers = [
+            SocketClient(server.port, access, server.opened).connect()
+            for access in server.clients
+        ]
+        for peer in peers:
+            peer.send(b"".join(send_request("first")))
+        for _ in peers:
+            assert waiting.acquire(timeout=20)
+        affected, bystander = peers
+        owner = live_authority.coordinator(server.root)
+        active = generations._control(server.root / generations.ACTIVE)
+        assert active is not None
+        path = generations._database(server.root, active["active"])
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as reader:
+            # An open read keeps the commit waiting, but not the change before it.
+            reader.execute("BEGIN")
+            reader.execute("SELECT * FROM enrollments").fetchall()
+            command = pool.submit(take_away, server.root, change, server.clients[0])
+            wait_until(lambda: owner.barrier is not None)
+            go_on.set()
+            assert affected.reply() == b""
+            assert bystander.reply().startswith(b"HTTP/1.1 200 ")
+            assert len(server.plugin.calls) == 1 and not command.done()
+            if end == "rollback":
+                with pytest.raises(authority.AuthorityError, match="not changed"):
+                    command.result()
+        if end == "commit":
+            command.result()
+        wait_until(lambda: not server.leases and not server.pool._pending)
+        # The stopped call never comes back. A new one meets the final state.
+        again = SocketClient(server.port, server.clients[0], server.opened).connect()
+        again.send(b"".join(send_request("again")))
+        expected = {"deny": b"", "grant": b"HTTP/1.1 404 "}[change]
+        if end == "rollback":
+            expected = b"HTTP/1.1 200 "
+        assert again.reply()[:13] == expected
+        texts = ["first"] + ["again"] * (end == "rollback")
+        assert [call["text"] for call in server.plugin.calls] == texts
+
+
+@pytest.mark.parametrize("change", ["deny", "grant", "disconnect"])
+def test_eight_real_calls_keep_everything_until_they_end(
+    tmp_path, private_windows_test_parent, change
+):
+    with private_server(tmp_path) as server:
+        client, other = server.clients
+        server.plugin.finish.clear()
+        peers = [
+            SocketClient(server.port, client, server.opened).connect() for _ in range(8)
+        ]
+        for peer in peers:
+            peer.send(b"".join(send_request("running")))
+        wait_until(lambda: len(server.plugin.calls) == 8)
+        if change == "disconnect":
+            for peer in peers:
+                peer.raw.close()
+        else:
+            take_away(server.root, change, client)
+            for peer in peers:
+                assert peer.reply() == b""
+        wait_until(lambda: all(lease._closed for lease in server.leases))
+        # Another client finds no worker, so none was given back too early.
+        refused = SocketClient(server.port, other, server.opened).connect()
+        refused.send(b"".join(send_request("refused")))
+        assert refused.reply() == b""
+        wait_until(lambda: len(server.leases) == 8)
+        assert len(server.pool._pending) == 8
+        server.plugin.finish.set()
+        wait_until(lambda: not server.leases and not server.pool._pending)
+        again = SocketClient(server.port, other, server.opened).connect()
+        again.send(b"".join(send_request("again")))
+        assert again.reply().startswith(b"HTTP/1.1 200 ")
+        texts = [call["text"] for call in server.plugin.calls]
+        assert texts == ["running"] * 8 + ["again"]
+
+
+@pytest.mark.parametrize("change", ["deny", "grant", "disconnect"])
+def test_change_works_while_everything_is_in_use(
+    tmp_path, private_windows_test_parent, monkeypatch, change
+):
+    """All carriers, handshakes, crypto workers and operation workers are taken."""
+    hold, release, held = threading.Event(), threading.Event(), []
+    original = native_stream._native_connection
+
+    def connection(*args):
+        if hold.is_set():
+            held.append(True)
+            assert release.wait(60)
+        return original(*args)
+
+    monkeypatch.setattr(native_stream, "_native_connection", connection)
+    read_body, reading_body = native_http._PrivateRequest._read_body, []
+
+    async def read(private):
+        reading_body.append(private.body_bytes)
+        return await read_body(private)
+
+    monkeypatch.setattr(native_http._PrivateRequest, "_read_body", read)
+
+    def health():
+        connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=20)
+        with contextlib.closing(connection):
+            connection.request("GET", HEALTH_ROUTE)
+            return connection.getresponse().status
+
+    with private_server(tmp_path) as server:
+        server.opened.callback(release.set)
+        limits, pool, leases = server.limits, server.pool, server.leases
+        assert (limits.max_connections, limits.max_handshakes) == (16, 4)
+        assert pool._maximum == 8
+        client, other = server.clients
+
+        def peer(access):
+            return SocketClient(server.port, access, server.opened)
+
+        idle = [peer(other).connect() for _ in range(4)]
+        server.plugin.finish.clear()
+        running = [peer(client).connect() for _ in range(6)]
+        bystander = peer(other).connect()
+        for each in (*running, bystander):
+            each.send(b"".join(send_request("running")))
+        wait_until(lambda: len(server.plugin.calls) == 7)
+        head, body = send_request("late body")
+        reading = peer(client).connect()
+        reading.send(head + body[:5])
+        wait_until(lambda: reading_body[-1:] == [5])
+        assert len(pool._pending) == 8
+        # Only the operation workers are busy: health and a denial still work.
+        assert health() == 200
+        take_away(server.root, "deny", server.spare)
+        hold.set()
+        handshakes = [peer(other) for _ in range(4)]
+        for each in handshakes:
+            each.hello()
+        wait_until(lambda: len(held) == 4)
+        assert len(leases) == 16 and len(pool._pending) == 8
+        with socket.create_connection(("127.0.0.1", server.port), timeout=20) as full:
+            # The server can refuse it even before it has read anything.
+            refusal = b""
+            with contextlib.suppress(ConnectionError):
+                upgrade = events.Request(host="localhost", target=CONTROL_PATH)
+                full.sendall(WSConnection(ConnectionType.CLIENT).send(upgrade))
+                while data := full.recv(64):
+                    refusal += data
+            assert not refusal or refusal.startswith(b"HTTP/1.1 503 ")
+        if change == "disconnect":
+            for each in (*running, reading):
+                each.raw.close()
+        else:
+            take_away(server.root, change, client)
+            # Nothing but the end of the connection reaches the client.
+            for each in running if change == "grant" else (*running, reading):
+                assert each.reply() == b""
+        # The worker that only read a body is free. Those in a call are not,
+        # and they keep the slots of their closed connections too.
+        left = 8 if change == "grant" else 7
+        wait_until(lambda: len(pool._pending) == left)
+        wait_until(lambda: len(leases) == left + 8)
+        assert health() == 200
+        assert (len(pool._pending), len(leases)) == (left, left + 8)
+        release.set()
+        server.plugin.finish.set()
+        assert bystander.reply().startswith(b"HTTP/1.1 200 ")
+        if change == "grant":
+            reading.send(body[5:])
+            assert reading.reply().startswith(b"HTTP/1.1 404 ")
+        for each in (*idle, *handshakes):
+            each.connect().send(b"".join(send_request("after")))
+            assert each.reply().startswith(b"HTTP/1.1 200 ")
+        wait_until(lambda: not leases and not pool._pending)
+        again = peer(client).connect()
+        again.send(b"".join(send_request("again")))
+        status = {"grant": b"HTTP/1.1 404 ", "disconnect": b"HTTP/1.1 200 "}
+        assert again.reply()[:13] == status.get(change, b"")
+    texts = ["running"] * 7 + ["after"] * 8 + ["again"] * (change == "disconnect")
+    assert [call["text"] for call in server.plugin.calls] == texts
 
 
 @pytest.mark.parametrize("polite", [False, True], ids=["hangs-up", "says-close"])
