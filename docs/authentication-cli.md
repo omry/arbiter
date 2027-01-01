@@ -188,19 +188,31 @@ for private test peers only. The server decides in this order:
   the operation does not run.
 - If that happens while the operation runs, the operation goes on, because it may
   already have had an effect. The client gets no result.
+- If that happens while the reply is on its way, the server drops everything that it
+  has not sent yet and closes the connection. This also ends the reply to a client
+  that reads slowly. What has already left the server cannot be called back. So
+  treat a reply that stops early as no result, and check before you repeat the
+  operation.
 
 Before a denial reports success, the server ends every request that it has already
 accepted from this client, on all of its connections. The removal of a grant does
 the same for the requests that use this grant. A request that the server has not
 accepted yet is checked against the new state, and refused if that does not allow
 it. This also works while all private connections and all operation workers are in
-use.
+use. An operation that had already passed its last check can still start or finish
+after the command has reported success. Its result goes nowhere.
+
+While such a change is being saved, the server sends nothing to the connections that
+it affects. A reply that needs to go on at that moment is lost, also if the change
+then fails.
 
 An operation that already runs keeps its worker and its connection slot until it
 ends, and the server never starts it a second time. If such operations take all
 workers, requests of other clients end without a reply until one is free. Health
 requests and local commands still work, unless the computer itself has no resources
-left.
+left. Local commands keep their own time limit, and can say that the state is busy.
+A server that stops does not wait for these operations. But a new server cannot use
+the same state until the last of them has ended or the old process is gone.
 
 The client can also ask over this connection what is available. It uses the same
 paths as the existing API, but the replies contain only its own accounts, their
@@ -234,9 +246,25 @@ account.
 A private request also updates the last contact and moves the cutoff to 180 days
 after it, at most once an hour. This never revives a denied or inactive client,
 and a request never fails because of it. For each private request of a verified
-client the server log has one line with the enrollment ID and the outcome, for
-example `status 200`, `not permitted`, `busy` or `access removed`. It has no key,
-no account and no content.
+client the server log has one line with the enrollment ID and the outcome. It has no
+key, no account and no content. The outcomes are:
+
+- `status 200` or another status: the server sent this complete reply. The log cannot
+  show that it arrived.
+- `not permitted`: the enrollment gives no access.
+- `busy`: no worker was free, a change of the access was being saved or had just
+  been saved, or the database did not answer in time.
+- `access removed`: a denial or the removal of a grant ended the request.
+- `error`: the server failed before it had sent a complete reply. Another log line
+  says where the server failed, without any content.
+- `no reply`: the connection ended first. For example, the client sent something
+  invalid, was too slow, or hung up.
+- `status 200, then access removed`, and the same with `busy`, `error` or
+  `connection ended`: the server had begun to send this reply. The client can have
+  nothing, a part, or even all of it.
+
+Only a status tells that the operation was answered. After every other outcome the
+operation may still have run.
 
 Only one change of this database runs at a time. Any other change that is not a
 denial fails at once and says that the state is busy. A read in a running server

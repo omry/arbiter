@@ -317,12 +317,16 @@ class Token:
         self.available = set(available)
         self.grants: set[Grant] = set()
         self.revoked = self.ended = self.waited = False
+        # A worker of this request runs. It can end after the connection.
+        self.working = False
 
     def check(self) -> None:
         """Call directly before a write, with no await in between."""
-        # Nobody revokes a token that has ended, so it permits nothing.
-        if self.revoked or self.ended:
+        if self.revoked:
             raise NotPermitted("Access is no longer permitted")
+        # A carrier is closed a moment before its connection reports its end.
+        if self.ended or self._carrier.closed:
+            raise ValueError("The connection has ended")
         enrollment, grant = self._owner.barrier or (None, None)
         if enrollment == self.enrollment and (grant is None or grant in self.grants):
             self.waited = True  # For the log: the change can still roll back.
@@ -377,8 +381,20 @@ class Token:
             self.available.discard(grant)
 
     def end(self) -> None:
+        """The connection has ended. Nothing may start or go out any more."""
         self.ended = True
-        self._owner.tokens.discard(self)
+        self._retire()
+
+    def worker_ended(self) -> None:
+        """Any thread can call this."""
+        self.working = False
+        self._retire()
+
+    def _retire(self) -> None:
+        # Each end sets its own field first, so the last one sees the other.
+        with self._owner._lock:
+            if self.ended and not self.working:
+                self._owner.tokens.discard(self)
 
 
 @dataclass(frozen=True)
@@ -397,7 +413,7 @@ class Coordinator:
 
     Any thread can reserve the one writer; it never waits. Tokens, the barrier
     and the epochs belong to the event loop. A worker only reads an epoch, before
-    it reads the database.
+    it reads the database, and takes out its own token when it ends last.
     """
 
     def __init__(self) -> None:
@@ -460,7 +476,9 @@ class Coordinator:
             )
             if result["changed"]:
                 self._epochs[enrollment] = self.epoch(enrollment) + 1
-            for token in tuple(self.tokens):
+            with self._lock:  # A worker can take out its token.
+                tokens = tuple(self.tokens)
+            for token in tokens:
                 if token.enrollment == enrollment:
                     token.lose(grant)
             return result
@@ -483,7 +501,8 @@ class Coordinator:
         ):
             raise a.AuthorityBusy("enrollment changed; try again")
         token = carrier.token = Token(self, enrollment, carrier, grants)
-        self.tokens.add(token)
+        with self._lock:
+            self.tokens.add(token)
         return token
 
 

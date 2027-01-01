@@ -6,6 +6,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
+from functools import partial
 import threading
 from typing import Any, TypeVar
 
@@ -27,7 +28,7 @@ class BlockingOperationPool:
         self._maximum = maximum
         self._slots = threading.BoundedSemaphore(maximum)
         self._state_lock = threading.Lock()
-        self._pending: set[Future[Any]] = set()
+        self._pending: dict[Future[Any], Callable[[], None] | None] = {}
         self._waiting: deque[Future[None]] = deque()
         self._closed = False
 
@@ -42,6 +43,8 @@ class BlockingOperationPool:
 
         ``wait`` is for a later step of work that was already admitted. The
         step then takes a worker in arrival order instead of being refused.
+        ``on_finished`` runs once, when the work has really ended, and before the
+        caller gets its result.
         """
         try:
             await self._acquire(wait)
@@ -51,11 +54,9 @@ class BlockingOperationPool:
             raise
         future: Future[Result] = Future()
         future.add_done_callback(self._finished)
-        if on_finished is not None:
-            future.add_done_callback(lambda _future: on_finished())
         try:
             with self._state_lock:
-                self._pending.add(future)
+                self._pending[future] = on_finished
                 if self._closed:
                     raise RuntimeError("Operation pool is shut down")
                 # A blocked operation must not hold the interpreter open after
@@ -118,8 +119,10 @@ class BlockingOperationPool:
         with self._state_lock:
             if future not in self._pending:
                 return
-            self._pending.remove(future)
+            on_finished = self._pending.pop(future)
         self._release()
+        if on_finished is not None:
+            on_finished()
 
     def _execute(self, future: Future[Result], operation: Callable[[], Result]) -> None:
         if not future.set_running_or_notify_cancel():
@@ -127,13 +130,15 @@ class BlockingOperationPool:
         try:
             result = operation()
         except BaseException as exc:
-            self._finished(future)
-            future.set_exception(exc)
+            publish = partial(future.set_exception, exc)
         else:
-            # A completed Future can wake its waiter before its callbacks run.
-            # Return capacity before publishing completion to that waiter.
+            publish = partial(future.set_result, result)
+        # A completed Future can wake its waiter before its callbacks run. Return
+        # all that this work used before publishing completion to that waiter.
+        try:
             self._finished(future)
-            future.set_result(result)
+        finally:
+            publish()
 
     def close(self) -> None:
         with self._state_lock:

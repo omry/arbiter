@@ -30,7 +30,7 @@ from arbiter_server.http_work import HTTPWork
 from arbiter_server.main import build_server
 from arbiter_server.errors import OperationError, OperationValidationError
 from arbiter_server import native_http
-from arbiter_server.native_http import serve_request
+from arbiter_server.native_http import _PrivateRequest, serve_request
 from arbiter_server.services import (
     CapabilityDescriptor,
     OperationDescriptor,
@@ -323,6 +323,7 @@ def _client(
     max_artifact_count: int | None = None,
     max_blocking_workers: int | None = None,
     native_transport: Any = None,
+    accounts: tuple[str, ...] = ("primary",),
     **internal: Any,
 ) -> ASGIClient:
     cfg = AppConfig()
@@ -340,13 +341,14 @@ def _client(
         cfg.arbiter.limits.max_blocking_workers = max_blocking_workers
     cfg.arbiter.account = {
         "echo": {
-            "primary": {
+            account: {
                 "policy": "primary_policy",
                 "description": "Primary echo account.",
                 "guidance": "Use for smoke tests.",
                 "password": "${oc.env:ARB_TEST_PASSWORD_DOES_NOT_EXIST}",
                 "access": private_value,
             }
+            for account in accounts
         }
     }
     cfg.arbiter.policy = {
@@ -1453,7 +1455,7 @@ class PrivateStream:
         self.parts, self.hang = list(parts), hang
         self.sent, self.reads, self.closed = bytearray(), 0, False
         self.holds, self.carrier, self.lease = 0, self, self
-        self.discard_input = False
+        self.discard_input, self.token = False, cast(Any, None)
         self.remaining_seconds, self.deadlines = 7.0, []
 
     def set_deadline(self, seconds):
@@ -1481,6 +1483,9 @@ class PrivateStream:
 
     async def close(self):
         self.closed = True
+
+    def abort(self):
+        """A real carrier also cancels its task."""
 
 
 class Sink:
@@ -1517,11 +1522,9 @@ def serve_private(stream, sink, *, workers=1, max_body=64, max_headers=1024):
         try:
             await asyncio.wait_for(
                 serve_request(
-                    cast(Any, stream),
+                    _PrivateRequest(cast(Any, stream), max_headers, max_body),
                     sink,
                     work,
-                    max_headers=max_headers,
-                    max_body=max_body,
                 ),
                 5,
             )
@@ -1719,7 +1722,7 @@ def test_private_request_on_a_real_carrier(mode):
 
         async def handler(carrier):
             stream = await _accept(carrier)
-            await serve_request(stream, app, work, max_headers=1024, max_body=1 << 20)
+            await serve_request(_PrivateRequest(stream, 1024, 1 << 20), app, work)
 
         owner, carrier, transport, client = _stream(handler)
         instance = []
@@ -1833,7 +1836,7 @@ def test_private_deadlines_on_a_real_carrier(mode, monkeypatch):
 
         async def handler(carrier):
             stream = await _accept(carrier)
-            await serve_request(stream, app, work, max_headers=1024, max_body=1 << 20)
+            await serve_request(_PrivateRequest(stream, 1024, 1 << 20), app, work)
 
         owner, carrier, transport, client = _stream(
             # Only the first three modes wait for this one.
@@ -1994,7 +1997,7 @@ def test_private_request_without_a_free_worker_gets_nothing():
         try:
             with pytest.raises(OperationError, match="capacity is full"):
                 await serve_request(
-                    cast(Any, stream), sink, work, max_headers=1024, max_body=64
+                    _PrivateRequest(cast(Any, stream), 1024, 64), sink, work
                 )
             assert stream.reads == 1 and not stream.sent and not stream.closed
             assert not sink.scopes and not stream.holds
@@ -2037,7 +2040,7 @@ def test_cancelled_private_request_keeps_its_worker_until_it_ends(blocked):
 
         stream = PrivateStream(PRIVATE_HEAD + b"Content-Length: 5\r\n\r\n", hang=True)
         task = asyncio.create_task(
-            serve_request(cast(Any, stream), app, work, max_headers=1024, max_body=64)
+            serve_request(_PrivateRequest(cast(Any, stream), 1024, 64), app, work)
         )
         await entered.wait()
         task.cancel()

@@ -290,10 +290,19 @@ class TLSStream:
         finally:
             self._calling = False
 
+    def _check_access(self) -> None:
+        """Call when a wait for output has ended, also if no write follows.
+
+        Output that meets a pending change ends, even if the change is rolled
+        back before the next write.
+        """
+        if self.carrier.token is not None:
+            self.carrier.token.check()
+
     async def _pump(self, operation: Callable[[], Any]) -> Any:
         carrier, connection = self.carrier, self.connection
         assert carrier.lease is not None
-        first, drained = True, False
+        first, drained, sending = True, False, False
         result: Any = None
         wants: str | None = None
         while True:
@@ -331,9 +340,13 @@ class TLSStream:
             if first:
                 result, wants = value, need
                 first = False
+            sending = sending or chunk is not None
+            if sending:
+                self._check_access()
             if chunk is not None:
                 drained = True
                 await carrier.send(chunk)
+                self._check_access()
                 del chunk
                 carrier.credits.set_worker(0)
                 continue
