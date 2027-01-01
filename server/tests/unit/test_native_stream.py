@@ -21,7 +21,7 @@ import pytest
 from wsproto import ConnectionType, WSConnection, events
 
 from arbiter_server import credentials
-from arbiter_server.authority import initialize_authority
+from arbiter_server.authority import AuthorityBusy, initialize_authority
 from arbiter_server.enrollment import EnrollmentRequests
 from arbiter_server.errors import OperationError
 from arbiter_server.limits import NativeTransportLimitsConfig as Limits
@@ -1455,6 +1455,109 @@ def test_stream_reads_writes_and_closes_over_real_tls():
             assert seen == upload and peer.data == download
             # The TLS close came before the WebSocket close.
             assert peer.ended
+        finally:
+            await _finish(owner, carrier)
+
+    asyncio.run(run())
+
+
+def test_next_step_starts_as_soon_as_the_last_one_has_its_result(monkeypatch):
+    """A slow worker thread must not make the connection look busy to itself."""
+    wrap = asyncio.wrap_future
+
+    def late(future, **options):
+        deadline = time.monotonic() + 5
+        while not future.done():
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+        return wrap(future, **options)
+
+    async def run():
+        async def handler(carrier):
+            stream = await _accept(carrier)
+            finished = owner._finished
+
+            def slowly(lease):
+                time.sleep(0.02)
+                finished(lease)
+
+            monkeypatch.setattr(owner, "_finished", slowly)
+            monkeypatch.setattr(asyncio, "wrap_future", late)
+            await stream.write(b"x" * 3 * CHUNK)
+            await stream.close()
+
+        owner, carrier, transport, client = _stream(handler)
+        peer = Peer(carrier, transport, client)
+        try:
+            peer.poll()
+            await peer.until(lambda: peer.ended)
+            assert peer.data == b"x" * 3 * CHUNK
+        finally:
+            monkeypatch.undo()
+            await _finish(owner, carrier)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("wait", ["encryption", "transport", "last-step"])
+def test_output_ends_if_a_change_was_pending_when_its_wait_ended(monkeypatch, wait):
+    """The change is rolled back before anything else could be written."""
+    pending, steps, ended = False, [], []
+
+    def check():
+        if pending:
+            raise AuthorityBusy("pending")
+
+    def change_during_the_next_turn():
+        nonlocal pending
+        pending = True
+        asyncio.get_running_loop().call_soon(cast(Any, rolled_back))
+
+    def rolled_back():
+        nonlocal pending
+        pending = False
+
+    async def run():
+        async def handler(carrier):
+            stream = await _accept(carrier)
+            token = SimpleNamespace(check=check, end=lambda: None)
+            carrier.token = cast(Any, token)
+            run_step, write = carrier.responder._run, carrier._write
+
+            async def step(lease, operation):
+                result = await run_step(lease, operation)
+                steps.append(result[2])
+                if len(steps) == {"encryption": 1, "last-step": 2}.get(wait):
+                    change_during_the_next_turn()
+                return result
+
+            def writing(event):
+                write(event)
+                if wait == "transport":
+                    carrier.pause_writing()
+
+            monkeypatch.setattr(carrier.responder, "_run", step)
+            monkeypatch.setattr(carrier, "_write", writing)
+            with pytest.raises(AuthorityBusy):
+                await stream.write(b"reply")
+            ended.append(carrier.closed)
+
+        owner, carrier, transport, client = _stream(handler)
+        peer = Peer(carrier, transport, client)
+        deadline = time.monotonic() + 8
+        try:
+            while not ended:
+                assert time.monotonic() < deadline
+                if not carrier.closed:
+                    peer.poll()
+                if steps and not carrier.writable.is_set():
+                    carrier.resume_writing()
+                    change_during_the_next_turn()
+                await asyncio.sleep(0)
+            # A reply of one frame, its bytes, and the step that finds no more.
+            assert ended == [True]
+            assert [step is None for step in steps] == [False, True][: len(steps)]
+            assert len(steps) == (2 if wait == "last-step" else 1)
         finally:
             await _finish(owner, carrier)
 

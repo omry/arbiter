@@ -134,13 +134,17 @@ class HTTPWork:
     ) -> Result:
         bridge = LoopBridge()
         self._bridges.add(bridge)
-        try:
-            return await self._pool.run(
-                lambda: operation(bridge), on_finished=on_finished
-            )
-        finally:
-            bridge.stop()
+
+        def finished() -> None:
             self._bridges.discard(bridge)
+            if on_finished is not None:
+                on_finished()
+
+        try:
+            return await self._pool.run(lambda: operation(bridge), on_finished=finished)
+        finally:
+            # Nothing goes out from now on. The worker itself can still run.
+            bridge.stop()
 
     @asynccontextmanager
     async def admit(

@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 import hashlib
 import http.client
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -20,12 +21,17 @@ import threading
 import time
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 from uuid import uuid4
 
+from arbiter_imap import IMAPServicePlugin
+from arbiter_imap.client import IMAPClient
+from arbiter_smtp import SMTPServicePlugin
 from cryptography.hazmat.primitives import serialization
 from OpenSSL import SSL
 import pytest
 from starlette.applications import Starlette
+from starlette.responses import Response
 from wsproto import ConnectionType, WSConnection, events
 
 from arbiter_server import authority, enrollment_receipt, generations, local_control
@@ -35,16 +41,21 @@ from arbiter_server.limits import NativeTransportLimitsConfig
 from arbiter_server.live_authority import INACTIVITY
 from arbiter_server.artifacts import ClosedArtifactStore
 from arbiter_server.blocking import BlockingOperationPool
-from arbiter_server.http_work import HTTPWork
+from arbiter_server.http_work import BlockingStreamingResponse, HTTPWork
 from arbiter_server.main import (
     HEALTH_ROUTE,
     _generate_self_signed_tls_certificate,
+    build_server,
     main,
 )
 from arbiter_server import live_authority, native_http, native_stream, services
 from arbiter_server.native_http import private_requests
 from arbiter_server.native_stream import NATIVE_ALPN, NativeTLS
-from arbiter_server.pairing_carrier import CONTROL_PATH, protocol_factory
+from arbiter_server.pairing_carrier import (
+    CONTROL_PATH,
+    PairingProtocol,
+    protocol_factory,
+)
 from server.tests.integration.test_cli_entrypoint import (
     ClientCommand,
     current_go_client_binary,
@@ -56,11 +67,23 @@ from server.tests.integration.test_installed_enrollment import (
 )
 from server.tests.unit.conftest import private_windows_test_parent, tmp_path
 from server.tests.unit.test_artifact_http_admission import live_server
-from server.tests.unit.test_enrollment_live import SendPlugin
+from server.tests.unit.test_discovery_projections import (
+    IMAP,
+    REPLY,
+    SMTP,
+    SOURCE,
+    mail_config,
+)
+from server.tests.unit.test_enrollment_live import (
+    SendPlugin,
+    outcomes,
+    private_post,
+)
 from server.tests.unit.test_native_http_protocol import FakeRuntime, _client
 from server.tests.unit.test_native_stream import client_connection, issue_access
 
 SIZE = 1 << 20
+REPLY_EMAIL = "/api/v1/operations/smtp:reply_email"
 
 
 def pattern(seed):
@@ -365,6 +388,7 @@ def test_enrolled_client_uses_only_its_granted_account(
             native_transport=limits,
             plugin=plugin,
             artifact_store=ClosedArtifactStore(),
+            accounts=("primary", "second", "third"),
         )._app,
     )
     serve = private_requests(
@@ -423,6 +447,12 @@ def test_enrolled_client_uses_only_its_granted_account(
         client("granted")
         client("no-file")
         client("hidden", "other")
+        client("accounts")
+        second = [*exact, "--grant", "echo/second"]
+        operator("grant", "add", *second)
+        client("accounts", "primary,second")
+        operator("grant", "remove", *second)
+        client("accounts")
         # Three calls run on three connections. All of them lose the access at
         # once, although the upstream still blocks. None is sent again.
         plugin.finish.clear()
@@ -430,7 +460,8 @@ def test_enrolled_client_uses_only_its_granted_account(
         with ThreadPoolExecutor(1) as pool:
             several = pool.submit(client, "several-cut")
             try:
-                wait_until(lambda: len(plugin.calls) == 5 or several.done())
+                # The Go peer is first built, and that can take long.
+                wait_until(lambda: len(plugin.calls) == 5 or several.done(), 120)
                 assert not several.done(), several.exception()
                 assert operator("grant", "remove", *grant)["result"] == "removed"
                 several.result()
@@ -438,6 +469,31 @@ def test_enrolled_client_uses_only_its_granted_account(
                 assert len(app.state.http_work._pool._pending) == 3
             finally:
                 plugin.finish.set()
+            # Here the reply is already on its way, and its rest never comes.
+            operator("grant", "add", *grant)
+            before, hold = len(carriers), threading.Event()
+            send = PairingProtocol.send
+
+            async def sending(carrier, wire):
+                while hold.is_set() and carrier.sent > 100_000:
+                    await asyncio.sleep(0.01)
+                await send(carrier, wire)
+
+            monkeypatch.setattr(PairingProtocol, "send", sending)
+            hold.set()
+            cut = pool.submit(client, "large-cut")
+            try:
+                wait_until(
+                    lambda: any(c.sent > 100_000 for c in carriers[before:])
+                    or cut.done(),
+                    120,
+                )
+                assert not cut.done(), cut.exception()
+                assert operator("grant", "remove", *grant)["result"] == "removed"
+                cut.result()
+                assert len(carriers) == before + 1
+            finally:
+                hold.clear()
         client("hidden")
         client("nothing-shown")
         operator("grant", "add", *grant)
@@ -445,7 +501,7 @@ def test_enrolled_client_uses_only_its_granted_account(
         client("no-access")
     assert plugin.calls == [
         {"account": "primary", "text": text}
-        for text in (SECRET, "a file", "blocked", "blocked", "blocked")
+        for text in (SECRET, "a file", "blocked", "blocked", "blocked", "r" * 500_000)
     ]
     assert not list(tmp_path.glob("**/artifacts"))
 
@@ -478,16 +534,16 @@ def enroll_access(root):
     return access
 
 
-def local_grant(root, access):
-    """Grant the one configured account while the server does not run yet."""
+def local_grant(root, access, account="primary", plugin="echo"):
+    """Grant a configured account while the server does not run yet."""
     active = generations._control(root / generations.ACTIVE)
     assert active is not None
     with contextlib.closing(
         sqlite3.connect(generations._database(root, active["active"]))
     ) as db:
         db.execute(
-            "INSERT INTO enrollment_grants VALUES (?, 'echo', 'primary')",
-            (access.enrollment_id,),
+            "INSERT INTO enrollment_grants VALUES (?, ?, ?)",
+            (access.enrollment_id, plugin, account),
         )
         db.commit()
 
@@ -901,9 +957,15 @@ def test_go_request_owns_one_worker(
 class SocketClient:
     """An enrolled client on a plain socket that stops wherever a test wants."""
 
-    def __init__(self, port, access, opened):
-        self.raw = socket.create_connection(("127.0.0.1", port), timeout=20)
-        opened.callback(self.raw.close)
+    def __init__(self, port, access, opened, room=32768, wrap=lambda raw: raw):
+        self.raw = socket.socket()
+        opened.callback(lambda: self.raw.close())  # Also when it is wrapped.
+        self.raw.settimeout(20)
+        # Small, so that the output of the server soon waits for this client.
+        self.raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, room)
+        self.raw.connect(("127.0.0.1", port))
+        self.raw = wrap(self.raw)
+        self.said_goodbye = False  # The TLS close notification has arrived.
         self.ws = WSConnection(ConnectionType.CLIENT)
         self.tls = client_connection(NATIVE_ALPN, access=access)
         self.raw.sendall(
@@ -952,18 +1014,23 @@ class SocketClient:
         return self
 
     def send(self, data):
-        self.tls.send(data)
-        self.flush()
+        while data:  # TLS takes one record at a time.
+            data = data[self.tls.send(data) :]
+            self.flush()
 
     def reply(self):
         """All that the server sends until it ends the connection."""
-        body, ended = b"", False
+        body, ended = bytearray(), False
         while not ended:
             ended = self.take()
-            with contextlib.suppress(SSL.WantReadError, SSL.ZeroReturnError):
+            try:
                 while True:
                     body += self.tls.recv(65536)
-        return body
+            except SSL.WantReadError:
+                pass
+            except SSL.ZeroReturnError:
+                self.said_goodbye = True
+        return bytes(body)
 
 
 def send_request(text, account="primary"):
@@ -975,54 +1042,103 @@ def send_request(text, account="primary"):
     ), body
 
 
-def wait_until(condition):
-    deadline = time.monotonic() + 20
+def wait_until(condition, seconds=20):
+    deadline = time.monotonic() + seconds
     while not condition():
         assert time.monotonic() < deadline
         time.sleep(0.01)
 
 
-def take_away(root, change, access):
+def take_away(root, change, access, grant="echo/primary"):
     """Run the operator's command against the running server."""
     arguments = {"enrollment_id": access.enrollment_id}
     if change == "grant":
-        arguments["grant"] = "echo/primary"
+        arguments["grant"] = grant
     command = "deny" if change == "deny" else "grant-remove"
     done = local_control.enrollment_request(root, command, arguments)
     assert done["changed"] is True
 
 
+def hold_change(monkeypatch, end):
+    """Hold the next change in its open transaction, before it commits.
+
+    It sets the first event there and waits for the second one.
+    """
+    saving, decide = threading.Event(), threading.Event()
+    original = live_authority._change
+
+    def change(*args, **options):
+        result = original(*args, **options)
+        saving.set()
+        assert decide.wait(60)
+        if end == "rollback":
+            raise authority.AuthorityBusy("access was not changed")
+        return result
+
+    monkeypatch.setattr(live_authority, "_change", change)
+    monkeypatch.setattr(local_control, "DENIAL_SECONDS", 90)
+    monkeypatch.setattr(local_control, "EXCHANGE_TIMEOUT", 90)
+    return saving, decide
+
+
 @contextmanager
-def private_server(tmp_path):
-    """The private application behind a real listener, with live clients."""
+def private_server(tmp_path, application=None, outer=None, mail=False):
+    """The private application behind a real listener, with live clients.
+
+    ``mail`` takes both real mail plugins instead of one that only echoes.
+    """
     root = tmp_path / "server" / "authority"
     authority.initialize_authority(root, recovery_file=tmp_path / "operator.json")
     limits, plugin = NativeTransportLimitsConfig(), SendPlugin()
     limits.request_receive_timeout = 120  # A test machine can be slow.
     limits.handshake_timeout_seconds = 60
-    app = cast(
-        Starlette, _client(tmp_path, native_transport=limits, plugin=plugin)._app
-    )
+    accounts = ("primary", "second")
+    grants = [("echo", account) for account in accounts]
+    if mail:
+        grants = [IMAP, SMTP]
+        cfg = mail_config(tmp_path)
+        cfg.arbiter.limits.native_transport = limits
+        plugins = [IMAPServicePlugin(), SMTPServicePlugin()]
+        built: Any = build_server(cfg, service_plugins=plugins).app
+    else:
+        built = _client(
+            tmp_path, native_transport=limits, plugin=plugin, accounts=accounts
+        )._app
+    app = cast(Starlette, built)
     *clients, spare = [enroll_access(root) for _ in range(3)]
     for access in clients:
-        local_grant(root, access)
-    handler = private_requests(
+        for name, account in grants:
+            local_grant(root, access, account, name)
+    serve = private_requests(
         root,
-        app.state.private_application,
+        application or app.state.private_application,
         app.state.http_work,
         limits,
         max_body=1024 * 1024,
     )
+    carriers: list[Any] = []
+
+    async def handler(carrier):
+        # Small kernel buffers, so that a large reply waits in the server.
+        carrier.transport.get_extra_info("socket").setsockopt(
+            socket.SOL_SOCKET, socket.SO_SNDBUF, 4096
+        )
+        carriers.append(carrier)
+        await serve(carrier)
+
+    responder = app.state.pairing_responder
     with (
-        live_server(
-            app,
-            http=app.state.native_http_protocol,
-            ws=protocol_factory(
-                app.state.pairing_responder, limits, continue_stream=handler
-            ),
-        ) as port,
+        contextlib.ExitStack() as running,
         contextlib.ExitStack() as opened,  # Sockets and gates, also on failure.
     ):
+        port = running.enter_context(
+            live_server(
+                app,
+                http=app.state.native_http_protocol,
+                ws=protocol_factory(responder, limits, continue_stream=handler),
+                **(outer or {}),
+            )
+        )
         opened.callback(plugin.finish.set)
         yield SimpleNamespace(
             root=root,
@@ -1032,8 +1148,11 @@ def private_server(tmp_path):
             clients=clients,
             spare=spare,
             opened=opened,
-            leases=app.state.pairing_responder._leases,
+            stop=lambda: running.pop_all().close(),
+            leases=responder._leases,
             pool=app.state.http_work._pool,
+            carriers=carriers,
+            owner=live_authority.coordinator(root),
         )
 
 
@@ -1117,8 +1236,13 @@ def test_no_call_starts_while_a_change_is_being_saved(
         return result
 
     monkeypatch.setattr(services, "_validate_operation_arguments", gated)
-    monkeypatch.setattr(local_control, "DENIAL_SECONDS", 3 if end == "rollback" else 8)
-    with private_server(tmp_path) as server, ThreadPoolExecutor(1) as pool:
+    saving, decide = hold_change(monkeypatch, end)
+    with (
+        private_server(tmp_path) as server,
+        ThreadPoolExecutor(1) as pool,
+        contextlib.ExitStack() as gates,  # Before the executor waits.
+    ):
+        gates.callback(decide.set)
         server.opened.callback(go_on.set)
         peers = [
             SocketClient(server.port, access, server.opened).connect()
@@ -1129,24 +1253,17 @@ def test_no_call_starts_while_a_change_is_being_saved(
         for _ in peers:
             assert waiting.acquire(timeout=20)
         affected, bystander = peers
-        owner = live_authority.coordinator(server.root)
-        active = generations._control(server.root / generations.ACTIVE)
-        assert active is not None
-        path = generations._database(server.root, active["active"])
-        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as reader:
-            # An open read keeps the commit waiting, but not the change before it.
-            reader.execute("BEGIN")
-            reader.execute("SELECT * FROM enrollments").fetchall()
-            command = pool.submit(take_away, server.root, change, server.clients[0])
-            wait_until(lambda: owner.barrier is not None)
-            go_on.set()
-            assert affected.reply() == b""
-            assert bystander.reply().startswith(b"HTTP/1.1 200 ")
-            assert len(server.plugin.calls) == 1 and not command.done()
-            if end == "rollback":
-                with pytest.raises(authority.AuthorityError, match="not changed"):
-                    command.result()
-        if end == "commit":
+        command = pool.submit(take_away, server.root, change, server.clients[0])
+        assert saving.wait(20) and server.owner.barrier is not None
+        go_on.set()
+        assert affected.reply() == b""
+        assert bystander.reply().startswith(b"HTTP/1.1 200 ")
+        assert len(server.plugin.calls) == 1 and not command.done()
+        decide.set()
+        if end == "rollback":
+            with pytest.raises(authority.AuthorityError, match="not changed"):
+                command.result()
+        else:
             command.result()
         wait_until(lambda: not server.leases and not server.pool._pending)
         # The stopped call never comes back. A new one meets the final state.
@@ -1194,6 +1311,362 @@ def test_eight_real_calls_keep_everything_until_they_end(
         assert again.reply().startswith(b"HTTP/1.1 200 ")
         texts = [call["text"] for call in server.plugin.calls]
         assert texts == ["running"] * 8 + ["again"]
+
+
+LARGE = "r" * 600_000
+GET_ONE = b"GET /one HTTP/1.1\r\nHost: a\r\n\r\n"
+
+
+def streaming(pieces):
+    """An application that streams ``firstsecond`` for the first account."""
+
+    async def application(scope, receive, send):
+        caller = scope["arbiter.caller"]
+        assert await caller.token.bind("echo", "primary", [("echo", "primary")])
+        await BlockingStreamingResponse(
+            scope["arbiter.work"],
+            lambda: (Response(headers={"content-length": "11"}), pieces()),
+            lambda _exc: Response(status_code=500),
+        )(scope, receive, send)
+
+    return application
+
+
+def start_calls(server, text, *clients, last="primary", **options):
+    """Start one call for each of these clients. Nobody reads its reply yet.
+
+    ``last`` is the account of the last call.
+    """
+    peers = [
+        SocketClient(server.port, access, server.opened, **options).connect()
+        for access in clients
+    ]
+    for peer in peers:
+        account = last if peer is peers[-1] else "primary"
+        peer.send(b"".join(send_request(text, account)))
+    assert len(server.carriers) == len(peers)
+    return peers
+
+
+def wait_for_slow_reader(carriers):
+    """Each of them has sent a part, and its next part waits for the client."""
+
+    def waiting():
+        return [(each.sent, each.writable.is_set()) for each in carriers]
+
+    def stands_still():
+        before = waiting()
+        if not all(sent > 20_000 and not ready for sent, ready in before):
+            return False
+        time.sleep(0.2)  # The buffers of the kernel can still take some of it.
+        return waiting() == before
+
+    try:
+        wait_until(stands_still)
+    except AssertionError:
+        state = [(each.sent, each.writable.is_set(), each.closed) for each in carriers]
+        pytest.fail(f"no slow reader (sent, writable, closed): {state}")
+
+
+@pytest.mark.parametrize("change", ["deny", "grant", "disconnect"])
+def test_change_drops_the_rest_of_every_slow_reply(
+    tmp_path, private_windows_test_parent, change
+):
+    """Seven slow readers of one client and one of another take all workers."""
+    with private_server(tmp_path) as server:
+        client, other = server.clients
+        *peers, bystander = start_calls(server, LARGE, *[client] * 7, other)
+        wait_for_slow_reader(server.carriers)
+        carriers = server.carriers[:7]
+        # A reply that waits for its reader keeps its worker and its slot.
+        assert len(server.pool._pending) == len(server.leases) == 8
+        if change == "disconnect":
+            for peer in peers:
+                peer.raw.close()
+        else:
+            take_away(server.root, change, client)
+            assert all(carrier.closed for carrier in carriers)
+        sent = [carrier.sent for carrier in carriers]
+        wait_until(lambda: len(server.pool._pending) == len(server.leases) == 1)
+        if change != "disconnect":
+            for peer in peers:
+                # It gets no more than what had already left the server.
+                assert LARGE.encode() not in peer.reply() and not peer.said_goodbye
+        assert LARGE.encode() in bystander.reply() and bystander.said_goodbye
+        if change != "disconnect":
+            assert [carrier.sent for carrier in carriers] == sent
+        wait_until(lambda: not server.leases and not server.pool._pending)
+        assert not server.owner.tokens and len(server.plugin.calls) == 8
+        again = SocketClient(server.port, client, server.opened).connect()
+        again.send(b"".join(send_request("again")))
+        status = {"grant": b"HTTP/1.1 404 ", "disconnect": b"HTTP/1.1 200 "}
+        assert again.reply()[:13] == status.get(change, b"")
+
+
+@pytest.mark.parametrize("outer", [False, True], ids=["plain", "outer-tls"])
+@pytest.mark.parametrize("change", ["deny", "grant"])
+def test_slow_reply_for_another_grant_goes_on(
+    tmp_path, private_windows_test_parent, change, outer
+):
+    """Both replies belong to one client, but to two of its accounts."""
+    cert, key, options = tmp_path / "outer.pem", tmp_path / "outer.key", {}
+    if outer:
+        _generate_self_signed_tls_certificate(
+            cert_path=cert, key_path=key, names=("127.0.0.1",)
+        )
+        options["wrap"] = ssl._create_unverified_context().wrap_socket
+    files = {"ssl_certfile": str(cert), "ssl_keyfile": str(key)}
+    with private_server(tmp_path, outer=files if outer else None) as server:
+        client = server.clients[0]
+        affected, other = start_calls(
+            server, LARGE, client, client, last="second", **options
+        )
+        wait_for_slow_reader(server.carriers)
+        take_away(server.root, change, client)
+        assert LARGE.encode() not in affected.reply() and not affected.said_goodbye
+        assert (LARGE.encode() in other.reply()) is (change == "grant")
+        assert other.said_goodbye is (change == "grant")
+        other.raw.close()  # Behind outer TLS, the server waits for this.
+        wait_until(lambda: not server.leases and not server.pool._pending)
+
+
+@pytest.mark.parametrize("change", ["deny", "grant"])
+def test_piece_that_meets_a_change_is_lost_after_a_rollback(
+    tmp_path, private_windows_test_parent, monkeypatch, change
+):
+    """Encryption takes until the rollback, so only the first check can see it."""
+    making, go_on = threading.Semaphore(0), threading.Event()
+    saving, decide = hold_change(monkeypatch, "rollback")
+    write = native_stream.TLSStream.write
+
+    def pieces():
+        yield b"first"
+        making.release()
+        assert go_on.wait(60)
+        yield b"second"
+
+    async def encrypting(stream, data):
+        while data == b"second" and not decided.is_set():
+            await asyncio.sleep(0.01)
+        await write(stream, data)
+
+    decided = threading.Event()
+    monkeypatch.setattr(native_stream.TLSStream, "write", encrypting)
+    with (
+        private_server(tmp_path, streaming(pieces)) as server,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        try:
+            peers = []
+            for access in server.clients:
+                peer = SocketClient(server.port, access, server.opened).connect()
+                peer.send(GET_ONE)
+                peers.append(peer)
+            for _ in peers:
+                assert making.acquire(timeout=20)
+            affected, bystander = peers
+            command = pool.submit(take_away, server.root, change, server.clients[0])
+            assert saving.wait(20)
+            go_on.set()
+            # It ends before the change does.
+            assert affected.reply().endswith(b"first") and not affected.said_goodbye
+            decide.set()
+            with pytest.raises(authority.AuthorityError, match="not changed"):
+                command.result()
+            decided.set()
+            assert bystander.reply().endswith(b"firstsecond")
+        finally:
+            for gate in (go_on, decide, decided):
+                gate.set()
+        wait_until(lambda: not server.leases and not server.pool._pending)
+
+
+@pytest.mark.parametrize("end", ["commit", "rollback"])
+@pytest.mark.parametrize("change", ["deny", "grant"])
+def test_slow_reply_meets_a_change_that_is_being_saved(
+    tmp_path, private_windows_test_parent, monkeypatch, caplog, change, end
+):
+    """One reader goes on at that time. The other reads only after the decision."""
+    caplog.set_level(logging.INFO)
+    saving, decide = hold_change(monkeypatch, end)
+    with (
+        private_server(tmp_path) as server,
+        ThreadPoolExecutor(1) as pool,
+        contextlib.ExitStack() as gates,  # Before the executor waits.
+    ):
+        gates.callback(decide.set)
+        client, other = server.clients
+        early, late, bystander = start_calls(server, LARGE, client, client, other)
+        wait_for_slow_reader(server.carriers)
+        carriers = server.carriers[:2]
+        command = pool.submit(take_away, server.root, change, client)
+        assert saving.wait(20)
+        sent = [carrier.sent for carrier in carriers]
+        # The next part is ready, but it does not go out, and no goodbye either.
+        assert LARGE.encode() not in early.reply() and not early.said_goodbye
+        assert LARGE.encode() in bystander.reply() and bystander.said_goodbye
+        assert [carrier.sent for carrier in carriers] == sent
+        assert not command.done() and not carriers[1].closed
+        decide.set()
+        if end == "commit":
+            command.result()
+            assert LARGE.encode() not in late.reply() and not late.said_goodbye
+            assert carriers[1].sent == sent[1]
+        else:
+            with pytest.raises(authority.AuthorityError, match="not changed"):
+                command.result()
+            assert LARGE.encode() in late.reply() and late.said_goodbye
+        wait_until(lambda: not server.leases and not server.pool._pending)
+    last = "status 200" + ", then access removed" * (end == "commit")
+    expected = ["status 200, then busy", last, "status 200"]
+    assert sorted(outcomes(caplog)) == sorted(expected)
+
+
+@pytest.mark.parametrize("change", ["deny", "grant"])
+@pytest.mark.parametrize("output", ["operation", "discovery", "goodbye", "mail"])
+def test_encrypted_output_that_waits_is_never_sent_after_a_change(
+    tmp_path, private_windows_test_parent, monkeypatch, output, change
+):
+    """TLS has already encrypted it, but no WebSocket frame has it yet.
+
+    An SMTP reply also depends on the mailbox that it read. So the removal of
+    the IMAP grant alone stops it.
+    """
+    waiting, held = threading.Semaphore(0), set()
+    send, close = PairingProtocol.send, native_stream.TLSStream.close
+    last: set[Any] = set()
+
+    async def closing(stream):
+        last.add(stream.carrier)
+        await close(stream)
+
+    async def sending(carrier, wire):
+        if carrier.token is not None and (output != "goodbye" or carrier in last):
+            if carrier not in held:
+                held.add(carrier)
+                waiting.release()
+                while not go_on.is_set():
+                    await asyncio.sleep(0.01)
+        await send(carrier, wire)
+
+    go_on = threading.Event()
+    monkeypatch.setattr(PairingProtocol, "send", sending)
+    monkeypatch.setattr(native_stream.TLSStream, "close", closing)
+    mailbox, delivery = Mock(spec=IMAPClient), Mock()
+    mailbox.read_reply_source.return_value = (SOURCE, "17")
+    monkeypatch.setattr("arbiter_imap.client.IMAPClient", lambda _: mailbox)
+    monkeypatch.setattr("arbiter_smtp.client.SMTPSubmissionClient", lambda _: delivery)
+    mail = output == "mail"
+    with private_server(tmp_path, mail=mail) as server:
+        server.opened.callback(go_on.set)
+        request = b"".join(send_request("waits"))
+        if output == "discovery":
+            request = b"GET /api/v1/plugins HTTP/1.1\r\nHost: a\r\n\r\n"
+        elif mail:
+            call = private_post(REPLY_EMAIL, account="personal", **REPLY)
+            request = b"".join(call)
+        peers = []
+        for access in server.clients:
+            peer = SocketClient(server.port, access, server.opened).connect()
+            peer.send(request)
+            peers.append(peer)
+        for _ in peers:
+            assert waiting.acquire(timeout=20)
+        affected, bystander = peers
+        (carrier,) = [
+            c for c in held if c.token.enrollment == server.clients[0].enrollment_id
+        ]
+        sent = carrier.sent
+        if mail:
+            assert carrier.token.grants == {IMAP, SMTP}
+        grant = "imap/personal" if mail else "echo/primary"
+        take_away(server.root, change, server.clients[0], grant)
+        reply = affected.reply()  # At once. Nobody has to let it go on.
+        assert not affected.said_goodbye
+        assert reply.startswith(b"HTTP/1.1 200 ") if output == "goodbye" else not reply
+        go_on.set()
+        assert bystander.reply().startswith(b"HTTP/1.1 200 ")
+        assert bystander.said_goodbye
+        wait_until(lambda: not server.leases and not server.pool._pending)
+        assert carrier.sent == sent and not server.owner.tokens
+        # One for each client. Nothing was sent a second time.
+        assert delivery.send.call_count == (2 if mail else 0)
+
+
+@pytest.mark.parametrize("change", ["deny", "grant", "disconnect"])
+def test_streamed_reply_stops_between_two_pieces(
+    tmp_path, private_windows_test_parent, change
+):
+    """A worker that makes the next piece runs on, but the piece goes nowhere."""
+    making, go_on, made = threading.Semaphore(0), threading.Event(), []
+
+    def pieces():
+        yield b"first"
+        making.release()
+        assert go_on.wait(60)
+        made.append(True)
+        yield b"second"
+
+    with private_server(tmp_path, streaming(pieces)) as server:
+        server.opened.callback(go_on.set)
+        peers = []
+        for access in server.clients:
+            peer = SocketClient(server.port, access, server.opened).connect()
+            peer.send(GET_ONE)
+            peers.append(peer)
+        for _ in peers:
+            assert making.acquire(timeout=20)
+        affected, bystander = peers
+        if change == "disconnect":
+            affected.raw.close()
+        else:
+            take_away(server.root, change, server.clients[0])
+            reply = affected.reply()
+            assert reply.endswith(b"first") and not affected.said_goodbye
+        ended = server.clients[0].enrollment_id
+        wait_until(
+            lambda: [t.ended for t in server.owner.tokens if t.enrollment == ended]
+            == [True]
+        )
+        # The worker still runs, so its slot, its connection and its token stay.
+        assert len(server.pool._pending) == len(server.leases) == 2
+        assert len(server.owner.tokens) == 2
+        go_on.set()
+        assert bystander.reply().endswith(b"firstsecond") and bystander.said_goodbye
+        wait_until(lambda: not server.leases and not server.pool._pending)
+        assert len(made) == 2 and not server.owner.tokens
+
+
+def test_eight_blocked_calls_keep_the_state_locked_after_a_shutdown(
+    tmp_path, private_windows_test_parent
+):
+    with private_server(tmp_path) as server:
+        client = server.clients[0]
+        server.plugin.finish.clear()
+        peers = start_calls(server, "running", *[client] * 8)
+        wait_until(lambda: len(server.plugin.calls) == 8)
+        take_away(server.root, "deny", client)
+        for peer in peers:
+            assert peer.reply() == b""
+        server.stop()
+        # The listener has gone, but the calls still own all that they use.
+        assert len(server.pool._pending) == len(server.leases) == 8
+        assert len(server.owner.tokens) == 8
+        with pytest.raises(authority.AuthorityError, match="busy"):
+            with authority.running_instance(server.root):
+                pass
+        server.plugin.finish.set()
+        wait_until(lambda: not server.leases and not server.pool._pending)
+        assert not server.owner.tokens and len(server.plugin.calls) == 8
+
+        def can_start():
+            try:
+                with authority.running_instance(server.root):
+                    return True
+            except authority.AuthorityError:
+                return False
+
+        wait_until(can_start)
 
 
 @pytest.mark.parametrize("change", ["deny", "grant", "disconnect"])
@@ -1328,76 +1801,35 @@ def test_slow_client_behind_outer_tls_gets_the_whole_reply(
     _generate_self_signed_tls_certificate(
         cert_path=cert, key_path=key, names=("127.0.0.1",)
     )
-    tls = client_connection(NATIVE_ALPN, access=access)
-    client = WSConnection(ConnectionType.CLIENT)
-    body, ended = bytearray(), False
-    with live_server(
-        app,
-        http=app.state.native_http_protocol,
-        ws=protocol_factory(
-            app.state.pairing_responder, limits, continue_stream=handler
-        ),
-        ssl_certfile=str(cert),
-        ssl_keyfile=str(key),
-    ) as port:
-        with socket.socket() as raw:
-            raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-            raw.settimeout(10)
-            raw.connect(("127.0.0.1", port))
-            with ssl._create_unverified_context().wrap_socket(raw) as peer:
-
-                def flush():
-                    with contextlib.suppress(SSL.WantReadError):
-                        while True:
-                            frame = events.BytesMessage(data=tls.bio_read(16384))
-                            peer.sendall(client.send(frame))
-
-                def take():
-                    """Read once. Return whether the server has said goodbye."""
-                    data = peer.recv(65536)
-                    client.receive_data(data or None)
-                    for event in client.events():
-                        if isinstance(event, events.BytesMessage):
-                            tls.bio_write(event.data)
-                        elif isinstance(event, events.CloseConnection):
-                            return True
-                    return not data
-
-                peer.sendall(
-                    client.send(events.Request(host="localhost", target=CONTROL_PATH))
-                )
-                take()
-                while True:
-                    try:
-                        tls.do_handshake()
-                        break
-                    except SSL.WantReadError:
-                        flush()
-                        take()
-                flush()
-                tls.send(b"GET /one HTTP/1.1\r\nHost: a\r\n\r\n")
-                flush()
-                time.sleep(2)  # Much longer than the shutdown limit above.
-                done = False
-                while not done:
-                    done = take()
-                    with contextlib.suppress(SSL.WantReadError):
-                        while not ended:
-                            try:
-                                body += tls.recv(65536)
-                            except SSL.ZeroReturnError:
-                                ended = True
-                if polite:
-                    peer.sendall(client.send(events.CloseConnection(code=1000)))
-                    # The server hangs up at once. It does not wait for a limit.
-                    started = time.monotonic()
-                    with contextlib.suppress(OSError):
-                        while peer.recv(65536):
-                            pass
-                    assert time.monotonic() - started < 5
+    wrap = ssl._create_unverified_context().wrap_socket
+    with (
+        live_server(
+            app,
+            http=app.state.native_http_protocol,
+            ws=protocol_factory(
+                app.state.pairing_responder, limits, continue_stream=handler
+            ),
+            ssl_certfile=str(cert),
+            ssl_keyfile=str(key),
+        ) as port,
+        contextlib.ExitStack() as opened,
+    ):
+        peer = SocketClient(port, access, opened, 4096, wrap).connect()
+        peer.send(b"GET /one HTTP/1.1\r\nHost: a\r\n\r\n")
+        time.sleep(2)  # Much longer than the shutdown limit above.
+        body = peer.reply()
+        if polite:
+            peer.raw.sendall(peer.ws.send(events.CloseConnection(code=1000)))
+            # The server hangs up at once. It does not wait for a limit.
+            started = time.monotonic()
+            with contextlib.suppress(OSError):
+                while peer.raw.recv(65536):
+                    pass
+            assert time.monotonic() - started < 5
+        peer.raw.close()
         deadline = time.monotonic() + 5
         while app.state.pairing_responder._leases:
             assert time.monotonic() < deadline
             time.sleep(0.01)
     work.close()
-    assert ended and body.count(b"r") >= size
+    assert peer.said_goodbye and body.count(b"r") >= size

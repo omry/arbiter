@@ -20,10 +20,10 @@ from h11 import (
     Request,
     Response,
 )
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.types import ASGIApp, Message
 
 from .authority import AuthorityBusy
-from .errors import OperationError
+from .errors import OperationError, log_unexpected
 from .http_work import AdmittedWork, HTTPWork
 from .limits import NativeTransportLimitsConfig
 from .live_authority import (
@@ -62,6 +62,10 @@ class _PrivateRequest:
         self.body_bytes = 0
         self.has_body = self.head = self.body_complete = False
         self.failed = self.gone = self.replying = self.replied = False
+        # Who ended a request without a complete reply: its connection, or an
+        # unexpected failure of this server.
+        self.lost = self.error = False
+        self.status = 0  # Of a reply that the server has begun to send.
         self.ended = asyncio.Event()
 
     def _next_event(self) -> Any:
@@ -129,7 +133,7 @@ class _PrivateRequest:
                 elif data := await self._read_body():
                     self.parser.receive_data(data)
                 else:
-                    self.failed = self.gone = True
+                    self.failed = self.gone = self.lost = True
                     return {"type": "http.disconnect"}
             # Trailers could change what was already checked. More bytes would
             # be a second request.
@@ -143,7 +147,7 @@ class _PrivateRequest:
                 # This fails if the deadline has passed, even a moment ago.
                 self.stream.carrier.set_deadline(None)
         except BaseException:
-            self.failed = True
+            self.failed = self.lost = True
             raise
         self.body_complete = True
         return {"type": "http.request", "body": bytes(body), "more_body": False}
@@ -189,72 +193,106 @@ class _PrivateRequest:
             raise ValueError("Private request failed")
 
     async def _write(self, event: Any) -> None:
-        carrier = self.stream.carrier
         try:
             wire = self.parser.send(event) or b""
             if isinstance(event, Response) and len(wire) > self.max_headers:
                 raise ValueError("Private response header exceeds the size limit")
-            if self.has_body and not self.body_complete:
-                if wire:
-                    await self.stream.write(wire)
-                return
-            for start in range(0, len(wire), CHUNK):
-                carrier.set_deadline(IDLE_TIMEOUT)
-                await self.stream.write(wire[start : start + CHUNK])
-            carrier.set_deadline(None)
+            await self._put(wire, event)
         except BaseException:
             self.failed = True
             self.ended.set()
             raise
 
+    async def _put(self, wire: bytes, event: Any) -> None:
+        """Send it, or note that the connection or a change has stopped it."""
+        carrier = self.stream.carrier
+        timed = not self.has_body or self.body_complete
+        try:
+            for start in range(0, len(wire), CHUNK):
+                if timed:
+                    carrier.set_deadline(IDLE_TIMEOUT)
+                # A reply that needs to go on during a change ends here, also if
+                # the change fails before the encrypted bytes are ready.
+                if carrier.token is not None:
+                    carrier.token.check()
+                if isinstance(event, Response):
+                    # Before the write, because its header can arrive although the
+                    # wait after it is cut.
+                    self.status = event.status_code
+                await self.stream.write(wire[start : start + CHUNK])
+            if timed:
+                carrier.set_deadline(None)
+        except BaseException:
+            self.lost = True
+            carrier.abort()
+            raise
+
 
 async def serve_request(
-    stream: TLSStream,
+    private: _PrivateRequest,
     app: ASGIApp,
     work: HTTPWork,
     *,
-    max_headers: int,
-    max_body: int,
     admit: Callable[[AdmittedWork], Awaitable[Caller]] | None = None,
 ) -> None:
     """Run ``app`` for one request that already owns a worker.
 
     Nothing here explains a refusal to the client. An invalid request, a full
-    worker pool and a failed application end the connection without a reply,
-    because no check of the client's live enrollment has allowed one.
+    worker pool and a failed application end the connection without a reply of
+    their own. An application that handles its failure can still send one, such as
+    a general ``500``.
     ``scope["arbiter.work"]`` is the worker that the application must use.
     ``admit`` checks the live enrollment on that worker, before the body, and its
     result is ``scope["arbiter.caller"]``. Nothing else can set that value.
     """
-    private = _PrivateRequest(stream, max_headers, max_body)
     request = await private.read_header()
     path, _, query = request.target.partition(b"?")
-    lease = stream.carrier.lease
+    stream = private.stream
+    carrier, lease = stream.carrier, stream.carrier.lease
     assert lease is not None
-    async with work.admit(on_finished=lease.hold()) as admitted:
-        caller = {} if admit is None else {"arbiter.caller": await admit(admitted)}
-        await app(
-            {
-                "type": "http",
-                "asgi": {"version": "3.0", "spec_version": "2.3"},
-                "http_version": "1.1",
-                "method": request.method.decode("ascii"),
-                "scheme": "https",
-                "path": unquote(path.decode("ascii")),
-                "raw_path": path,
-                "query_string": query,
-                "root_path": "",
-                "headers": list(request.headers),
-                "client": None,
-                "server": None,
-                "arbiter.work": admitted,
-                **caller,
-            },
-            private.receive,
-            private.send,
-        )
-    if private.failed or not private.replied:
-        raise ValueError("Private request got no complete reply")
+    release = lease.hold()
+
+    def finished() -> None:
+        if carrier.token is not None:
+            carrier.token.worker_ended()
+        release()
+
+    try:
+        async with work.admit(on_finished=finished) as admitted:
+            caller = {} if admit is None else {"arbiter.caller": await admit(admitted)}
+            await app(
+                {
+                    "type": "http",
+                    "asgi": {"version": "3.0", "spec_version": "2.3"},
+                    "http_version": "1.1",
+                    "method": request.method.decode("ascii"),
+                    "scheme": "https",
+                    "path": unquote(path.decode("ascii")),
+                    "raw_path": path,
+                    "query_string": query,
+                    "root_path": "",
+                    "headers": list(request.headers),
+                    "client": None,
+                    "server": None,
+                    "arbiter.work": admitted,
+                    **caller,
+                },
+                private.receive,
+                private.send,
+            )
+            if private.failed or not private.replied:
+                raise ValueError("Private request got no complete reply")
+    except (NotPermitted, AuthorityBusy):
+        raise
+    except Exception as exc:
+        full = isinstance(exc, OperationError) and exc.code == "resource_exhausted"
+        if not private.lost and not full:
+            private.error = True
+            log_unexpected(LOGGER, exc)
+        # A framework raises the error again after its own complete ``500``. The
+        # client still gets that reply to its end.
+        if not private.replied:
+            raise
     # The transport can still hold the end of the reply for a slow client.
     seconds = IDLE_TIMEOUT
     if private.has_body and not private.body_complete:
@@ -279,7 +317,9 @@ def private_requests(
 
     async def serve(carrier: PairingProtocol) -> None:
         stream = await NativeTLS.accept(carrier, root)
-        client, outcome = stream.candidate, "no reply"
+        client = stream.candidate
+        refusal: str | None = None
+        private = _PrivateRequest(stream, limits.max_headers_bytes, max_body)
 
         async def admit(admitted: AdmittedWork) -> Caller:
             permission = await admitted.run(
@@ -289,6 +329,7 @@ def private_requests(
             token = live.admit(
                 client.enrollment_id, permission.epoch, carrier, permission.grants
             )
+            token.working = True  # Until the worker that just answered has ended.
             if permission.contact_due:
 
                 def refresh(_bridge: object = None) -> bool:
@@ -306,37 +347,34 @@ def private_requests(
                 token,
             )
 
-        async def observed(scope: Scope, receive: Receive, send: Send) -> None:
-            async def record(message: Message) -> None:
-                nonlocal outcome
-                await send(message)
-                if message["type"] == "http.response.start":
-                    outcome = f"status {message['status']}"
-
-            await app(scope, receive, record)
-
         try:
-            await serve_request(
-                stream,
-                observed,
-                work,
-                max_headers=limits.max_headers_bytes,
-                max_body=max_body,
-                admit=admit,
-            )
+            await serve_request(private, app, work, admit=admit)
         except NotPermitted:
-            outcome = "not permitted"
+            refusal = "not permitted"
             raise
         except (AuthorityBusy, OperationError):
-            outcome = "busy"
+            refusal = "busy"
             raise
         finally:
             # A failed write ends the carrier and cancels this task, so only the
             # token still knows the reason.
-            if carrier.token is not None and carrier.token.revoked:
+            token = carrier.token
+            revoked = token is not None and token.revoked
+            if revoked:
                 outcome = "access removed"
-            elif carrier.token is not None and carrier.token.waited:
+            elif private.error:
+                outcome = "error"
+            elif refusal is not None:
+                outcome = refusal
+            elif token is not None and token.waited:
                 outcome = "busy"
+            else:
+                outcome = "connection ended" if private.status else "no reply"
+            if private.replied and not revoked:
+                outcome = f"status {private.status}"
+            elif private.status:
+                # The client can have none, a part or even all of the reply.
+                outcome = f"status {private.status}, then {outcome}"
             # Only these two values. A client controls neither of them.
             LOGGER.info(
                 "native request: enrollment %s: %s", client.enrollment_id, outcome
