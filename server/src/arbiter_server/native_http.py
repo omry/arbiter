@@ -16,6 +16,7 @@ from h11 import (
     Data,
     EndOfMessage,
     InformationalResponse,
+    RemoteProtocolError,
     Request,
     Response,
 )
@@ -63,10 +64,17 @@ class _PrivateRequest:
         self.failed = self.gone = self.replying = self.replied = False
         self.ended = asyncio.Event()
 
+    def _next_event(self) -> Any:
+        """Name an error of the client here, so that nobody logs it as our own."""
+        try:
+            return self.parser.next_event()
+        except RemoteProtocolError as exc:
+            raise ValueError("Invalid private request framing") from exc
+
     async def read_header(self) -> Request:
         """Return the complete header of an acceptable request."""
         size = 0
-        while (event := self.parser.next_event()) is NEED_DATA:
+        while (event := self._next_event()) is NEED_DATA:
             data = await self.stream.read()
             size += len(data)
             self.parser.receive_data(data)
@@ -104,7 +112,7 @@ class _PrivateRequest:
             # One message for all that is here. A body can come in tiny chunks.
             body = bytearray()
             while True:
-                event = self.parser.next_event()
+                event = self._next_event()
                 if isinstance(event, Data):
                     body += event.data
                     self.body_bytes += len(event.data)

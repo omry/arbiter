@@ -22,6 +22,7 @@ from uuid import uuid4
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from OpenSSL import SSL
 import pytest
 
 from arbiter_server import authority as a, enrollment_receipt, generations as g
@@ -1100,6 +1101,8 @@ class SendInput:
 class SendPlugin(FakePlugin):
     """One operation with the account argument that real plugins use."""
 
+    patience = 60  # Longer than a test waits for anything else.
+
     def __init__(self):
         self.calls: list[dict[str, Any]] = []
         self.runtimes: list[set[str]] = []
@@ -1113,7 +1116,7 @@ class SendPlugin(FakePlugin):
         self.calls.append(dict(arguments))
         self.runtimes.append(set(context.runtimes.keys()))
         self.entered.set()
-        assert self.finish.wait(10)
+        assert self.finish.wait(self.patience)
         return {"sent": arguments["text"]}
 
 
@@ -1133,7 +1136,10 @@ class LiveStream(PrivateStream):
     async def read(self):
         if len(self.parts) == 1 and self.wait is not None:
             await self.wait.wait()
-        return await super().read()
+        data = await super().read()
+        if isinstance(data, Exception):
+            raise data
+        return data
 
     async def write(self, data):
         if self.token is not None:
@@ -1177,6 +1183,7 @@ class PrivateServer:
         self.root = a._root(root, create=False)
         self.path = g._database(self.root, active_generation(self.root))
         self.plugin = plugin or SendPlugin()
+        self.gates = [self.plugin.finish]  # Opened at the end, also on failure.
         self.app = cast(Any, _client(tmp_path, plugin=self.plugin)._app)
         self.owner = live.coordinator(self.root)
         self.work = HTTPWork(BlockingOperationPool(workers))
@@ -1224,7 +1231,8 @@ class PrivateServer:
             try:
                 yield self
             finally:
-                self.plugin.finish.set()
+                for gate in self.gates:
+                    gate.set()
                 self.work.close()
                 await until(lambda: not self.work._pool._pending)
 
@@ -1441,6 +1449,163 @@ def test_taking_access_away_stops_a_request_at_every_point(
 
 
 @pytest.mark.parametrize("change", ["grant", "deny"])
+def test_one_change_stops_every_connection_of_a_client(
+    tmp_path, monkeypatch, caplog, change
+):
+    """Two connections wait for a body, two before the plugin and two in it."""
+    caplog.set_level(logging.INFO)
+    validated, original = threading.Event(), services._validate_operation_arguments
+
+    def validate(*args):
+        if args[2]["text"] == "entry":
+            assert validated.wait(60)
+        return original(*args)
+
+    monkeypatch.setattr(services, "_validate_operation_arguments", validate)
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch, workers=12).running() as server:
+            server.gates.append(validated)
+            client, other = server.client(PRIMARY), server.client(PRIMARY)
+            server.plugin.finish.clear()
+            body = asyncio.Event()
+
+            def start(candidate, text, wait=None):
+                parts = private_post(account="primary", text=text)
+                return [server.start(candidate, *parts, wait=wait) for _ in range(2)]
+
+            reading, entering, running = [
+                start(client, "body", body) + start(other, "body", body),
+                start(client, "entry") + start(other, "entry"),
+                start(client, "plugin") + start(other, "plugin"),
+            ]
+            await until(
+                lambda: (
+                    sorted(len(token.grants) for token in server.owner.tokens)
+                    == [0] * 4 + [1] * 8
+                    and len(server.plugin.calls) == 4
+                )
+            )
+            if change == "deny":
+                await deny(server.root, client.enrollment_id)
+            else:
+                await change_grant(server, "remove", client)
+            # Before the command reports success, no connection is left to use.
+            affected = entering[:2] + running[:2]
+            if change == "deny":
+                affected += reading[:2]
+            assert all(stream.aborted for stream in affected)
+            assert not any(s.aborted for s in reading[2:] + entering[2:] + running[2:])
+            body.set()
+            validated.set()
+            # Only the calls of the other client still reach the plugin.
+            await until(lambda: len(server.plugin.calls) == 8)
+            assert [stream.holds for stream in running] == [1] * 4
+            server.plugin.finish.set()
+            for stream in reading + entering + running:
+                await stream.finished()
+            assert [s.status for s in reading[2:] + entering[2:] + running[2:]] == (
+                [200] * 6
+            )
+            assert not any(stream.sent for stream in affected)
+            if change == "grant":
+                # They had not named an account yet, so it is now unknown.
+                assert [stream.status for stream in reading[:2]] == [404] * 2
+            await until(lambda: not any(s.holds for s in reading + entering + running))
+            texts = [call["text"] for call in server.plugin.calls]
+            assert sorted(texts) == ["body"] * 2 + ["entry"] * 2 + ["plugin"] * 4
+            assert server.owner.tokens == set()
+
+    asyncio.run(run())
+    removed = 6 if change == "deny" else 4
+    assert outcomes(caplog).count("access removed") == removed
+
+
+@pytest.mark.parametrize(
+    "change", ["grant", "deny", "other-grant", "failed", "disconnect"]
+)
+def test_eight_blocked_calls_keep_their_workers_until_they_end(
+    tmp_path, monkeypatch, caplog, change
+):
+    caplog.set_level(logging.INFO)
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch, workers=8).running() as server:
+            client, other = server.client(PRIMARY), server.client(PRIMARY)
+            query(
+                server.path,
+                "INSERT INTO enrollment_grants VALUES (?, 'echo', 'second')",
+                client.enrollment_id,
+            )
+            server.plugin.finish.clear()
+            parts = private_post(**OWN)
+            streams = [server.start(client, *parts) for _ in range(8)]
+            await until(lambda: len(server.plugin.calls) == 8)
+            # The change needs none of these workers.
+            if change == "deny":
+                await deny(server.root, client.enrollment_id)
+            elif change == "disconnect":
+                for stream in streams:
+                    stream.abort()
+            elif change == "failed":
+                # The row is deleted, but a reader keeps the commit waiting.
+                before, original = (
+                    state(server.path, client.enrollment_id),
+                    live._change,
+                )
+                deleted = []
+
+                def change_row(*args, **options):
+                    result = original(*args, **options)
+                    deleted.append(result["changed"])
+                    return result
+
+                with (
+                    monkeypatch.context() as patch,
+                    closing(sqlite3.connect(server.path, isolation_level=None)) as db,
+                ):
+                    patch.setattr(live, "_change", change_row)
+                    patch.setattr(local_control, "DENIAL_SECONDS", 3.0)
+                    db.execute("BEGIN")
+                    db.execute("SELECT * FROM enrollments").fetchall()
+                    with pytest.raises(a.AuthorityError, match="not changed"):
+                        await change_grant(server, "remove", client)
+                assert deleted == [True] and server.owner.barrier is None
+                assert state(server.path, client.enrollment_id) == before
+                permission = live.read_permission(server.root, server.owner, client)
+                assert PRIMARY in permission.grants
+            else:
+                grant = "echo/primary" if change == "grant" else "echo/second"
+                await change_grant(server, "remove", client, grant)
+            ended = change in {"grant", "deny", "disconnect"}
+            assert [stream.aborted for stream in streams] == [ended] * 8
+            if ended:
+                for stream in streams:
+                    await stream.finished()
+                assert server.owner.tokens == set()
+            # Each call really runs on. So nobody else gets its worker, and the
+            # slot of its connection is not free either.
+            for candidate in (client, other):
+                assert not (await server.request(candidate)).sent
+            assert len(server.work._pool._pending) == 8
+            assert [stream.holds for stream in streams] == [1] * 8
+            server.plugin.finish.set()
+            for stream in streams:
+                await stream.finished()
+            await until(lambda: not any(stream.holds for stream in streams))
+            assert [s.status for s in streams] == [None if ended else 200] * 8
+            # Everything works again, and no call was repeated.
+            await until(lambda: not server.work._pool._pending)
+            assert len(server.plugin.calls) == 8
+            assert (await server.request(other)).status == 200
+            expected = {"grant": 404, "deny": None}.get(change, 200)
+            assert (await server.request(client)).status == expected
+
+    asyncio.run(run())
+    assert outcomes(caplog).count("busy") == 2
+
+
+@pytest.mark.parametrize("change", ["grant", "deny"])
 def test_connection_that_ends_before_the_change_never_reaches_the_plugin(
     tmp_path, monkeypatch, change
 ):
@@ -1553,6 +1718,31 @@ def test_busy_or_stale_admission_closes_without_a_reply(
 
     asyncio.run(run())
     assert outcomes(caplog) == ["busy"]
+
+
+CHUNKED = f"POST {SEND} HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+
+def test_client_that_breaks_the_rules_is_no_failure_of_the_server(
+    tmp_path, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO)
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch).running() as server:
+            client = server.client(PRIMARY)
+            for parts in (
+                (b"nonsense\r\n\r\n",),
+                (b"GET / HTTP/1.0\r\n\r\n",),
+                (private_post(**OWN)[0], b"{}" * 99),
+                (CHUNKED.encode(), b"zz\r\n"),
+                (SSL.Error("bad record"),),
+            ):
+                assert not (await server.request(client, *parts)).sent
+
+    asyncio.run(run())
+    assert outcomes(caplog) == ["no reply"] * 5
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
 def test_contact_is_stored_once_an_hour_by_every_kind_of_request(tmp_path, monkeypatch):

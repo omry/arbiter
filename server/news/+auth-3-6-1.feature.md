@@ -1,0 +1,1 @@
+Denying an enrolled client ends all of its accepted private requests together, and removing one of its grants ends those that use it. This also works while all private connections and all operation workers are in use. Operations that already run keep their worker until they end. Only private test peers can send these requests yet.
