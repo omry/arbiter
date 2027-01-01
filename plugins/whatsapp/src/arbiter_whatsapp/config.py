@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import asdict, dataclass, fields, is_dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 import re
 from typing import Any, cast
 
@@ -13,11 +13,29 @@ from arbiter_server.services import ConfigCheckError, ConfigCheckIssue
 
 @dataclass
 class WhatsAppAccount:
-    credential: Any = "whatsapp/default"
-    policy: Any = "default"
+    credential: Any = field(
+        default="whatsapp/default",
+        metadata={
+            "help": "Name of the stored token, such as whatsapp/bot. Enrollment stores the token itself.",
+            "type": str,
+        },
+    )
+    policy: Any = field(
+        default="default",
+        metadata={
+            "help": "Policy that limits what agents can do with this account.",
+            "type": str,
+        },
+    )
     # Days of source and reply history to keep. The default matches the
     # provider's documented update retention.
-    history_days: Any = 30
+    history_days: Any = field(
+        default=30,
+        metadata={
+            "help": "Days of message history to keep, from 1 to 3650.",
+            "type": int,
+        },
+    )
 
 
 @dataclass(frozen=True)
@@ -30,14 +48,43 @@ class ResolvedAccount:
 @dataclass
 class WhatsAppPolicyConfig:
     # Preserve raw values during Hydra composition. Authorization never coerces.
-    updates: Any = True
-    send_messages: Any = True
-    read_receipts: Any = True
-    typing: Any = True
-    media_ingress: Any = True
-    media_download: Any = True
-    media_egress: Any = True
-    media_delete: Any = True
+    updates: Any = field(
+        default=True,
+        metadata={
+            "help": "Receive messages and read message history.",
+            "type": bool,
+        },
+    )
+    send_messages: Any = field(
+        default=True, metadata={"help": "Send messages.", "type": bool}
+    )
+    read_receipts: Any = field(
+        default=True, metadata={"help": "Mark messages as read.", "type": bool}
+    )
+    typing: Any = field(
+        default=True,
+        metadata={
+            "help": "Show that the agent is typing. This also needs read_receipts.",
+            "type": bool,
+        },
+    )
+    media_ingress: Any = field(
+        default=True,
+        metadata={"help": "See information about received files.", "type": bool},
+    )
+    media_download: Any = field(
+        default=True,
+        metadata={
+            "help": "Download received files. This also needs media_ingress.",
+            "type": bool,
+        },
+    )
+    media_egress: Any = field(
+        default=True, metadata={"help": "Upload and send files.", "type": bool}
+    )
+    media_delete: Any = field(
+        default=True, metadata={"help": "Delete uploaded files.", "type": bool}
+    )
 
 
 @dataclass(frozen=True)
@@ -89,42 +136,62 @@ def reference(value: object) -> str:
 def validate_config(
     accounts: Mapping[str, object], policies: Mapping[str, object]
 ) -> tuple[dict[str, ResolvedAccount], dict[str, WhatsAppPolicy]]:
-    try:
-        typed_policies: dict[str, WhatsAppPolicy] = {}
-        known = {f.name for f in fields(WhatsAppPolicy)}
-        for name, raw in policies.items():
-            values = plain(raw)
-            if set(values) - known or any(type(v) is not bool for v in values.values()):
-                raise ValueError("policy fields must be known exact booleans")
-            typed_policies[name] = WhatsAppPolicy(**values)
-        typed_accounts: dict[str, ResolvedAccount] = {}
-        seen: set[str] = set()
-        for name, raw in accounts.items():
-            values = plain(raw)
-            if set(values) - {"credential", "policy", "history_days"}:
-                raise ValueError("unknown WhatsApp account fields")
-            account = WhatsAppAccount(**values)
-            ref = reference(account.credential)
-            if (
-                not isinstance(account.policy, str)
-                or account.policy not in typed_policies
-                or ref in seen
-            ):
-                raise ValueError("missing policy or duplicate credential reference")
-            if (
-                type(account.history_days) is not int
-                or not 1 <= account.history_days <= 3650
-            ):
-                raise ValueError("history_days must be an integer from 1 to 3650")
-            seen.add(ref)
-            typed_accounts[name] = ResolvedAccount(
-                ref, account.policy, account.history_days
+    """Check every value exactly. An error names the setting, never its value."""
+    issues: list[ConfigCheckIssue] = []
+    typed_policies: dict[str, WhatsAppPolicy] = {}
+    for name, raw in policies.items():
+
+        def policy_issue(message: str, setting: str | None = None) -> None:
+            issues.append(ConfigCheckIssue(message, policy=str(name), setting=setting))
+
+        values = _values(raw, WhatsAppPolicy, policy_issue)
+        for key, value in values.items():
+            if type(value) is not bool:
+                policy_issue(f"{key} must be true or false", key)
+                values[key] = False
+        typed_policies[name] = WhatsAppPolicy(**values)
+    typed_accounts: dict[str, ResolvedAccount] = {}
+    seen: set[str] = set()
+    for name, raw in accounts.items():
+
+        def account_issue(message: str, setting: str | None = None) -> None:
+            issues.append(ConfigCheckIssue(message, account=str(name), setting=setting))
+
+        account = WhatsAppAccount(**_values(raw, WhatsAppAccount, account_issue))
+        try:
+            credential = reference(account.credential)
+        except ValueError:
+            account_issue("credential must have the form whatsapp/<name>", "credential")
+        else:
+            if credential in seen:
+                account_issue("another account uses this credential", "credential")
+            seen.add(credential)
+        if not isinstance(account.policy, str) or account.policy not in typed_policies:
+            account_issue("policy must name a configured policy", "policy")
+        days = account.history_days
+        if type(days) is not int or not 1 <= days <= 3650:
+            account_issue(
+                "history_days must be a whole number from 1 to 3650", "history_days"
             )
-        return typed_accounts, typed_policies
+        typed_accounts[name] = ResolvedAccount(account.credential, account.policy, days)
+    if issues:
+        raise ConfigCheckError(issues)
+    return typed_accounts, typed_policies
+
+
+def _values(
+    raw: object, schema: type[Any], add_issue: Callable[[str], None]
+) -> dict[str, Any]:
+    try:
+        values = plain(raw)
     except (ValueError, TypeError):
-        raise ConfigCheckError(
-            [ConfigCheckIssue("Invalid WhatsApp account or policy configuration.")]
-        ) from None
+        add_issue("the configuration must be a mapping with readable values")
+        return {}
+    known = {item.name for item in fields(schema)}
+    if set(values) - known:
+        # The key can be a misplaced secret, so do not repeat it.
+        add_issue(f"unknown setting; the known settings are {', '.join(sorted(known))}")
+    return {key: value for key, value in values.items() if key in known}
 
 
 def register_configs(config_store: ConfigStore) -> None:
