@@ -247,6 +247,63 @@ def test_leaving_the_line_keeps_every_slot():
         pool.close()
 
 
+@pytest.mark.parametrize("fails", [False, True])
+def test_work_gives_everything_back_before_its_caller_goes_on(monkeypatch, fails):
+    """Also when the caller looks at the result before the worker thread is done."""
+    pool = BlockingOperationPool(1)
+    finished, wrap = [], asyncio.wrap_future
+
+    def late(future, **options):
+        deadline = time.monotonic() + 5
+        while not future.done():
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+        return wrap(future, **options)
+
+    def work():
+        if fails:
+            raise ValueError("failed")
+        return "done"
+
+    def on_finished():
+        time.sleep(0.05)
+        finished.append(True)
+
+    async def exercise():
+        monkeypatch.setattr(asyncio, "wrap_future", late)
+        for count in range(1, 4):
+            if fails:
+                with pytest.raises(ValueError, match="failed"):
+                    await pool.run(work, on_finished=on_finished)
+            else:
+                assert await pool.run(work, on_finished=on_finished) == "done"
+            assert finished == [True] * count
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        pool.close()
+
+
+def test_a_failed_callback_still_gives_the_caller_its_result(monkeypatch):
+    pool = BlockingOperationPool(1)
+    raised = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: raised.append(args))
+
+    def on_finished():
+        raise RuntimeError("callback")
+
+    async def exercise():
+        for _ in range(2):
+            assert await pool.run(lambda: "done", on_finished=on_finished) == "done"
+        await _until(lambda: len(raised) == 2)
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        pool.close()
+
+
 def test_close_ends_waiting_steps():
     pool = BlockingOperationPool(1)
     finished = []

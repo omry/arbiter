@@ -28,7 +28,7 @@ import pytest
 from arbiter_server import authority as a, enrollment_receipt, generations as g
 from arbiter_server import live_authority as live, local_control, owner_issuers
 from arbiter_server import pairing_carrier
-from arbiter_server import native_http, services
+from arbiter_server import blocking, native_http, services
 from arbiter_server.blocking import BlockingOperationPool
 from arbiter_server.credentials import AccessCandidate
 from arbiter_server.credentials import Identity, Role, SigningCredential
@@ -1141,14 +1141,21 @@ class LiveStream(PrivateStream):
             raise data
         return data
 
-    async def write(self, data):
+    def check(self):
         if self.token is not None:
             try:
                 self.token.check()
             except ValueError:
                 self.abort()  # As the real stream does.
                 raise
+
+    async def write(self, data):
+        self.check()
         await super().write(data)
+
+    async def close(self):
+        self.check()
+        await super().close()
 
     async def finished(self):
         assert self.task is not None
@@ -1440,7 +1447,7 @@ def test_taking_access_away_stops_a_request_at_every_point(
             else:
                 assert stream.aborted and not stream.sent
                 assert calls == (2 if moment == "plugin" else 1)
-            assert server.owner.tokens == set()
+            await until(lambda: server.owner.tokens == set())
 
     asyncio.run(run())
     refused = change in {"grant", "deny"}
@@ -1469,6 +1476,7 @@ def test_one_change_stops_every_connection_of_a_client(
             client, other = server.client(PRIMARY), server.client(PRIMARY)
             server.plugin.finish.clear()
             body = asyncio.Event()
+            server.gates.append(cast(Any, body))
 
             def start(candidate, text, wait=None):
                 parts = private_post(account="primary", text=text)
@@ -1582,8 +1590,13 @@ def test_eight_blocked_calls_keep_their_workers_until_they_end(
             if ended:
                 for stream in streams:
                     await stream.finished()
-                assert server.owner.tokens == set()
-            # Each call really runs on. So nobody else gets its worker, and the
+            # Each call really runs on. Its token can do nothing any more, but it
+            # stays, like the worker, until the call ends.
+            tokens = [stream.token for stream in streams]
+            assert server.owner.tokens == set(tokens) and len(tokens) == 8
+            assert [token.ended for token in tokens] == [ended] * 8
+            assert len(server.work._bridges) == 8
+            # So nobody else gets its worker, and the
             # slot of its connection is not free either.
             for candidate in (client, other):
                 assert not (await server.request(candidate)).sent
@@ -1596,20 +1609,22 @@ def test_eight_blocked_calls_keep_their_workers_until_they_end(
             assert [s.status for s in streams] == [None if ended else 200] * 8
             # Everything works again, and no call was repeated.
             await until(lambda: not server.work._pool._pending)
-            assert len(server.plugin.calls) == 8
+            await until(lambda: not server.work._bridges)
+            assert len(server.plugin.calls) == 8 and server.owner.tokens == set()
             assert (await server.request(other)).status == 200
             expected = {"grant": 404, "deny": None}.get(change, 200)
             assert (await server.request(client)).status == expected
 
     asyncio.run(run())
     assert outcomes(caplog).count("busy") == 2
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
 @pytest.mark.parametrize("change", ["grant", "deny"])
 def test_connection_that_ends_before_the_change_never_reaches_the_plugin(
     tmp_path, monkeypatch, change
 ):
-    """The change no longer finds its token, and its barrier is already gone."""
+    """Its worker still runs, so the change still finds its token."""
     bound, go_on = threading.Event(), threading.Event()
     original = services._validate_operation_arguments
 
@@ -1630,12 +1645,37 @@ def test_connection_that_ends_before_the_change_never_reaches_the_plugin(
                 await deny(server.root, client.enrollment_id)
             else:
                 await change_grant(server, "remove", client)
-            assert server.owner.barrier is None and not stream.aborted
+            assert server.owner.barrier is None and stream.token.revoked
             go_on.set()
+            await stream.finished()
+            assert not server.plugin.calls and not stream.sent
+            await until(lambda: server.owner.tokens == set())
+
+    asyncio.run(run())
+
+
+def test_closed_carrier_starts_no_call_before_its_connection_has_ended(
+    tmp_path, monkeypatch, caplog
+):
+    """A carrier closes first. Its token learns of the end a moment later."""
+    caplog.set_level(logging.INFO)
+    enter = live.Token.enter
+
+    async def entering(token):
+        token._carrier.closed = True
+        assert not token.ended
+        await enter(token)
+
+    monkeypatch.setattr(live.Token, "enter", entering)
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch).running() as server:
+            stream = server.start(server.client(PRIMARY), *private_post(**OWN))
             await stream.finished()
             assert not server.plugin.calls and not stream.sent
 
     asyncio.run(run())
+    assert outcomes(caplog) == ["no reply"]
 
 
 def test_request_that_meets_a_barrier_ends_as_busy(tmp_path, monkeypatch, caplog):
@@ -2072,6 +2112,217 @@ def test_removal_shares_the_waiting_place_with_denial(tmp_path, monkeypatch):
             assert (await removal)["result"] == "removed"
 
     asyncio.run(run())
+
+
+def reply_with(status=200, body=b"", more=False, **headers):
+    async def app(_scope, _receive, send):
+        pairs = [(k.replace("_", "-").encode(), v) for k, v in headers.items()]
+        await send({"type": "http.response.start", "status": status, "headers": pairs})
+        await send({"type": "http.response.body", "body": body, "more_body": more})
+
+    return app
+
+
+def then_fail(app=None):
+    async def failing(scope, receive, send):
+        if app is not None:
+            await app(scope, receive, send)
+        raise LookupError("private-text")
+
+    return failing
+
+
+def after_body(app):
+    async def reading(scope, receive, send):
+        while (await receive())["more_body"]:
+            pass
+        await app(scope, receive, send)
+
+    return reading
+
+
+async def silent(_scope, _receive, _send):
+    """It returns, but it never replies."""
+
+
+async def twice(scope, receive, send):
+    await reply_with()(scope, receive, send)
+    await reply_with(500)(scope, receive, send)
+
+
+async def unsupported(_scope, _receive, send):
+    await send({"type": "http.response.trailers"})
+
+
+async def reads(_scope, receive, send):
+    while (await receive())["type"] != "http.disconnect":
+        pass
+    # As a framework does when it did not expect this.
+    await reply_with(500)(_scope, receive, send)
+
+
+ENDED = "status 200, then connection ended"
+# What happens, the outcome in the log, and whether the log also has an error.
+OUTCOMES: dict[str, Any] = {
+    "reply": (reply_with(), "status 200", False),
+    "handled-failure": (reply_with(500), "status 500", False),
+    "reported-failure": (then_fail(reply_with(500)), "status 500", True),
+    "second-reply": (twice, "status 200", True),
+    "failure": (then_fail(), "error", True),
+    "failure-in-reply": (
+        then_fail(reply_with(more=True)),
+        "status 200, then error",
+        True,
+    ),
+    "no-reply": (silent, "error", True),
+    "half-a-reply": (reply_with(more=True), "status 200, then error", True),
+    "wrong-message": (unsupported, "error", True),
+    "large-header": (reply_with(x_large=b"x" * 100_000), "error", True),
+    "wrong-length": (
+        reply_with(body=b"ab", content_length=b"1"),
+        "status 200, then error",
+        True,
+    ),
+    "client-gone": (reads, "no reply", False),
+    "client-gone-in-reply": (reply_with(body=b"x" * 50_000), ENDED, False),
+    "cut-after-header": (reply_with(), ENDED, False),
+    "tls-too-slow": (reply_with(body=b"x" * 50_000), ENDED, False),
+    "deadline-passed": (after_body(reply_with(body=b"x")), ENDED, False),
+    "no-thread": (reply_with(), "error", True),
+    "damaged-state": (reply_with(), "error", True),
+    "broken-database": (reply_with(), "error", True),
+}
+
+
+@pytest.mark.parametrize("case", OUTCOMES)
+def test_outcome_names_who_ended_the_request(tmp_path, monkeypatch, caplog, case):
+    caplog.set_level(logging.INFO)
+    app, outcome, error = OUTCOMES[case]
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch).running() as server:
+            client = server.client(PRIMARY)
+            server.serve = native_http.private_requests(
+                server.root,
+                app,
+                server.work,
+                NativeTransportLimitsConfig(),
+                max_body=1 << 20,
+            )
+            head, body = private_post(**OWN)
+            parts = [head, body]
+            if case == "client-gone":
+                parts = [head, body[:3]]
+            elif case == "damaged-state":
+                (server.root / g.ACTIVE).write_bytes(b"{}")
+            elif case == "broken-database":
+                query(server.path, "ALTER TABLE enrollment_grants RENAME TO lost")
+            stream = server.start(client, *parts)
+            if case == "no-thread":
+
+                def start(**_options):
+                    raise RuntimeError("private-text")
+
+                monkeypatch.setattr(
+                    blocking, "threading", SimpleNamespace(Thread=start)
+                )
+            elif case == "deadline-passed":
+
+                def set_deadline(_seconds):
+                    if stream.sent:  # Its timer comes only a moment later.
+                        raise ValueError
+
+                monkeypatch.setattr(stream, "set_deadline", set_deadline)
+            elif case == "cut-after-header":
+                first = stream.write
+
+                async def only_header(data):
+                    await first(data)
+                    raise ValueError  # In the wait that follows.
+
+                monkeypatch.setattr(stream, "write", only_header)
+            elif case in {"client-gone-in-reply", "tls-too-slow"}:
+                original, writes = stream.write, []
+
+                async def write(data):
+                    writes.append(data)
+                    if len(writes) == 3:  # The header and one piece are sent.
+                        raise TimeoutError if case == "tls-too-slow" else ValueError
+                    await original(data)
+
+                monkeypatch.setattr(stream, "write", write)
+            await stream.finished()
+            await until(lambda: not stream.holds and not server.owner.tokens)
+            assert stream.closed is (outcome in {"status 200", "status 500"})
+
+    asyncio.run(run())
+    assert outcomes(caplog) == [outcome]
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == error and "private-text" not in caplog.text
+
+
+@pytest.mark.parametrize("moment", ["entry", "plaintext", "reply", "end"])
+def test_log_says_how_far_a_reply_was_when_a_change_met_it(
+    tmp_path, monkeypatch, caplog, moment
+):
+    """A change meets the request before the plugin, in the reply, or after it."""
+    caplog.set_level(logging.INFO)
+
+    async def run():
+        async with PrivateServer(tmp_path, monkeypatch).running() as server:
+            client = server.client(PRIMARY)
+            stream = server.start(client, *private_post(**OWN))
+            barrier = (client.enrollment_id, PRIMARY)
+            enter, close, write = live.Token.enter, stream.close, stream.write
+
+            async def entering(token):
+                if len(server.owner.tokens) and token.grants:
+                    server.owner.barrier = barrier
+                try:
+                    await enter(token)
+                finally:
+                    server.owner.barrier = None  # It was rolled back.
+
+            async def writing(data):
+                server.owner.barrier = barrier if stream.sent else None
+                await write(data)
+
+            send = native_http._PrivateRequest.send
+
+            async def sending(private, message):
+                if message["type"] == "http.response.body":
+                    server.owner.barrier = barrier
+                await send(private, message)
+
+            async def encrypting(data):
+                server.owner.barrier = None  # It is rolled back in this time.
+                await write(data)
+
+            async def closing_():
+                server.owner.barrier = barrier
+                await close()
+
+            if moment == "entry":
+                monkeypatch.setattr(live.Token, "enter", entering)
+            elif moment == "plaintext":
+                monkeypatch.setattr(native_http._PrivateRequest, "send", sending)
+                monkeypatch.setattr(stream, "write", encrypting)
+            elif moment == "reply":
+                monkeypatch.setattr(stream, "write", writing)
+            else:
+                monkeypatch.setattr(stream, "close", closing_)
+            await stream.finished()
+            server.owner.barrier = None
+            assert not server.plugin.calls if moment == "entry" else server.plugin.calls
+            assert stream.aborted is (moment != "entry")
+            assert stream.closed is (moment == "entry")
+            return stream.status
+
+    status = asyncio.run(run())
+    # The complete reply was sent before its goodbye met the change.
+    complete = moment in {"entry", "end"}
+    after = "" if complete else ", then busy"
+    assert outcomes(caplog) == [f"status {status}{after}"]
 
 
 def test_native_log_line_has_only_the_enrollment_and_the_outcome(

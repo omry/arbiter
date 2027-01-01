@@ -373,6 +373,29 @@ func TestPythonNativeHTTPPeer(t *testing.T) {
 				t.Error("unexpected result: ", err)
 			}
 		}
+	case "large-cut":
+		// The server takes the access away in the middle of this reply.
+		reply, err := api.RunOperation(context.Background(), "echo:send",
+			map[string]any{"account": input.Account, "text": strings.Repeat("r", 500_000)})
+		if err == nil || reply != nil {
+			t.Fatal("cut reply looked complete: ", err)
+		}
+	case "accounts":
+		// Exactly the granted accounts, although the server has more.
+		listed, err := api.PluginAccounts(context.Background(), "echo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		accounts, _ := listed["accounts"].([]any)
+		for _, each := range accounts {
+			account, _ := each.(map[string]any)
+			name, _ := account["account"].(string)
+			names = append(names, name)
+		}
+		if strings.Join(names, ",") != input.Account {
+			t.Fatal("wrong accounts: ", listed)
+		}
 	case "no-file":
 		// The operation runs, but the server has no way to return a file.
 		_, err := api.RunOperation(context.Background(), "echo:send",
