@@ -157,7 +157,8 @@ def agent(tmp_path: Path) -> Agent:
 
 
 def _texts(sent: list[dict[str, Any]]) -> list[str]:
-    return [message["message"]["text"]["body"] for message in sent]
+    """Return the texts without the invisible characters that the script adds."""
+    return [message["message"]["text"]["body"].rstrip("\u2800") for message in sent]
 
 
 def _documented(title: str) -> str:
@@ -187,7 +188,9 @@ def test_the_example_answers_every_message_except_reactions(agent: Agent) -> Non
         "reply_to_message_id": "id-text",
         "message": {
             "type": "text",
-            "text": {"body": 'You wrote: It\'s "here" $HOME `id`\n2'},
+            "text": {
+                "body": 'You wrote: It\'s "here" $HOME `id`\n2' + "\u2800" * 27,
+            },
         },
     }
     assert _texts(sent[1:]) == [
@@ -255,6 +258,18 @@ def test_failures_and_long_answers(agent: Agent) -> None:
     assert _texts(agent.run(text, handle=long)) == ["é" * 4096]
     agent.environment["LC_ALL"] = "C"
     assert _texts(agent.run(text, handle=long)) == ["é" * 4096]
+
+
+def test_answers_end_with_invisible_characters(agent: Agent) -> None:
+    def body(length: int) -> str:
+        handle = f"handle() {{\n  printf 'א%.0s' $(seq {length})\n}}\n"
+        (sent,) = agent.run(_message("text", {"body": "hi"}), handle=handle)
+        return sent["message"]["text"]["body"]
+
+    assert body(470) == "א" * 470 + "\u2800" * 114
+    # The answer itself is more important than the invisible characters.
+    assert body(4090) == "א" * 4090 + "\u2800" * 6
+    assert body(4096) == "א" * 4096
 
 
 def test_a_new_account_skips_older_messages(agent: Agent) -> None:

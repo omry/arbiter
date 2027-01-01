@@ -103,10 +103,15 @@ while true; do
       [[ -n $answer ]] || continue
       # Arbiter refuses a linked reply to a message that it could not read. The first cut
       # keeps a very long answer within the size limit of an argument.
+      # WhatsApp on iPhone does not show the last lines of Hebrew messages of about three lines or
+      # more. End each answer with invisible characters, so that those are hidden instead. Blank
+      # lines or one such character are not enough. Longer messages need more of them.
       run send_message --argjson message "$message" --arg answer "${answer:0:20000}" '{
         account: $account,
         participant_id: $message.from,
-        message: {type: "text", text: {body: $answer[:4096]}}
+        message: {type: "text", text: {body: (
+          $answer[:4096] | (. + "\u2800" * (length / 5 + 20 | floor))[:4096]
+        )}}
       } | if $message.type == "unsupported" then . else .reply_to_message_id = $message.id end'
     done
 done

@@ -118,6 +118,9 @@ need access to Arbiter. Change both `--sandbox` options if the agent must do mor
 - Run only one copy for each account. Two copies would take messages from each other.
 - The script handles one message at a time. A new message waits until the agent finishes.
 - An answer has at most 4096 characters. The rest is cut off.
+- WhatsApp on iPhone hides the last lines of longer Hebrew messages. The script adds invisible
+  characters to the end of each answer, so that those are hidden instead. In answers of more
+  than about 3400 characters, there is not enough room for all of them.
 - If Arbiter cannot send the answer, the error appears only in the terminal.
 - If you stop the script while it is working, it does not handle the remaining messages
   later. You can [read them again](./behavior#reading-messages-again).
