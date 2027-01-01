@@ -189,11 +189,24 @@ for private test peers only. The server decides in this order:
 - If that happens while the operation runs, the operation goes on, because it may
   already have had an effect. The client gets no result.
 
+Before a denial reports success, the server ends every request that it has already
+accepted from this client, on all of its connections. The removal of a grant does
+the same for the requests that use this grant. A request that the server has not
+accepted yet is checked against the new state, and refused if that does not allow
+it. This also works while all private connections and all operation workers are in
+use.
+
+An operation that already runs keeps its worker and its connection slot until it
+ends, and the server never starts it a second time. If such operations take all
+workers, requests of other clients end without a reply until one is free. Health
+requests and local commands still work, unless the computer itself has no resources
+left.
+
 The client can also ask over this connection what is available. It uses the same
 paths as the existing API, but the replies contain only its own accounts, their
 plugins and policies, and the operations that it can use. Nothing says that there
 is more, neither a number nor an error. If an account that such a reply depends on
-is removed before the reply is sent, the client gets no reply.
+is removed while the server prepares the reply, the client gets no reply.
 
 **Email replies and drafts need two grants**: the `smtp` account and the `imap`
 account of the same name, for example `smtp/personal` and `imap/personal`. They
@@ -208,11 +221,11 @@ server saves it also for a client that has only the `smtp` account. The result
 says only whether the copy was saved, the account name, the folder and, if it
 failed, the reason and the type of error.
 
-**Files are not available over this connection.** The operations that export an
-attachment or an original message are not shown, and calling one gives "not
-found". If another plugin tries to return a file, the call fails with
-`artifact_unavailable`. The operation itself may already have run, so check
-before you repeat it. The existing API still returns files.
+**Files will not be available over this connection** when clients start to use it.
+The operations that export an attachment or an original message are then not shown,
+and calling one gives "not found". If another plugin tries to return a file, the
+call fails with `artifact_unavailable`. The operation itself may already have run,
+so check before you repeat it. The existing API still returns files.
 
 Grants belong to the configured name. A new password or another server under the
 same name keeps them. Use a new name if existing clients must not get the new
