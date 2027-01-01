@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
@@ -11,11 +12,13 @@ from arbiter_server.services import (
     CapabilityDescriptor,
     OperationCatalog,
     OperationDescriptor,
+    PluginCaller,
     RuntimeRegistry,
     ServicePluginContext,
     ServiceRuntimeContext,
     ServicePlugin,
     operation_input_schema,
+    plugin_caller,
 )
 
 
@@ -378,3 +381,66 @@ def test_scoped_catalog_shows_only_what_the_grants_reach(grants, operations) -> 
     catalog.invoke_operation("a:c", {"name": "x"})
     assert plugins[0].contexts == [["a", "b", "c"]]
     assert not catalog.has_operation("a") and catalog.has_operation("a:c")
+
+
+CALLER = PluginCaller("server", "agent", "enrollment", "one")
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError, OperationError])
+def test_plugin_sees_its_caller_only_during_the_call(error) -> None:
+    seen: list[object] = []
+
+    class Asking(ExamplePlugin):
+        def invoke_operation(self, operation, arguments, context):  # type: ignore[no-untyped-def]
+            seen.append(plugin_caller())
+            if error is OperationError:
+                raise OperationError("not_found", "no")
+            if error is not None:
+                raise error("no")
+
+    catalog = OperationCatalog(
+        [Asking()],
+        ServicePluginContext(RuntimeRegistry({"example": object(), "imap": object()})),
+        max_account_preview_limit=8,
+        max_operation_preview_limit=8,
+    )
+
+    def call(caller: PluginCaller | None) -> None:
+        try:
+            catalog.invoke_operation(
+                "example:run",
+                {"name": "x"},
+                enter=lambda: seen.append(plugin_caller()),
+                caller=caller,
+            )
+        except OperationError:
+            assert error is not None
+        assert plugin_caller() is None
+
+    # One worker thread serves one caller after another, and calls without one.
+    with ThreadPoolExecutor(1) as worker:
+        for caller in (CALLER, None, replace(CALLER, account="two"), None):
+            worker.submit(call, caller).result()
+    assert seen == [None, CALLER, None, None, None, replace(CALLER, account="two")] + [
+        None,
+        None,
+    ]
+
+
+def test_descriptors_ask_no_plugin_about_accounts() -> None:
+    class Silent(NamedRuntime):
+        def account_summaries(self) -> dict[str, object]:
+            raise AssertionError("asked for accounts")
+
+    catalog = OperationCatalog(
+        [ContextPlugin("b"), ContextPlugin("a")],
+        ServicePluginContext(RuntimeRegistry({"a": Silent(), "b": Silent()})),
+        max_account_preview_limit=8,
+        max_operation_preview_limit=8,
+    )
+    for view in (catalog, catalog.scoped([("a", "one"), ("b", "two")])):
+        assert [(item.name, item.description) for item in view.descriptors()] == [
+            ("a", "The a plugin."),
+            ("b", "The b plugin."),
+        ]
+    assert [item.name for item in catalog.scoped([("b", "one")]).descriptors()] == ["b"]

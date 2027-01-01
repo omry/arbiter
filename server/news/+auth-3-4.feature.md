@@ -1,0 +1,1 @@
+The private connection of enrolled clients does not return files. If a plugin tries to, the operation fails with `artifact_unavailable`, and nothing is stored. Plugins can ask the server which enrolled client called them, and with which account. Only private test peers can use this connection yet. The existing API still returns files.

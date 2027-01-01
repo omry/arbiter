@@ -9,6 +9,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextvars import ContextVar
 from dataclasses import MISSING, Field, asdict, dataclass, field, fields, is_dataclass
 from types import UnionType
 from typing import Any, Literal, Protocol, TypeVar, Union, cast, get_args, get_origin
@@ -300,6 +301,30 @@ def check_service_plugin_config(
     return tuple(warnings or ())
 
 
+@dataclass(frozen=True)
+class PluginCaller:
+    """Who called this operation, as proved by the server, and its account."""
+
+    server_id: str
+    agent_id: str
+    enrollment_id: str
+    account: str
+
+
+_plugin_caller: ContextVar[PluginCaller | None] = ContextVar(
+    "arbiter_plugin_caller", default=None
+)
+
+
+def plugin_caller() -> PluginCaller | None:
+    """The caller of the operation that runs in this worker, or nobody.
+
+    Read it on the thread of the call. A thread that a plugin starts itself does
+    not have it, so pass the value on.
+    """
+    return _plugin_caller.get()
+
+
 class OperationCatalog:
     def __init__(
         self,
@@ -406,6 +431,10 @@ class OperationCatalog:
             ]
         }
 
+    def descriptors(self) -> list[CapabilityDescriptor]:
+        """Names and descriptions only. It asks no plugin about its accounts."""
+        return [self._capabilities[name] for name in sorted(self._capabilities)]
+
     def describe_capability(self, capability: str) -> dict[str, object]:
         descriptor = self._require_capability(capability)
         return {
@@ -507,10 +536,12 @@ class OperationCatalog:
         arguments: Mapping[str, Any] | None = None,
         *,
         enter: Callable[[], None] | None = None,
+        caller: PluginCaller | None = None,
     ) -> object:
         """Validate and call the plugin.
 
-        ``enter`` gives the last permission, directly before the plugin.
+        ``enter`` gives the last permission, directly before the plugin, which
+        can then read ``caller`` with ``plugin_caller``.
         """
         capability, operation = parse_operation_id(operation_ref)
         descriptor = self._require_operation(capability, operation)
@@ -521,6 +552,8 @@ class OperationCatalog:
         )
         if enter is not None:
             enter()
+        # The worker thread serves other callers later, so always take it back.
+        previous = _plugin_caller.set(caller)
         try:
             return self._plugins[capability].invoke_operation(
                 operation, operation_arguments, self._contexts[capability]
@@ -534,6 +567,8 @@ class OperationCatalog:
                 "Internal Arbiter server error.",
                 plugin=capability,
             ) from None
+        finally:
+            _plugin_caller.reset(previous)
 
     def check_operation(
         self,

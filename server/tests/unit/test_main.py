@@ -11,6 +11,7 @@ from typing import Any, cast
 
 import pytest
 from omegaconf import OmegaConf
+from omegaconf.errors import ConfigAttributeError
 
 from arbiter_server.config import (
     AppConfig,
@@ -5770,3 +5771,11 @@ def test_grant_needs_a_plugin_and_an_account(grant):
     with pytest.raises(AuthorityError, match="PLUGIN/ACCOUNT"):
         parse_grant(grant)
     assert parse_grant("imap/personal") == ("imap", "personal")
+
+
+@pytest.mark.parametrize("name", ["artifact_store", "private_artifact_routes"])
+def test_no_setting_reaches_the_internal_artifact_arguments(name) -> None:
+    config = OmegaConf.structured(AppConfig())
+    for section in (config, config.arbiter, config.arbiter.server):
+        with pytest.raises(ConfigAttributeError):
+            setattr(section, name, True)

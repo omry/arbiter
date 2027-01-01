@@ -44,6 +44,8 @@ from .artifacts import (
     ArtifactExpired,
     ArtifactNotFound,
     ArtifactStore,
+    ArtifactUnavailable,
+    ClosedArtifactStore,
 )
 from .cli_errors import print_cli_error
 from .blocking import BlockingOperationPool, validate_worker_limit
@@ -73,6 +75,7 @@ from .services import (
     ConfigCheckError,
     ConfigCheckIssue,
     OperationCatalog,
+    PluginCaller,
     RuntimeRegistry,
     SERVICE_PLUGIN_ENTRY_POINT_GROUP,
     ServicePlugin,
@@ -875,7 +878,7 @@ def _service_runtime_context(
         ),
     }
     artifact_store = shared.get("artifact_store")
-    if isinstance(artifact_store, ArtifactStore):
+    if isinstance(artifact_store, ArtifactStore | ClosedArtifactStore):
         plugin_dependencies["artifact_store"] = artifact_store.for_plugin(
             service_plugin.name
         )
@@ -1937,9 +1940,7 @@ def _operation_details_payload(
     catalog: OperationCatalog,
     operation_ref: str,
     *,
-    max_artifact_bytes: int,
-    max_artifact_storage_bytes: int,
-    max_artifact_count: int,
+    artifact_store: ArtifactStore | ClosedArtifactStore,
 ) -> object:
     details = catalog.describe_operation(operation_ref)
     plugin = details.get("capability", "")
@@ -1954,10 +1955,15 @@ def _operation_details_payload(
         "output_schema": {},
         "artifact_policy": {
             "inline_max_bytes": INLINE_ARTIFACT_MAX_BYTES,
-            "max_artifact_bytes": max_artifact_bytes,
-            "max_artifact_storage_bytes": max_artifact_storage_bytes,
-            "max_artifact_count": max_artifact_count,
+            "max_artifact_bytes": artifact_store.max_artifact_bytes,
+            "max_artifact_storage_bytes": artifact_store.max_artifact_storage_bytes,
+            "max_artifact_count": artifact_store.max_artifact_count,
             "supports_uploads": False,
+            **(
+                {"available": False}
+                if isinstance(artifact_store, ClosedArtifactStore)
+                else {}
+            ),
         },
     }
 
@@ -1965,20 +1971,48 @@ def _operation_details_payload(
 def _operation_response_payload(
     result: object,
     *,
-    artifact_store: ArtifactStore,
+    plugin: str,
+    artifact_store: ArtifactStore | ClosedArtifactStore,
 ) -> dict[str, object]:
     json_result = _jsonable(result)
+    if isinstance(artifact_store, ClosedArtifactStore):
+        _refuse_returned_files(json_result, plugin=plugin)
     return {
         "result": json_result,
-        "artifacts": _operation_artifacts(json_result, artifact_store=artifact_store),
+        "artifacts": _operation_artifacts(
+            json_result, plugin=plugin, artifact_store=artifact_store
+        ),
         "warnings": [],
     }
+
+
+def _refuse_returned_files(result: object, *, plugin: str) -> None:
+    """Files are closed, so no reference to one should leave at any depth.
+
+    This catches the mistake of a plugin, by the names that a delivery uses. It
+    is not what keeps files in: without an open store there is no route to one.
+    """
+    waiting = [result]
+    while waiting:
+        item = waiting.pop()
+        if isinstance(item, Mapping):
+            links = [item.get(name) for name in ("url", "content_url")]
+            if item.get("delivery") == "arbiter_artifact" or any(
+                isinstance(link, str) and f"{ARTIFACT_ROUTE_PREFIX}/" in link
+                for link in links
+            ):
+                # The plugin has done its work, so do not invite a repetition.
+                raise ArtifactUnavailable(plugin, replay="unsafe")
+            waiting.extend(item.values())
+        elif isinstance(item, list):
+            waiting.extend(item)
 
 
 def _operation_artifacts(
     result: object,
     *,
-    artifact_store: ArtifactStore,
+    plugin: str,
+    artifact_store: ArtifactStore | ClosedArtifactStore,
 ) -> list[dict[str, object]]:
     if not isinstance(result, Mapping):
         return []
@@ -1996,6 +2030,7 @@ def _operation_artifacts(
     for candidate in candidates:
         artifact = _native_artifact_from_descriptor(
             candidate,
+            plugin=plugin,
             artifact_store=artifact_store,
         )
         if artifact is None:
@@ -2011,7 +2046,8 @@ def _operation_artifacts(
 def _native_artifact_from_descriptor(
     descriptor: object,
     *,
-    artifact_store: ArtifactStore,
+    plugin: str,
+    artifact_store: ArtifactStore | ClosedArtifactStore,
 ) -> dict[str, object] | None:
     if not isinstance(descriptor, Mapping):
         return None
@@ -2019,6 +2055,8 @@ def _native_artifact_from_descriptor(
     nonce = _artifact_nonce_from_url(_string_or_none_value(descriptor.get("url")))
     if artifact_id is None or nonce is None:
         return None
+    if isinstance(artifact_store, ClosedArtifactStore):
+        raise ArtifactUnavailable(plugin, replay="unsafe")
     content_type = _string_or_none_value(descriptor.get("content_type"))
     size = descriptor.get("size")
     sha256 = _string_or_none_value(descriptor.get("sha256"))
@@ -2313,7 +2351,8 @@ def _create_native_http_app(
     catalog: OperationCatalog,
     service_plugins: Sequence[ServicePlugin],
     deployment_scope: DeploymentScope | str,
-    artifact_store: ArtifactStore,
+    artifact_store: ArtifactStore | ClosedArtifactStore,
+    private_artifact_routes: bool,
     max_request_body_bytes: int,
     max_blocking_workers: int,
 ) -> object:
@@ -2483,20 +2522,10 @@ def _create_native_http_app(
         }
 
     def plugins(_request: Request, catalog: OperationCatalog, _visible: Visible) -> Any:
-        capabilities = cast(
-            Sequence[Mapping[str, object]],
-            catalog.describe_capabilities(
-                operation_preview_limit=0,
-                account_preview_limit=0,
-            )["capabilities"],
-        )
         return {
             "plugins": [
-                {
-                    "id": capability["id"],
-                    "summary": capability.get("description", ""),
-                }
-                for capability in capabilities
+                {"id": capability.name, "summary": capability.description}
+                for capability in catalog.descriptors()
             ]
         }
 
@@ -2558,9 +2587,7 @@ def _create_native_http_app(
         return _operation_details_payload(
             catalog,
             request.path_params["operation_id"],
-            max_artifact_bytes=artifact_store.max_artifact_bytes,
-            max_artifact_storage_bytes=artifact_store.max_artifact_storage_bytes,
-            max_artifact_count=artifact_store.max_artifact_count,
+            artifact_store=artifact_store,
         )
 
     lookups = {
@@ -2600,6 +2627,9 @@ def _create_native_http_app(
             def answer(bridge: LoopBridge) -> object:
                 try:
                     visible = bridge.call(caller.token.discover(configured, plugin))
+                except OperationError as exc:
+                    return _native_exception_response(exc)
+                try:
                     return _native_response(
                         lookup(request, catalog.scoped(visible), visible)
                     )
@@ -2617,16 +2647,23 @@ def _create_native_http_app(
         caller = request.scope["arbiter.caller"]
         # Before the body: some account that has this operation. After it: the
         # exact account, and the operation with what the caller has for it.
+        # A plugin describes itself for it, so that belongs on the worker.
+        # The token itself belongs to the event loop.
+        work = request.scope["arbiter.work"]
         visible = caller.token.visible(configured)
-        try:
-            known = catalog.scoped(visible).has_operation(
-                request.path_params["operation_id"]
-            )
-        except Exception as exc:
-            return private_failure(request, exc)
-        if not known:
-            return hidden(request)
-        return await run_operation(request, request.scope["arbiter.work"], caller)
+
+        def refusal(_bridge: LoopBridge) -> object | None:
+            try:
+                known = catalog.scoped(visible).has_operation(
+                    request.path_params["operation_id"]
+                )
+            except Exception as exc:
+                return private_failure(request, exc)
+            return None if known else hidden(request)
+
+        if (refused := await work.run(refusal)) is not None:
+            return refused
+        return await run_operation(request, work, caller)
 
     def hidden(_request: Request, _exc: Exception | None = None) -> Any:
         """The one reply for everything that this caller may not know about."""
@@ -2635,12 +2672,15 @@ def _create_native_http_app(
         )
 
     def private_failure(request: Request, exc: Exception) -> Any:
-        """An error text can name something, so only known errors have one."""
-        if isinstance(exc, (KeyError, ValueError)) and not isinstance(
-            exc, OperationError
-        ):
+        """A plugin failed to describe itself. Its text can name something."""
+        if isinstance(exc, (KeyError, ValueError)):
             return hidden(request)
-        return _native_exception_response(exc)
+        log_unexpected(LOGGER, exc)
+        return _native_error_response(
+            status_code=500,
+            code="internal_error",
+            message="Internal Arbiter server error.",
+        )
 
     async def run_operation(
         request: Request, work: HTTPWork | AdmittedWork, caller: Caller | None = None
@@ -2682,22 +2722,36 @@ def _create_native_http_app(
             except Exception as exc:
                 return _native_exception_response(exc)
             try:
-                view, enter = catalog, None
+                plugin = operation_id_value.partition(":")[0]
+                view, enter, plugin_caller = catalog, None, None
                 if caller is not None:
                     token = caller.token
-                    plugin = operation_id_value.partition(":")[0]
-                    view = catalog.scoped(
-                        bridge.call(token.bind(plugin, args.get("account"), configured))
+                    grants = bridge.call(
+                        token.bind(plugin, args.get("account"), configured)
                     )
+                    try:
+                        view = catalog.scoped(grants)
+                    except Exception as exc:
+                        return private_failure(request, exc)
                     if not view.has_operation(operation_id_value):
                         return hidden(request)
+                    plugin_caller = PluginCaller(
+                        caller.server_id,
+                        caller.agent_id,
+                        caller.enrollment_id,
+                        cast(str, args["account"]),
+                    )
 
                     def enter() -> None:
                         bridge.call(token.enter())
 
-                result = view.invoke_operation(operation_id_value, args, enter=enter)
+                result = view.invoke_operation(
+                    operation_id_value, args, enter=enter, caller=plugin_caller
+                )
                 return _native_response(
-                    _operation_response_payload(result, artifact_store=artifact_store)
+                    _operation_response_payload(
+                        result, plugin=plugin, artifact_store=artifact_store
+                    )
                 )
             except Exception as exc:
                 return _native_exception_response(exc, validation_status_code=422)
@@ -2706,6 +2760,12 @@ def _create_native_http_app(
             return await work.run(invoke_and_prepare_response)
         except Exception as exc:
             return _native_exception_response(exc, validation_status_code=422)
+
+    open_store = cast(ArtifactStore, artifact_store)
+
+    def artifact_work(request: Request) -> HTTPWork | AdmittedWork:
+        # A private request already owns a worker.
+        return request.scope.get("arbiter.work", http_work)
 
     async def artifact_content(request: Request) -> object:
         artifact_id = request.path_params["artifact_id"]
@@ -2733,7 +2793,7 @@ def _create_native_http_app(
             return response
 
         def prepare_content() -> tuple[Response, Generator[bytes, None, None]]:
-            artifact = artifact_store.open_once(artifact_id, nonce)
+            artifact = open_store.open_once(artifact_id, nonce)
 
             def content_chunks() -> Generator[bytes, None, None]:
                 with artifact.path.open("rb") as handle:
@@ -2744,18 +2804,31 @@ def _create_native_http_app(
 
         try:
             if request.method == "HEAD":
-                return await operation_pool.run(
-                    lambda: content_response(
-                        artifact_store.inspect(artifact_id, nonce), attachment=False
+                return await artifact_work(request).run(
+                    lambda _bridge: content_response(
+                        open_store.inspect(artifact_id, nonce), attachment=False
                     )
                 )
             return BlockingStreamingResponse(
-                http_work,
+                artifact_work(request),
                 prepare_content,
                 lambda exc: cast(Response, _native_exception_response(exc)),
             )
         except Exception as exc:
             return _native_exception_response(exc)
+
+    # Without a store that is open, no path to a file exists at all.
+    artifact_routes = (
+        [
+            Route(
+                f"{ARTIFACT_ROUTE_PREFIX}/{{artifact_id}}",
+                artifact_content,
+                methods=["GET", "HEAD"],
+            ),
+        ]
+        if isinstance(artifact_store, ArtifactStore)
+        else []
+    )
 
     application = Starlette(
         lifespan=lifespan,
@@ -2775,11 +2848,7 @@ def _create_native_http_app(
                 invoke_operation,
                 methods=["POST"],
             ),
-            Route(
-                f"{ARTIFACT_ROUTE_PREFIX}/{{artifact_id}}",
-                artifact_content,
-                methods=["GET", "HEAD"],
-            ),
+            *artifact_routes,
         ],
     )
     # What a verified client reaches. Private test peers use it only.
@@ -2794,6 +2863,7 @@ def _create_native_http_app(
                 invoke_private_operation,
                 methods=["POST"],
             ),
+            *(artifact_routes if private_artifact_routes else ()),
         ],
         exception_handlers={404: hidden, 405: hidden},
     )
@@ -2820,7 +2890,15 @@ def build_server(
     service_plugins: Sequence[ServicePlugin] | None = None,
     *,
     prepare_tls: bool = True,
+    artifact_store: ArtifactStore | ClosedArtifactStore | None = None,
+    private_artifact_routes: bool = False,
 ) -> NativeHTTPServer:
+    """Build the server.
+
+    The last two arguments are internal. No setting or command reaches them, and
+    production passes neither until the cutover. A closed store closes files for
+    the whole server, because all callers share one plugin runtime.
+    """
     max_request_body_bytes = cfg.arbiter.limits.max_request_body_bytes
     if type(max_request_body_bytes) is not int or max_request_body_bytes < 1:
         raise ValueError(
@@ -2838,13 +2916,14 @@ def build_server(
         available_service_plugins,
     )
     runtime_dependencies: dict[str, object] = {}
-    artifact_store = ArtifactStore(
-        root=_plugin_data_root(_storage_config(cfg)),
-        base_url=_artifact_base_url(cfg),
-        max_artifact_bytes=cfg.arbiter.limits.max_artifact_bytes,
-        max_artifact_storage_bytes=cfg.arbiter.limits.max_artifact_storage_bytes,
-        max_artifact_count=cfg.arbiter.limits.max_artifact_count,
-    )
+    if artifact_store is None:
+        artifact_store = ArtifactStore(
+            root=_plugin_data_root(_storage_config(cfg)),
+            base_url=_artifact_base_url(cfg),
+            max_artifact_bytes=cfg.arbiter.limits.max_artifact_bytes,
+            max_artifact_storage_bytes=cfg.arbiter.limits.max_artifact_storage_bytes,
+            max_artifact_count=cfg.arbiter.limits.max_artifact_count,
+        )
     runtime_dependencies["artifact_store"] = artifact_store
     app = build_app(
         cfg,
@@ -2863,6 +2942,7 @@ def build_server(
         service_plugins=active_service_plugins,
         deployment_scope=cfg.arbiter.deployment_scope,
         artifact_store=artifact_store,
+        private_artifact_routes=private_artifact_routes,
         max_request_body_bytes=max_request_body_bytes,
         max_blocking_workers=max_blocking_workers,
     )
