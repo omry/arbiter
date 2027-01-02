@@ -14,12 +14,24 @@ import (
 	"github.com/omry/arbiter/client/go-cli/internal/identity"
 )
 
+const (
+	errNotEnrolled        = safeClientError("This client is not enrolled. Run arbiter enrol.")
+	errUnusableEnrollment = safeClientError("The enrollment of this client is damaged or no longer valid. Run arbiter enrol again.")
+	errNativeArtifact     = safeClientError("This client cannot download artifacts over the private connection. Nothing was requested. Update the client when a version with private downloads is available.")
+)
+
+const (
+	enrolledText  = "Enrollment activated and saved. It is now the active enrollment of this client directory. This version of arbiter still uses the existing API for its commands. A later version will use the enrollment."
+	confirmedText = "Enrollment activated and saved earlier. A newer one stays the active enrollment of this client directory."
+)
+
 func runEnrol(args []string, options globalOptions, stdout, stderr io.Writer,
 	lookupEnv EnvLookup, homeDir HomeDirFunc,
 ) int {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		fmt.Fprintln(stdout, "usage: arbiter enrol url=https://HOST name=NAME [identity=ENROLLED_SELECTOR] | arbiter enrol resume=SELECTOR")
 		fmt.Fprintln(stdout, "identity reuses a saved portable identity on a different server, which must independently trust its issuer and approve enrollment. Do not combine identity with resume.")
+		fmt.Fprintln(stdout, "A successful enrollment becomes the active one of this client directory. For a second identity, give another directory with --config-dir before the command.")
 		fmt.Fprintln(stdout, "New enrollment requires an interactive terminal. Resume uses saved keys and remembered server trust, without a pairing secret.")
 		return 0
 	}
@@ -49,28 +61,33 @@ func runEnrol(args []string, options globalOptions, stdout, stderr io.Writer,
 		printClientError(stderr, err, "enrollment")
 		return 1
 	}
-	configPath, err := clientConfigPath(options, homeDir)
-	if err != nil {
-		printClientError(stderr, err, "enrollment")
-		return 1
-	}
+	stateDir := config.StateDir
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	preparedDirectory := filepath.Join(filepath.Dir(configPath), "prepared")
+	preparedDirectory := filepath.Join(stateDir, "prepared")
 	receiptTimeout := config.ConnectTimeout
 	if receiptTimeout > 10*time.Second {
 		receiptTimeout = 10 * time.Second
 	}
+	done := enrolledText
 	finish := func(selector string) (bool, error) {
 		receipt, err := identity.ReconcileEnrollment(ctx, preparedDirectory, selector, receiptTimeout)
 		fromEnrolled := errors.Is(err, os.ErrNotExist)
 		saved := !fromEnrolled
 		if fromEnrolled {
-			receipt, err = identity.ReconcileEnrollment(ctx, filepath.Join(filepath.Dir(configPath), "enrolled"), selector, receiptTimeout)
+			receipt, err = identity.ReconcileEnrollment(ctx, filepath.Join(stateDir, "enrolled"), selector, receiptTimeout)
 			saved = !errors.Is(err, os.ErrNotExist)
 		}
 		if err == nil {
-			err = receipt.Promote(ctx, filepath.Join(filepath.Dir(configPath), "enrolled"))
+			err = receipt.Promote(ctx, filepath.Join(stateDir, "enrolled"))
+		}
+		if err == nil && fromEnrolled && identity.OtherActive(stateDir, selector, time.Now().UTC()) {
+			// It was complete before. Do not bring it back in place of a newer one.
+			done = confirmedText
+			return true, nil
+		}
+		if err == nil {
+			err = identity.SetActive(ctx, stateDir, selector)
 		}
 		if err != nil {
 			return saved, safeClientError("Enrollment is not confirmed. Saved private state is retained; retry arbiter enrol resume=" + selector + ". If the server did not commit, ask the operator and start a new enrollment.")
@@ -81,7 +98,7 @@ func runEnrol(args []string, options globalOptions, stdout, stderr io.Writer,
 		return true, nil
 	}
 	if resume {
-		err := identity.WithEnrollmentOwner(ctx, filepath.Join(filepath.Dir(configPath), "provisional"), func() error {
+		err := identity.WithEnrollmentOwner(ctx, filepath.Join(stateDir, "provisional"), func() error {
 			_, err := finish(values["resume"])
 			return err
 		})
@@ -89,7 +106,7 @@ func runEnrol(args []string, options globalOptions, stdout, stderr io.Writer,
 			printClientError(stderr, err, "enrollment")
 			return 1
 		}
-		fmt.Fprintln(stdout, "Enrollment activated and saved. Ordinary authenticated API access is not available in this milestone.")
+		fmt.Fprintln(stdout, done)
 		return 0
 	}
 	in, out, err := openEnrollmentTerminal()
@@ -99,11 +116,11 @@ func runEnrol(args []string, options globalOptions, stdout, stderr io.Writer,
 	}
 	defer in.Close()
 	defer out.Close()
-	if err := os.MkdirAll(filepath.Dir(configPath), 0700); err != nil {
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
 		printClientError(stderr, err, "enrollment")
 		return 1
 	}
-	err = identity.RunEnrollment(ctx, filepath.Dir(configPath), values["url"], values["name"], values["identity"],
+	err = identity.RunEnrollment(ctx, stateDir, values["url"], values["name"], values["identity"],
 		func(ctx context.Context, p *identity.Provisional, secret identity.PairingSecret) error {
 			// RunEnrollment holds the one live enrollment owner. A second
 			// invocation cannot remove a result while the first sends ready.
@@ -137,6 +154,6 @@ func runEnrol(args []string, options globalOptions, stdout, stderr io.Writer,
 		printClientError(stderr, err, "enrollment")
 		return 1
 	}
-	fmt.Fprintln(stdout, "Enrollment activated and saved. Ordinary authenticated API access is not available in this milestone.")
+	fmt.Fprintln(stdout, done)
 	return 0
 }

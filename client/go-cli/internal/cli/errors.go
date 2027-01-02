@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 
@@ -20,6 +21,58 @@ type errorWriter struct {
 type safeClientError string
 
 func (err safeClientError) Error() string { return string(err) }
+
+// privateError is a failure of the private connection. Its fixed text says what
+// is known about the server and the request, so it is printed as it is.
+type privateError string
+
+func (err privateError) Error() string { return string(err) }
+
+const (
+	errPrivateRedirect = privateError("the enrolled server sent a redirect, which private access never follows; the result of the request is uncertain")
+	errPrivateReply    = privateError("the reply of the enrolled server ended early; the result of the request is uncertain")
+)
+
+// withPrivateErrors names every failure of a private request. A timeout and an
+// answer of the API keep their existing messages.
+func withPrivateErrors(client *http.Client) *http.Client {
+	client.Transport = privateTransport{client.Transport}
+	return client
+}
+
+type privateTransport struct{ base http.RoundTripper }
+
+func (t privateTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, asPrivateError(err, privateError(err.Error()))
+	}
+	// Before http.Client parses the target or reads the rest of the reply.
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		resp.Body.Close()
+		return nil, errPrivateRedirect
+	}
+	resp.Body = privateBody{resp.Body}
+	return resp, nil
+}
+
+type privateBody struct{ io.ReadCloser }
+
+func (b privateBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		err = asPrivateError(err, errPrivateReply)
+	}
+	return n, err
+}
+
+func asPrivateError(err error, private privateError) error {
+	var limit interface{ Timeout() bool }
+	if errors.As(err, &limit) && limit.Timeout() {
+		return err
+	}
+	return private
+}
 
 func stripErrorFormatFlags(args []string) ([]string, error) {
 	remaining := make([]string, 0, len(args))
@@ -114,8 +167,11 @@ func printClientError(w io.Writer, err error, kind string) {
 		case "client config":
 			code, message = "client_config_error", "Invalid or unavailable client configuration."
 		default:
+			var private privateError
 			var netErr net.Error
-			if errors.As(err, &netErr) {
+			if errors.As(err, &private) {
+				code, message = "transport_error", string(private)
+			} else if errors.As(err, &netErr) {
 				code, message = "transport_error", "Connection to Arbiter failed."
 				var urlErr *url.Error
 				if errors.As(err, &urlErr) {

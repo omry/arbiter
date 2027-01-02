@@ -666,12 +666,14 @@ def test_initial_incomplete_and_complete_oversized_headers_never_reach_h11(
             time.sleep(0.001)
 
 
-def test_ordinary_http_body_outlives_native_decision_deadline(server):
+def test_public_operation_body_outlives_native_decision_deadline(server):
+    """The public application itself, while it still serves plain requests."""
     import http.client
 
     with server(handshake_timeout_seconds=0.05) as (_, port, _, _):
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-        body = json.dumps({"args": {"text": "ready", "times": 1}}).encode()
+        args = {"account": "primary", "text": "ready", "times": 1}
+        body = json.dumps({"args": args}).encode()
         try:
             connection.putrequest("POST", "/api/v1/operations/echo:repeat")
             connection.putheader("Content-Type", "application/json")
@@ -1072,10 +1074,12 @@ def deployed(request, tmp_path):
 
     @contextmanager
     def run(*, handler=_hold, **kwargs):
-        calls: list[str] = []
+        calls: list[str | bytes] = []
 
         async def ordinary(request):
             calls.append(request.url.path)
+            if body := await request.body():
+                calls.append(body)
             return PlainTextResponse("ordinary")
 
         limits = Limits(**kwargs)
@@ -1091,7 +1095,9 @@ def deployed(request, tmp_path):
 
         try:
             with live_server(
-                Starlette(routes=[Route("/{path:path}", ordinary)]),
+                Starlette(
+                    routes=[Route("/{path:path}", ordinary, methods=["GET", "POST"])]
+                ),
                 http=http_protocol_factory(responder, limits),
                 ws=protocol_factory(responder, limits, continue_control=handler),
                 h11_max_incomplete_event_size=32768,
@@ -1274,6 +1280,24 @@ def test_a_refused_first_delivery_is_not_followed_by_the_rest_of_the_delivery(fi
             assert not peer.responder._leases
 
     asyncio.run(run())
+
+
+def test_ordinary_http_body_outlives_native_decision_deadline(deployed):
+    with deployed(handshake_timeout_seconds=0.4) as server_side:
+        with server_side.connect() as peer:
+            peer.sendall(
+                b"POST /ordinary HTTP/1.1\r\nHost: localhost\r\n"
+                b"Content-Length: 5\r\nConnection: close\r\n\r\n"
+            )
+            until = time.monotonic() + 5
+            while not server_side.calls:  # The server has the headers.
+                assert time.monotonic() < until
+                time.sleep(0.01)
+            time.sleep(0.6)
+            peer.sendall(b"ready")
+            reply = _until_closed(peer)
+        assert reply.startswith(b"HTTP/1.1 200 ") and reply.endswith(b"ordinary")
+        assert server_side.calls == ["/ordinary", b"ready"]
 
 
 def test_bare_line_feed_clients_keep_ordinary_http(deployed):

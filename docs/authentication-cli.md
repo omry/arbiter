@@ -271,3 +271,35 @@ denial fails at once and says that the state is busy. A read in a running server
 waits at most one second for a change that is being saved. It then says that the
 state is busy. Only startup and
 the commands for a stopped server recover an interrupted write.
+
+## The active enrollment
+
+`arbiter enrol` makes a new enrollment the active one, after it is complete and
+saved. There is nothing to configure and nothing to add to a command. **The commands
+of this version do not use it yet**: they still use the existing API, whatever the
+server requires. A later version of the client will use it.
+
+The saved identity belongs to the directory of `--config-dir`. `--config-name` only
+selects the configuration file. `arbiter enrol resume=SELECTOR` completes an
+interrupted enrollment. For one that was complete before, it only confirms it, and a
+newer enrollment stays the active one if it can be used.
+
+Earlier development versions saved an enrollment beside the configuration file. With
+a file in a deeper directory, for example `--config-dir client --config-name
+nested/client`, the records are in `client/nested`. To complete or reuse such an
+enrollment, give that directory: `--config-dir client/nested --config-name client`.
+
+When the commands start to use the private connection, they will all behave like
+this:
+
+- They use only the private connection of the active enrollment. There is no way back
+  to the existing API. `arbiter.tls_ca_file` has no effect on it.
+- Without an enrollment, or if it has expired, a command fails before it opens a
+  connection, and says to run `arbiter enrol`.
+- A failure is shown with the exact text of the private connection, as described
+  earlier on this page. It says whether the server proved its identity and whether
+  the result of the request is uncertain.
+- Every artifact download is refused before any request is sent.
+
+One client directory has one active enrollment. For a second identity on the same
+computer use another directory, with `--config-dir` before the command.

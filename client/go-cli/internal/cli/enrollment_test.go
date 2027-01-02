@@ -47,7 +47,7 @@ func TestPythonEnrollmentCLI(t *testing.T) {
 			}
 			selector := strings.TrimSuffix(entry.Name(), ".json")
 			var out, diagnostics bytes.Buffer
-			if Main([]string{"--config-dir", start.Directory, "arbiter.connect_timeout=15s", "enrol", "resume=" + selector}, &out, &diagnostics,
+			if LegacyMain([]string{"--config-dir", start.Directory, "arbiter.connect_timeout=15s", "enrol", "resume=" + selector}, &out, &diagnostics,
 				func(string) (string, bool) { return "", false }, func() (string, error) { return start.Directory, nil }) != 0 {
 				t.Fatal(diagnostics.String())
 			}
@@ -101,7 +101,7 @@ func TestPythonEnrollmentCLI(t *testing.T) {
 		args = append(args, "arbiter.connect_timeout=10s")
 	}
 	args = append(args, "enrol", "url="+start.URL, "name=Fresh CLI")
-	code := Main(args, &stdout, &stderr,
+	code := LegacyMain(args, &stdout, &stderr,
 		func(string) (string, bool) { return "", false }, func() (string, error) { return start.Directory, nil })
 	// Closing the command's terminal output also releases the synthetic reader
 	// when closed enrollment fails before a handoff.
@@ -123,6 +123,9 @@ func TestPythonEnrollmentCLI(t *testing.T) {
 				continue
 			}
 			selector := strings.TrimSuffix(entry.Name(), ".json")
+			if active, err := identity.ActiveEnrollment(start.Directory); err != nil || active != selector {
+				t.Fatalf("active enrollment %q: %v", active, err)
+			}
 			if start.Mode == "lost-reply" || start.Mode == "delayed-reply" {
 				receipt, reconcileErr := identity.ReconcileEnrollment(context.Background(), filepath.Join(start.Directory, "enrolled"), selector, 10*time.Second)
 				if reconcileErr == nil {
@@ -167,11 +170,31 @@ func TestPythonEnrollmentCLI(t *testing.T) {
 			count++
 			// Explicit recovery after cleanup authenticates against enrolled
 			// custody and never creates another activation or handoff.
-			var resumed, resumeErr bytes.Buffer
-			if Main([]string{"--config-dir", start.Directory, "arbiter.connect_timeout=15s", "enrol", "resume=" + selector}, &resumed, &resumeErr,
-				func(string) (string, bool) { return "", false }, func() (string, error) { return start.Directory, nil }) != 0 {
-				t.Fatal("resume after promotion", resumeErr.String())
+			resume := func() {
+				t.Helper()
+				var resumed, resumeErr bytes.Buffer
+				if LegacyMain([]string{"--config-dir", start.Directory, "arbiter.connect_timeout=15s", "enrol", "resume=" + selector}, &resumed, &resumeErr,
+					func(string) (string, bool) { return "", false }, func() (string, error) { return start.Directory, nil }) != 0 {
+					t.Fatal("resume after promotion", resumeErr.String())
+				}
+				active, err := identity.ActiveEnrollment(start.Directory)
+				if err != nil || active != selector || !strings.Contains(resumed.String(), "It is now the active enrollment") {
+					t.Fatalf("active %q, %v: %s", active, err, resumed.String())
+				}
 			}
+			resume()
+			pointer := filepath.Join(start.Directory, "enrolled", "active")
+			// The first one names an enrollment that is not saved.
+			for _, content := range []string{savedSelector, "damaged"} {
+				if err := os.WriteFile(pointer, []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+				resume()
+			}
+			if err := os.Remove(pointer); err != nil {
+				t.Fatal(err)
+			}
+			resume()
 		}
 		if count != 1 {
 			t.Fatal("expected one prepared result", count)
@@ -197,7 +220,7 @@ func TestEnrollmentRequiresTerminalAndRejectsSecretArguments(t *testing.T) {
 	openEnrollmentTerminal = func() (*os.File, *os.File, error) { return nil, nil, fmt.Errorf("no terminal") }
 	for _, args := range [][]string{{"enrol", "url=https://127.0.0.1", "name=test"}, {"enrol", "psk=do-not-echo"}} {
 		var out, err bytes.Buffer
-		if Main(args, &out, &err, func(string) (string, bool) { return "", false }, func() (string, error) { return t.TempDir(), nil }) == 0 {
+		if LegacyMain(args, &out, &err, func(string) (string, bool) { return "", false }, func() (string, error) { return t.TempDir(), nil }) == 0 {
 			t.Fatal("unsafe input accepted")
 		}
 		if strings.Contains(out.String()+err.String(), "do-not-echo") {
@@ -220,7 +243,7 @@ func TestEnrollmentIdentityArgumentsAreExclusive(t *testing.T) {
 		{"url=https://localhost", "name=target", "identity=a", "identity=b"},
 	} {
 		var out, diagnostics bytes.Buffer
-		code := Main(append([]string{"enrol"}, args...), &out, &diagnostics, func(string) (string, bool) { return "", false }, func() (string, error) { t.Fatal("invalid arguments read config"); return "", nil })
+		code := LegacyMain(append([]string{"enrol"}, args...), &out, &diagnostics, func(string) (string, bool) { return "", false }, func() (string, error) { t.Fatal("invalid arguments read config"); return "", nil })
 		if code != 2 || strings.Contains(out.String()+diagnostics.String(), "private-input") {
 			t.Fatal("unsafe argument handling", code)
 		}
@@ -251,7 +274,7 @@ func TestEnrollmentInvalidCustodyDoesNotAdvertise(t *testing.T) {
 		return in, out, err
 	}
 	var stdout, stderr bytes.Buffer
-	code := Main([]string{"--config-dir", directory, "enrol", "url=" + server.URL, "name=test"}, &stdout, &stderr,
+	code := LegacyMain([]string{"--config-dir", directory, "enrol", "url=" + server.URL, "name=test"}, &stdout, &stderr,
 		func(string) (string, bool) { return "", false }, func() (string, error) { return directory, nil })
 	if code != 1 || requests.Load() != 0 || stdout.Len() != 0 {
 		t.Fatalf("invalid custody advertised: code=%d requests=%d", code, requests.Load())
