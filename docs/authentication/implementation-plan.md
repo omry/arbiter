@@ -1,7 +1,7 @@
 ---
 plan_key: arbiter-authentication
 slice_convention: hierarchical-v1
-slice_inventory: {"executable": false, "path": "slices.json", "sha256": "8e5bb8fef9b904f13038f5cafc8e422a6b3465bf91a65c5302ec65599224f365"}
+slice_inventory: {"executable": false, "path": "slices.json", "sha256": "558305e99096265b719ecef9c3065316852e7d623602f7cc8126e16fd8e4160d"}
 ---
 
 # Authentication: milestone 3 implementation design
@@ -41,15 +41,19 @@ approval or readiness.
 ## Order, accountability and foundation gate
 
 [Overview](overview.md) renders the [ordered inventory](slices.json). It holds
-104 records: the 82 issued records and 22 new milestone 3 children. Issued IDs,
+105 records: the 82 issued records and 23 new milestone 3 children. Issued IDs,
 parents, roles, display and intent are unchanged. Inventory state records
 planning only. It never records delivery progress. A later reviewed amendment can
-add a file to a planned child, as it did for 3.5.1.1.
+add a file to a planned child, as it did for 3.5.1.1, or replace a child that has
+delivered nothing.
 
 - The 13 pending milestone 3 entries are replaced by 17 of the children below.
   3.5.3 and 3.5.4 were added later under 3.5. So were 3.5.5, 3.5.6 and 3.5.7, which
   build the access model that the owner accepted. Work them in the order of the table,
   before 3.5.3.
+- The owner rejected the selection of an enrollment in 3.5.1.1 before it was
+  delivered. 3.5.1.1.1 replaces it. Its findings and reviews stay in the history of
+  3.5.1.1 and are not evidence for the new child.
 - The 38 issued milestone 4–11 leaves are removed. No campaign owned them.
   A later design uses fresh child IDs under the retained milestone parents.
 - The 38 unissued milestone 4–11 children from the earlier draft are dropped.
@@ -79,7 +83,7 @@ the original chain, findings, attempts, reservations and receipts. The proposal
 selects the first 14 rows below, through 3.6.2.1, so that the selection ends
 with the main denial behavior. Carry 2 of 36 work items, 1 of 46
 reconciliations and 5 of 10 convergence attempts. The remaining rows need
-separate selection. 3.5.1.1 and 3.5.3 to 3.5.7 change no production access, so they
+separate selection. 3.5.1.1.1 and 3.5.3 to 3.5.7 change no production access, so they
 can precede the cutover decision described below. 3.5.2.1 and 3.7.1 need that
 decision.
 Nothing here resets a budget, transfers a review or restarts work. Require
@@ -111,7 +115,7 @@ current discovery schemas, the fixed receipt barrier and both IMAP exports.
 | 3.4 | 3.4.1 | Plugin context and artifact closure | 240–345 | 390–540 | 630–885 |
 | 3.6.1 | 3.6.1.1 | Cross-connection denial | 180–285 | 345–495 | 525–780 |
 | 3.6.2 | 3.6.2.1 | Final write barrier | 150–250 | 315–450 | 465–700 |
-| 3.5.1 | 3.5.1.1 | Active enrollment in CLI | 150–235 | 435–675 | 585–910 |
+| 3.5.1.1 | 3.5.1.1.1 | Active enrollment in the client | 210–300 | 1,100–1,500 | 1,310–1,800 |
 | 3.5 | 3.5.5 | Policy on the grant | 280–400 | 400–650 | 680–1,050 |
 | 3.5 | 3.5.6 | Client names and the clients commands | 420–640 | 700–1,000 | 1,120–1,640 |
 | 3.5 | 3.5.7 | Setup and enroll commands | 230–370 | 420–680 | 650–1,050 |
@@ -120,10 +124,11 @@ current discovery schemas, the fixed receipt barrier and both IMAP exports.
 | 3.5.2 | 3.5.2.1 | Atomic cutover | 210–310 | 445–650 | 655–960 |
 | 3.7 | 3.7.1 | Installed end-to-end evidence and public pages | 130–230 | 365–580 | 495–810 |
 
-The 22 proposed PRs total **12,325–18,920** authored changed lines.
-3.5.5 is measured on a working draft.
+The 22 proposed PRs total **13,050–19,810** authored changed lines.
+3.5.1.1.1 and 3.5.5 are measured on working drafts. Most tests of 3.5.1.1.1 are
+converted existing ones.
 Re-estimate 3.1.1.2.1–3, 3.1.3.1, 3.1.4.1.1–2, 3.2.1.1.1–2, 3.2.2.1, 3.3.1,
-3.5.1.1, 3.5.6, 3.5.7, 3.6.1.1 and cutover against the actual predecessor before selection.
+3.5.6, 3.5.7, 3.6.1.1 and cutover against the actual predecessor before selection.
 Include client diagnostics and combined capacity tests. Keep the authorization test with the
 first real token integration at 3.2.2.1. Exclude foundation landing, separate
 CI repairs and later review fixes from the forecast. Count actual fixes against
@@ -153,7 +158,7 @@ The milestone 3 churn forecast includes handwritten CI in its test column. No ho
 
 The original **1,000 authored changed code/test-line maximum per PR** remains,
 counting additions plus deletions across both languages, code motion and
-handwritten fixtures. For 3.5.1.1 and for 3.5.3 to 3.5.7 the owner replaced it by about
+handwritten fixtures. For 3.5.1.1.1 and for 3.5.3 to 3.5.7 the owner replaced it by about
 750 changed production lines, and tests do not count. Admission of these cuts uses that
 measure. The approximate 600-line
 target is flexible. Final-content
@@ -964,7 +969,7 @@ on development releases, because cutover has four visible effects:
   nothing. The decision record must state the actual setup date and the earliest
   enrollment date.
 
-**Artifact downloads in the client.** The refusal in 3.5.1.1 applies only to the
+**Artifact downloads in the client.** The refusal in 3.5.1.1.1 applies only to the
 native client path. That path refuses every artifact download before the
 consuming GET, with guidance to update the client. It needs no format field.
 The existing path keeps working downloads until 3.5.2.1 selects the native path.
@@ -979,9 +984,9 @@ plain HTTP servers. Do not delete their coverage at cutover. Move it first:
   server, by a Go test. That test runs
   the command entry point against an in-process test server. It keeps every
   message and detail value, in JSON and YAML, and compares the exact error text,
-  the empty standard output and the exit code. 3.5.1.1 later moves it to the client
+  the empty standard output and the exit code. 3.5.1.1.1 later moves it to the client
   factory with the other Go tests.
-- 3.5.1.1 converts the Go command tests and the server route tests. The Go tests
+- 3.5.1.1.1 converts the Go command tests and the server route tests. The Go tests
   pass an explicit client factory through a package-internal test hook. The
   server tests use one shared helper that enrolls a test client in a temporary
   authority and calls the private application. Neither adds a production flag.
@@ -999,7 +1004,7 @@ plain HTTP servers. Do not delete their coverage at cutover. Move it first:
   use the same factory. The server tests pass the legacy store and routes to the
   private application. After cutover production always passes the closed ones, so
   the legacy code is unreachable there until milestones 7 and 8 reuse or remove it.
-- 3.5.1.1 also makes the installed server fixture enroll a client. The production
+- 3.5.1.1.1 also makes the installed server fixture enroll a client. The production
   path does not use that enrollment before cutover.
 - 3.5.2.1 changes only tests that observe the switch in production. These are the
   installed command-line tests, the access-log test and the package test that
@@ -1030,8 +1035,8 @@ Two cuts close them before 3.5.2.1 starts:
 
 Neither cut changes production access, a limit or a route.
 
-**Evidence before 3.5.2.1.** Its issued entry depends on 3.5.1.1 and cannot
-change. Its admission record must therefore also show:
+**Evidence before 3.5.2.1.** Its issued entry depends only on 3.5.1.1.1.
+Its admission record must therefore also show:
 
 - 3.5.3 to 3.5.7 are complete.
 - The cut in which a grant replaces `config activate` is complete, with the WhatsApp
@@ -1049,31 +1054,15 @@ change. Its admission record must therefore also show:
 
 Stop if one of these is missing.
 
-**The active enrollment.** The issued entry of 3.5.1.1 cannot change, but the owner
-rejected one part of it on 2027-01-02, before delivery: a configuration key and an
-override that select an enrollment. That part is void. 3.5.1.1 instead delivers the
-active enrollment that the HLD defines. Its acceptance reads as follows:
-
-- Enrollment records the new enrollment as the active one only after its durable
-  promotion. The file is private, is replaced atomically and holds the selector only.
-  Each configuration directory has its own.
-- Every client constructor uses the active enrollment and the verified native factory.
-  Nothing is inferred from a URL or from a first record.
-- Without an active enrollment, or with a damaged one, a command on the private path
-  fails before it opens a connection and says what to run.
-- No operand or option of an ordinary command, no configuration key and no environment
-  variable names an enrollment. An argument that looks like one is an ordinary operand
-  of the plugin. The enrollment command itself keeps `resume=` and `identity=` until the
-  cut that replaces it also replaces what they do.
-
-The other acceptance items of the entry stay as they are. In the issued entry of
-3.5.2.1, an enrollment selection means the active enrollment.
+**The active enrollment.** 3.5.1.1.1 delivers it. Its entry in the inventory has the
+acceptance. In the issued entry of 3.5.2.1, an enrollment selection means the active
+enrollment, and the tests converted in 3.5.1.1 are the ones that 3.5.1.1.1 converts.
 
 **Client errors.** The native errors carry their own exact text, so
 the command prints them unchanged and adds no guess about the outcome. Existing
 errors keep their text. A redirect is reported without its target.
 
-Re-estimate 3.5.1.1, 3.5.6, 3.5.7 and 3.5.2.1 before each starts. If 3.5.2.1 would exceed the
+Re-estimate 3.5.6, 3.5.7 and 3.5.2.1 before each starts. If 3.5.2.1 would exceed the
 cap, move test conversion into an earlier cut. If one of the others would
 exceed its measure, split its production change. Do not drop tests.
 
@@ -1110,7 +1099,7 @@ Each case has one first owner. Later cuts extend it and never postpone it.
 | N07 | 3.2.1.1.2 receipts and waiting denial | 3.2.2.1 grant removal and contact, 3.6.1.1 body and dispatch, 3.6.2.1 output, 3.5.5 change of policy, 3.5.6 replacement of a client, 3.5.4 rolled back changes |
 | N08 | 3.6.1.1 | 3.6.2.1 late results, 3.5.4 closing event loop |
 | N09 | 3.4.1 private | 3.5.3 every plugin, 3.5.2.1 production |
-| N10 | 3.5.1.1 private | 3.5.2.1 production |
+| N10 | 3.5.1.1.1 private | 3.5.2.1 production |
 | N11 | 3.1.3.1 client budgets, including download | 3.1.4.1.2 server deadlines, 3.7.1 installed budgets except download |
 | N12 | 3.7.1 | None |
 
@@ -1151,7 +1140,7 @@ native execution is implementation acceptance, not evidence already obtained.
 | R01–R03, R07–R09 | Merged. 3.2.1.1.1, 3.2.1.1.2 and 3.7.1 run regressions. |
 | R10–R12 | 3.1.1.2.1–3.1.4.1.2 transport and admission, 3.5.2.1 cutover, 3.7.1 proxy and platform evidence. |
 | R13–R14 | 3.2.1.1.2–3.6.2.1 grants, admission, denial and output, 3.5.5 policy of the grant, 3.5.2.1 installed cutover. |
-| R26 | 3.5.1.1 no identity among the operands, 3.5.6 and 3.5.7 commands, 3.5.6 replacement of a client, 3.5.7 interrupted enrollment. The WhatsApp account commands follow in their own amendment. |
+| R26 | 3.5.1.1.1 no identity among the operands, 3.5.6 and 3.5.7 commands, 3.5.6 replacement of a client, 3.5.7 interrupted enrollment. The WhatsApp account commands follow in their own amendment. |
 | R16 | 3.2.1.1.1 preserves the saved cutoff. 3.2.2.1 refreshes it. Completion and rotation are milestone 4. Repair of an inactive enrollment is milestone 5. |
 | R20, legacy cleanup only | 3.5.2.1 removes server-managed legacy artifacts. This cannot be undone. |
 | R04–R06, R15, R17–R19, the rest of R20, R21–R25 | Later milestones in the [roadmap](roadmap.md). This plan does not satisfy them. |

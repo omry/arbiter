@@ -4288,7 +4288,7 @@
     {
       "id": "arbiter-authentication/3.5.1.1",
       "parent": "arbiter-authentication/3.5.1",
-      "state": "planned",
+      "state": "replaced",
       "role": "implementation",
       "intent": {
         "title": "[arbiter-authentication/3.5.1.1] Explicit enrollment selection across CLI",
@@ -4343,6 +4343,67 @@
         "tests": [
           375,
           580
+        ]
+      }
+    },
+    {
+      "id": "arbiter-authentication/3.5.1.1.1",
+      "parent": "arbiter-authentication/3.5.1.1",
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[arbiter-authentication/3.5.1.1.1] Active enrollment in every client command",
+        "responsibility": "Give every client command one private path that uses the active enrollment of its configuration directory. Nothing on the command line, in the configuration or in the environment selects an enrollment. Exercise every discovery/schema/error/op/tool/artifact constructor against private complete native peers; retain the working production route until cutover. Scope excludes later behavior and all product authority beyond the approved HLD. Each cut owns its relevant negative/platform/failure tests, help and package fragment.",
+        "paths": [
+          "client/go-cli/internal/cli/artifact_commands_test.go",
+          "client/go-cli/internal/cli/cli.go",
+          "client/go-cli/internal/cli/cli_test.go",
+          "client/go-cli/internal/cli/enrollment.go",
+          "client/go-cli/internal/cli/enrollment_test.go",
+          "client/go-cli/internal/cli/errors.go",
+          "client/go-cli/internal/cli/errors_test.go",
+          "client/go-cli/internal/cli/native_artifact_test.go",
+          "client/go-cli/internal/cli/native_commands_test.go",
+          "client/go-cli/internal/cli/timeouts_test.go",
+          "client/go-cli/internal/identity/active.go",
+          "client/go-cli/internal/identity/active_test.go",
+          "client/go-cli/internal/identity/authentication_peer_test.go",
+          "client/go-cli/internal/testutil/testutil.go",
+          "docs/authentication-cli.md",
+          "server/news/+auth-3-5-1.feature.md",
+          "server/tests/integration/conftest.py",
+          "server/tests/integration/test_authentication_peer.py",
+          "server/tests/unit/conftest.py",
+          "server/tests/unit/test_artifact_http_admission.py",
+          "server/tests/unit/test_literal_operation_inputs.py",
+          "server/tests/unit/test_main.py",
+          "server/tests/unit/test_native_http_protocol.py",
+          "server/tests/unit/test_operation_body_admission.py",
+          "server/tests/unit/test_pairing_carrier.py",
+          "skill/SKILL.md"
+        ],
+        "acceptance": [
+          "Enrollment records the new enrollment as the active one only after its durable promotion. The file that names it is private, is replaced atomically and holds the selector only. Each configuration directory has its own.",
+          "Every client constructor uses the active enrollment and the verified native factory. Nothing is inferred from a URL or from a first record, and there is no general outer trust bypass.",
+          "Without an active enrollment, or with a damaged one, a command on the private path fails before it opens a connection and says what to run.",
+          "No operand or option of an ordinary command, no configuration key and no environment variable names an enrollment. An argument that looks like one is an ordinary operand of the plugin. The enrollment command itself keeps `resume=` and `identity=` until 3.5.7 replaces what they do.",
+          "On the native path only, refuse every artifact download before the consuming GET, with guidance to update the client. No format field is read. Verify that downloads on the existing production path still work.",
+          "Convert the existing Go command tests to an explicit package-internal client factory, and the server route tests to one shared enrolled test caller, before cutover. Keep their assertions, including the download tests, except where the plan defines a different native result: a full operation pool closes a new native request without a reply, body read or dispatch; each operation request names an explicit account; hidden or unknown names get the generic not-found reply. Never change the server to satisfy an old assertion. Add no production flag or bypass.",
+          "Server tests that need a working legacy download pass the legacy store and routes explicitly to the private application. The installed server fixture enrolls a client. Production commands keep the existing API until 3.5.2.1."
+        ],
+        "dependencies": [
+          "arbiter-authentication/3.6.2.1"
+        ]
+      },
+      "display": {
+        "summary": "Active enrollment in every client command",
+        "production": [
+          210,
+          300
+        ],
+        "tests": [
+          1100,
+          1500
         ]
       }
     },
@@ -4402,7 +4463,7 @@
           "The server refuses a version 5 database with other tables than the expected ones."
         ],
         "dependencies": [
-          "arbiter-authentication/3.5.1.1"
+          "arbiter-authentication/3.5.1.1.1"
         ]
       },
       "display": {
@@ -4599,7 +4660,7 @@
           "Production still passes neither internal argument and calls no removal of legacy files. A test proves it. Repair the release note and the guide, which say that the private connection stores no file while the legacy store is open."
         ],
         "dependencies": [
-          "arbiter-authentication/3.5.1.1"
+          "arbiter-authentication/3.5.1.1.1"
         ]
       },
       "display": {
@@ -4709,7 +4770,7 @@
           "Repeat the expired server certificate check of 3.1.2.1 on the installed server: it starts, health and local control answer, and network access is refused."
         ],
         "dependencies": [
-          "arbiter-authentication/3.5.1.1"
+          "arbiter-authentication/3.5.1.1.1"
         ]
       },
       "display": {
