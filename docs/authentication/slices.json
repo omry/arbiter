@@ -4305,6 +4305,8 @@
           "client/go-cli/internal/cli/native_commands_test.go",
           "client/go-cli/internal/cli/timeouts.go",
           "client/go-cli/internal/cli/timeouts_test.go",
+          "client/go-cli/internal/identity/active.go",
+          "client/go-cli/internal/identity/active_test.go",
           "client/go-cli/internal/identity/authentication_peer_test.go",
           "client/go-cli/internal/testutil/testutil.go",
           "docs/authentication-cli.md",
@@ -4341,6 +4343,229 @@
         "tests": [
           375,
           580
+        ]
+      }
+    },
+    {
+      "id": "arbiter-authentication/3.5.5",
+      "parent": "arbiter-authentication/3.5",
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[arbiter-authentication/3.5.5] Policy on the grant",
+        "responsibility": "Make a grant the client, the account and the policy, in the store, in admission and in every private plugin call. The existing API has no client and keeps the policy of the account until cutover. Scope excludes later behavior and all product authority beyond the approved HLD. Each cut owns its relevant negative/platform/failure tests, help and package fragment.",
+        "paths": [
+          "docs/authentication-cli.md",
+          "plugins/imap/src/arbiter_imap/__init__.py",
+          "plugins/smtp/src/arbiter_smtp/__init__.py",
+          "plugins/smtp/src/arbiter_smtp/preview.py",
+          "plugins/smtp/src/arbiter_smtp/runtime_policy.py",
+          "plugins/smtp/tests/unit/test_smtp_runtime.py",
+          "plugins/whatsapp/src/arbiter_whatsapp/__init__.py",
+          "plugins/whatsapp/tests/unit/test_messages.py",
+          "server/news/+auth-3-2-1.feature.md",
+          "server/news/+auth-3-2-2.feature.md",
+          "server/src/arbiter_server/enrollment.py",
+          "server/src/arbiter_server/enrollment_activation.py",
+          "server/src/arbiter_server/enrollment_admin.py",
+          "server/src/arbiter_server/live_authority.py",
+          "server/src/arbiter_server/local_control.py",
+          "server/src/arbiter_server/main.py",
+          "server/src/arbiter_server/services.py",
+          "server/tests/integration/conftest.py",
+          "server/tests/integration/test_activation_restart_peer.py",
+          "server/tests/integration/test_authentication_peer.py",
+          "server/tests/integration/test_enrollment_cli_peer.py",
+          "server/tests/integration/test_enrollment_receipt_peer.py",
+          "server/tests/integration/test_installed_enrollment.py",
+          "server/tests/integration/test_pairing_peer.py",
+          "server/tests/unit/test_discovery_projections.py",
+          "server/tests/unit/test_enrollment_activation.py",
+          "server/tests/unit/test_enrollment_admin.py",
+          "server/tests/unit/test_enrollment_live.py",
+          "server/tests/unit/test_native_http_protocol.py",
+          "server/tests/unit/test_owner_issuers.py",
+          "server/tests/unit/test_pairing.py",
+          "server/tests/unit/test_pairing_carrier.py",
+          "server/tests/unit/test_pairing_proofs.py",
+          "server/tests/unit/test_prepared.py",
+          "server/tests/unit/test_services.py",
+          "website/docs/operate/credentials.md"
+        ],
+        "acceptance": [
+          "Schema version 5 stores one policy for each grant. It was never released, so it changes in place. The upgrade from version 3 or 4 denies every earlier enrollment and gives it no grant. An approval gives no access. A denial removes all grants in the same transaction, and a denied client cannot get one.",
+          "Adding a grant needs a policy. It checks the account and the policy against the configuration that the server read at its start, without upstream I/O and without the writer. The same command with another policy replaces it. Every change of access uses the one urgent path of a removal. A change of policy ends the requests that use the grant, and a request that has not chosen an account yet gets the new policy. Repeating a command changes nothing.",
+          "In a private call a plugin sees only the granted accounts, each with the policy of its grant, in discovery, schemas, checks and operations. The server gives this view, so a plugin cannot reach another policy. A grant whose account or policy is not configured gives no access. Two clients with different policies for one account get different results from the real mail plugins.",
+          "The SMTP rate limit and the SMTP idempotency record belong to the client and the account. A change of policy resets neither, and a repeated send after it sends nothing. WhatsApp keeps its one reply for each incoming message for the whole account, because that protects the recipient.",
+          "A Sent copy is part of the SMTP account. For a private client the policy of the SMTP grant decides about it, and no policy of the mailbox applies. A mailbox policy that allows nothing does not stop it. The server appends only the submitted message to the configured folder. A private client learns whether it was saved and, if not, a general reason, and never the mailbox, the folder or the type of error. This holds for a preview, a send and a repeated send.",
+          "The existing API keeps its policies, limits, records and output. A retry of a mail that it sent before the upgrade still finds its record.",
+          "The server refuses a version 5 database with other tables than the expected ones."
+        ],
+        "dependencies": [
+          "arbiter-authentication/3.5.1.1"
+        ]
+      },
+      "display": {
+        "summary": "Policy on the grant",
+        "production": [
+          280,
+          400
+        ],
+        "tests": [
+          400,
+          650
+        ]
+      }
+    },
+    {
+      "id": "arbiter-authentication/3.5.6",
+      "parent": "arbiter-authentication/3.5",
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[arbiter-authentication/3.5.6] Client names and the clients commands",
+        "responsibility": "Replace the `arbiter-server enrollment` commands by the accepted `arbiter-server clients` commands, which name a client. Add unique names, short request IDs and the replacement of a client of the same name. Scope excludes later behavior and all product authority beyond the approved HLD. Each cut owns its relevant negative/platform/failure tests, help and package fragment.",
+        "paths": [
+          ".github/workflows/ci.yml",
+          "client/go-cli/internal/cli/enrollment_test.go",
+          "client/go-cli/internal/identity/enrollment.go",
+          "docs/authentication-cli.md",
+          "docs/enrollment.md",
+          "server/news/+auth-3-2-1.feature.md",
+          "server/news/+auth-3-2-2.feature.md",
+          "server/news/+auth-3-5-6.feature.md",
+          "server/news/+local-enrollment-approval.feature.md",
+          "server/src/arbiter_server/clients.py",
+          "server/src/arbiter_server/credentials.py",
+          "server/src/arbiter_server/enrollment.py",
+          "server/src/arbiter_server/enrollment_activation.py",
+          "server/src/arbiter_server/enrollment_admin.py",
+          "server/src/arbiter_server/live_authority.py",
+          "server/src/arbiter_server/local_control.py",
+          "server/src/arbiter_server/main.py",
+          "server/src/arbiter_server/pairing.py",
+          "server/src/arbiter_server/prepared.py",
+          "server/tests/integration/conftest.py",
+          "server/tests/integration/enrollment_terminal_driver.py",
+          "server/tests/integration/test_activation_restart_peer.py",
+          "server/tests/integration/test_authentication_peer.py",
+          "server/tests/integration/test_enrollment_cli_peer.py",
+          "server/tests/integration/test_enrollment_receipt_peer.py",
+          "server/tests/integration/test_installed_enrollment.py",
+          "server/tests/integration/test_pairing_peer.py",
+          "server/tests/unit/test_clients.py",
+          "server/tests/unit/test_credentials.py",
+          "server/tests/unit/test_enrollment_activation.py",
+          "server/tests/unit/test_enrollment_admin.py",
+          "server/tests/unit/test_enrollment_live.py",
+          "server/tests/unit/test_enrollment_requests.py",
+          "server/tests/unit/test_local_control.py",
+          "server/tests/unit/test_main.py",
+          "server/tests/unit/test_owner_issuers.py",
+          "server/tests/unit/test_pairing.py",
+          "server/tests/unit/test_pairing_carrier.py",
+          "server/tests/unit/test_pairing_proofs.py",
+          "server/tests/unit/test_prepared.py",
+          "server/tests/unit/test_services.py",
+          "website/docs/operate/credentials.md",
+          "website/docs/operate/security.md"
+        ],
+        "acceptance": [
+          "`arbiter-server clients open|approve|reject|list|grant|revoke|block` work as the HLD shows them, in one cut, and the `enrollment` commands are gone. They find the state from the server configuration. `--state-dir` stays for an owner who moved it. No command takes an enrollment ID or a selector.",
+          "A name has ASCII letters, digits, `.`, `_` and `-`, starts with a letter or a digit, and is unique without regard to case among the clients that are not blocked. The store enforces it. The server refuses a request with another kind of name, and a request whose short ID equals the one of an open request.",
+          "Every command finds one durable record first and acts on that record only. `approve` and `reject` show the short ID, and ask for it if several requests have the name. They never guess. `reject` works until the enrollment is complete. Without a terminal, a question has no yes.",
+          "`approve` for the name of an enrolled client shows that client and its grants and asks whether to replace it. The yes is stored with the exact request, client and shown grants. Only the activation commit moves the grants and blocks the old client, in one transaction and through the live denial path, and only if nothing of it changed. Otherwise it changes nothing. A rejected, expired or lost request leaves the old client as it was.",
+          "A replacement uses one reservation and the barrier of the old client, as the section on clients and grants says. It fails at once when the writer is taken or a command waits, and then the old client keeps its access. Nothing of the old client starts or goes out after the commit.",
+          "`list` shows pending, approved, enrolled and blocked clients, with the last contact, the end of access and each grant with its policy and the reason if it is not usable. It shows no key material. `block` shows the client and its grants and asks for an explicit yes.",
+          "Tests cover each of the commands against a running server, two requests with one name, a name that changes its record between the question and the action, and a replacement that meets a grant change, a waiting block or revoke, a failed commit and a restart. They use real connections and continuous requests of the old client during the replacement.",
+          "Until the cutover `grant`, `revoke` and `block` say that they do not restrict the existing API."
+        ],
+        "dependencies": [
+          "arbiter-authentication/3.5.5"
+        ]
+      },
+      "display": {
+        "summary": "Client names and the clients commands",
+        "production": [
+          420,
+          640
+        ],
+        "tests": [
+          700,
+          1000
+        ]
+      }
+    },
+    {
+      "id": "arbiter-authentication/3.5.7",
+      "parent": "arbiter-authentication/3.5",
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[arbiter-authentication/3.5.7] Setup and enroll commands",
+        "responsibility": "Replace `arbiter-server authority init` by `arbiter-server setup` and `arbiter enrol` by `arbiter enroll --name NAME`, as the HLD shows them, and let the client finish an interrupted enrollment by itself. Scope excludes later behavior and all product authority beyond the approved HLD. Each cut owns its relevant negative/platform/failure tests, help and package fragment.",
+        "paths": [
+          "client/go-cli/internal/cli/cli.go",
+          "client/go-cli/internal/cli/cli_test.go",
+          "client/go-cli/internal/cli/enrollment.go",
+          "client/go-cli/internal/cli/enrollment_test.go",
+          "client/go-cli/internal/cli/native_commands_test.go",
+          "client/go-cli/internal/identity/active.go",
+          "client/go-cli/internal/identity/active_test.go",
+          "client/go-cli/internal/identity/enrollment.go",
+          "client/go-cli/internal/identity/enrollment_receipt.go",
+          "client/go-cli/internal/identity/enrollment_receipt_test.go",
+          "client/go-cli/internal/identity/enrollment_test.go",
+          "client/go-cli/internal/identity/prepared.go",
+          "client/go-cli/internal/identity/prepared_test.go",
+          "docs/authentication-cli.md",
+          "docs/enrollment.md",
+          "server/news/+auth-3-5-1.feature.md",
+          "server/news/+auth-3-5-7.feature.md",
+          "server/news/+authority-initialization.feature.md",
+          "server/news/+interactive-pairing-carrier.feature.md",
+          "server/news/+portable-enrollment.feature.md",
+          "server/src/arbiter_server/credentials.py",
+          "server/src/arbiter_server/enrollment_receipt.py",
+          "server/src/arbiter_server/main.py",
+          "server/src/arbiter_server/pairing.py",
+          "server/src/arbiter_server/reploy/arbiter.blueprint.yaml",
+          "server/tests/integration/conftest.py",
+          "server/tests/integration/enrollment_terminal_driver.py",
+          "server/tests/integration/test_authentication_peer.py",
+          "server/tests/integration/test_enrollment_cli_peer.py",
+          "server/tests/integration/test_enrollment_receipt_peer.py",
+          "server/tests/integration/test_installed_enrollment.py",
+          "server/tests/unit/test_arbiter_suite_package.py",
+          "server/tests/unit/test_authority.py",
+          "server/tests/unit/test_enrollment_receipt.py",
+          "server/tests/unit/test_main.py",
+          "server/tests/unit/test_recovery.py",
+          "skill/SKILL.md",
+          "website/docs/operate/credentials.md",
+          "website/docs/operate/security.md"
+        ],
+        "acceptance": [
+          "`arbiter-server setup --recovery-file FILE` does what `authority init` did and finds the state directory from the server configuration. `authority init` and `arbiter enrol` are gone.",
+          "`arbiter enroll --name NAME` takes the server URL from the client configuration, refuses a name that the server would refuse, and shows the short request ID beside the secret.",
+          "If an earlier enrollment was interrupted, `arbiter enroll` first asks its verified server, with the saved trust. A committed one is completed without a new approval, and the command says so. If it has the requested name and server, this is all. The saved record is dropped only after one of the two certain answers that the section on clients and grants defines. The receipt control gives both only to a caller that proves the key of an access certificate that this server issued for that enrollment. After any other answer, or none, the client keeps the record, names the server and asks whether to go on. Without a terminal it stops.",
+          "The active enrollment changes only after the durable promotion of another one. No later enrollment, restart or cleanup removes an unresolved record. Tests interrupt the command at each durable step and after a lost reply. They cover both certain answers, an activation that is still committing, an expired request, another server, and a server that does not answer, followed by a second enrollment.",
+          "A client can still enroll at a second server with its existing portable identity, if that server trusts the issuer. It gets another access key and needs its own approval and grants. Without an explicit request a new enrollment makes a new identity. The owner accepts the form of this option as a concrete example before it is built.",
+          "`setup` and `clients` also work in a Reploy deployment, with the data directory of that deployment."
+        ],
+        "dependencies": [
+          "arbiter-authentication/3.5.6"
+        ]
+      },
+      "display": {
+        "summary": "Setup and enroll commands",
+        "production": [
+          230,
+          370
+        ],
+        "tests": [
+          420,
+          680
         ]
       }
     },

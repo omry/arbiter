@@ -1,7 +1,7 @@
 ---
 plan_key: arbiter-authentication
 slice_convention: hierarchical-v1
-slice_inventory: {"executable": false, "path": "slices.json", "sha256": "36bffde8a32d14f6c54f18bd4e548bcd1b741f74c4c99762ecc97851abc36bb6"}
+slice_inventory: {"executable": false, "path": "slices.json", "sha256": "8e5bb8fef9b904f13038f5cafc8e422a6b3465bf91a65c5302ec65599224f365"}
 ---
 
 # Authentication: milestone 3 implementation design
@@ -31,22 +31,25 @@ landed. See the foundation gate below. Exclude the sibling streaming draft.
 Repeat affected review if landed main drifts from this baseline.
 
 The governing [requirements](requirements.md) SHA-256 is
-`fbbf33e9ad75a0ed449a2b4e60581b9ac083b5dd5cb0182c604ad6cf8cac1d81`.
+`847e37367badbb7eed3075c1f6e955f5c5f184c026d06b0671cdd4556256e593`.
 The governing [high-level design](high-level-design.md) SHA-256 is
-`aa2fca5f8836665dd2cf59a404d2a8360703c9427755544e8f4e72b3030cf33b`.
-This plan makes no claim of owner acceptance of public commands, delivery
-authorization, security approval or readiness.
+`e008f169d133d1ae3330a95973e11be333df0d865d649d0c807c6c3249a75079`.
+The owner accepted the access commands of the HLD on 2027-01-02. This plan makes no
+claim of owner acceptance of other public commands, delivery authorization, security
+approval or readiness.
 
 ## Order, accountability and foundation gate
 
 [Overview](overview.md) renders the [ordered inventory](slices.json). It holds
-101 records: the 82 issued records and 19 new milestone 3 children. Issued IDs,
+104 records: the 82 issued records and 22 new milestone 3 children. Issued IDs,
 parents, roles, display and intent are unchanged. Inventory state records
 planning only. It never records delivery progress. A later reviewed amendment can
 add a file to a planned child, as it did for 3.5.1.1.
 
 - The 13 pending milestone 3 entries are replaced by 17 of the children below.
-  3.5.3 and 3.5.4 were added later under 3.5.
+  3.5.3 and 3.5.4 were added later under 3.5. So were 3.5.5, 3.5.6 and 3.5.7, which
+  build the access model that the owner accepted. Work them in the order of the table,
+  before 3.5.3.
 - The 38 issued milestone 4–11 leaves are removed. No campaign owned them.
   A later design uses fresh child IDs under the retained milestone parents.
 - The 38 unissued milestone 4–11 children from the earlier draft are dropped.
@@ -76,7 +79,7 @@ the original chain, findings, attempts, reservations and receipts. The proposal
 selects the first 14 rows below, through 3.6.2.1, so that the selection ends
 with the main denial behavior. Carry 2 of 36 work items, 1 of 46
 reconciliations and 5 of 10 convergence attempts. The remaining rows need
-separate selection. 3.5.1.1, 3.5.3 and 3.5.4 change no production access, so they
+separate selection. 3.5.1.1 and 3.5.3 to 3.5.7 change no production access, so they
 can precede the cutover decision described below. 3.5.2.1 and 3.7.1 need that
 decision.
 Nothing here resets a budget, transfers a review or restarts work. Require
@@ -108,15 +111,19 @@ current discovery schemas, the fixed receipt barrier and both IMAP exports.
 | 3.4 | 3.4.1 | Plugin context and artifact closure | 240–345 | 390–540 | 630–885 |
 | 3.6.1 | 3.6.1.1 | Cross-connection denial | 180–285 | 345–495 | 525–780 |
 | 3.6.2 | 3.6.2.1 | Final write barrier | 150–250 | 315–450 | 465–700 |
-| 3.5.1 | 3.5.1.1 | Explicit enrollment in CLI | 150–235 | 435–675 | 585–910 |
+| 3.5.1 | 3.5.1.1 | Active enrollment in CLI | 150–235 | 435–675 | 585–910 |
+| 3.5 | 3.5.5 | Policy on the grant | 280–400 | 400–650 | 680–1,050 |
+| 3.5 | 3.5.6 | Client names and the clients commands | 420–640 | 700–1,000 | 1,120–1,640 |
+| 3.5 | 3.5.7 | Setup and enroll commands | 230–370 | 420–680 | 650–1,050 |
 | 3.5 | 3.5.3 | Closed files for every plugin | 60–130 | 160–270 | 220–400 |
 | 3.5 | 3.5.4 | Permission and shutdown edges | 130–220 | 290–450 | 420–670 |
 | 3.5.2 | 3.5.2.1 | Atomic cutover | 210–310 | 445–650 | 655–960 |
 | 3.7 | 3.7.1 | Installed end-to-end evidence and public pages | 130–230 | 365–580 | 495–810 |
 
-The 19 proposed PRs total **9,875–15,180** authored changed lines.
+The 22 proposed PRs total **12,325–18,920** authored changed lines.
+3.5.5 is measured on a working draft.
 Re-estimate 3.1.1.2.1–3, 3.1.3.1, 3.1.4.1.1–2, 3.2.1.1.1–2, 3.2.2.1, 3.3.1,
-3.5.1.1, 3.6.1.1 and cutover against the actual predecessor before selection.
+3.5.1.1, 3.5.6, 3.5.7, 3.6.1.1 and cutover against the actual predecessor before selection.
 Include client diagnostics and combined capacity tests. Keep the authorization test with the
 first real token integration at 3.2.2.1. Exclude foundation landing, separate
 CI repairs and later review fixes from the forecast. Count actual fixes against
@@ -146,7 +153,10 @@ The milestone 3 churn forecast includes handwritten CI in its test column. No ho
 
 The original **1,000 authored changed code/test-line maximum per PR** remains,
 counting additions plus deletions across both languages, code motion and
-handwritten fixtures. The approximate 600-line target is flexible. Final-content
+handwritten fixtures. For 3.5.1.1 and for 3.5.3 to 3.5.7 the owner replaced it by about
+750 changed production lines, and tests do not count. Admission of these cuts uses that
+measure. The approximate 600-line
+target is flexible. Final-content
 estimates are not this edit-churn measure. The milestone 3 forecast allows for motion, replacements and comments. Recheck against the
 actual predecessor before work. If evidence invalidates a cut, revise its affected
 design and admission before implementation; do not remove tests or hide a split.
@@ -202,11 +212,13 @@ actual thread or crypto ownership. No unbounded background queue is allowed.
 
 ## Milestone 3 — native transport, live grants and denial
 
-The following contracts refine R10–R14. The HLD public commands are a proposal
-until the owner accepts them. This plan does not change their proposed form. Ordinary native requests retain existing HTTP shapes and account
-policy. Their anonymous predecessors close at the complete cutover.
+The following contracts refine R10–R14 and R26. The access commands have the form that
+the owner accepted in the HLD. [Clients and grants](#clients-and-grants) says how they
+are built. It governs where other text about 3.1.1.2.1 to 3.6.2.1 describes the
+commands, the grants, the policies or the Sent copy that those cuts delivered. Ordinary
+native requests retain existing HTTP shapes. Their anonymous predecessors close at the complete cutover.
 
-### One ordinary channel and one selected enrollment
+### One ordinary channel and one active enrollment
 
 The outer carrier is a binary WebSocket at `/api/v1/native/api`. Ordinary inner
 TLS is exactly TLS 1.3 with ALPN `arbiter-native-v1`; the existing fixed control
@@ -216,13 +228,12 @@ redirects. Use one HTTP/1.1 request per inner connection, then close. This is a
 simple subset of the HLD's one-in-flight rule and needs no connection pool or
 operation replay protocol.
 
-Add the public selector setting `arbiter.enrollment` to existing client YAML and
-the `enrollment=SELECTOR` override. It uses the existing canonical 22-character
-selector, not a filename, key, URL or display name. Explicit override wins over
-the config value. Missing selection gives enrollment/configuration guidance before
-dial; never scan for a first identity or derive authority from URL. Enrollment
-prints its final selector and this configuration guidance after durable promotion.
-Changing `url=...` changes location only. Loading the selected record fixes the
+Every command uses the active enrollment of its client configuration directory. A
+private file, `enrolled/active`, holds its selector. Enrollment replaces that file
+atomically, and only after its durable promotion. No option, configuration key or
+environment variable of an ordinary command names an enrollment. Without an active enrollment it fails
+before it dials and says what to run. Never scan for a first identity or derive
+authority from a URL. Changing `url=...` changes location only. Loading the active record fixes the
 expected server ID, remembered server authority and exact access key for this
 logical request. Another server's record cannot authenticate a redirected URL.
 
@@ -778,6 +789,70 @@ work and owns ordinary grant add/remove controls. Do not expose live denial and
 defer receipt output integration to `3.6` or public ordinary cutover. No second
 coordinator, authority table, executor, protocol or production bypass is needed.
 
+### Clients and grants
+
+3.5.5, 3.5.6 and 3.5.7 change what 3.2.1.1.1 to 3.6.2.1 delivered to the model that the
+HLD defines. None of this was released, and no production client uses it, so nothing
+keeps an old form beside the new one.
+
+**Store.** Schema version 5 exists only in the unmerged stack. It changes in place: a
+grant row gets its policy, and an enrollment row gets the name of its client, with a
+unique index without regard to case over the rows that are not denied. The upgrade
+from version 3 or 4 denies every earlier enrollment and gives it neither a grant nor a
+name. Denial and block are one state. The stack merges as a whole, so no release and no
+main revision ever writes an intermediate version 5. Such a database of a test is thrown
+away. The server checks the tables of a version 5 database at its start and refuses any
+other layout, so it never guesses.
+
+**One path for each change of access.** Grant, revoke and block use the urgent local
+path and the one barrier of 3.2.1.1.2. The names in a grant are checked first, in
+memory, against the configuration of the start. Nothing else is added to that path. One
+command can wait there. A second one is told at once that another change is waiting.
+
+A replacement does not enter that path. The activation takes the writer once, as every
+activation does, and fails at once if it is taken or if a command waits. Under that one
+reservation it sets the barrier for the old client on the event loop, before the
+transaction. The transaction compares the old client and its grants with what the owner
+saw, moves the grants and denies the old row. After the commit the event loop ends the
+tokens of the old client and then returns the barrier and the writer. After a rollback it
+only returns them. A busy or failed replacement changes nothing, and the old client keeps
+its access.
+
+**One view for plugins.** The server wraps each private plugin call, discovery included,
+in the grants of that request. The account mapping that a plugin got at its start then
+contains only these accounts, each with the policy of its grant. A plugin does not ask
+for a policy and needs no change for it. The few places that keep state between calls
+take the client into their key. The checks at the start run outside this view. The cut
+that removes the existing API also makes a call without a view see no account.
+
+**Sent copy.** This replaces the rule of 3.3.1 for a private client. The policy of the
+SMTP grant decides whether a copy is made. The server then appends the submitted message
+to the folder that the owner configured, through a path that can do nothing else. No
+policy of the mailbox applies to it, and it needs no grant for it. The client learns the
+status and, if the copy was not saved, a general reason. It never learns the mailbox, the
+folder or the type of error, in a preview, a send or a repeated send. The existing API
+keeps its behavior until the cutover.
+
+**Interrupted enrollment.** The server gives two certain answers: this enrollment is
+blocked, or the server does not have it and no activation can still commit it. Both need
+the same proof. The caller sends the access certificate of its saved result, which this
+server issued for exactly this enrollment, and proves its key. The server can check that
+without a stored row. Without this proof, and after every other failure, the answer is the
+one general answer. So a caller without the key learns nothing about an enrollment ID. The client accepts the two only
+from the server that it verified with its saved trust. Only then it drops the record. No
+start of an enrollment, restart or cleanup drops another record.
+
+**Requests.** The registry of pending requests stays in memory with its limits. The
+short ID is the start of the public selector. The server stores the decision to replace
+with the approval, so a restart drops both.
+
+**Left to a later amendment.** A grant also replaces `config activate`, and the `policy`
+field of an account loses its effect. That cut needs the commands that connect a
+WhatsApp account, give it another token and disconnect it. The owner accepts these as
+concrete examples first. The amendment then adds the cut before 3.5.2.1. That cut also
+shows, at the start and in `clients list`, the command that grants each account which was
+active, with its former policy.
+
 ### Discovery, policy and artifact closure
 
 Use the same token/grant projection for overview, plugin/accounts, operation/schema,
@@ -786,7 +861,7 @@ only with visible granted accounts; filter counts/examples/guidance as well as
 names. Direct hidden/unknown account and policy lookup returns the same generic
 not-found response before account-specific validation or upstream work. A policy
 is visible only through a granted account using it; this does not create a policy
-grant. Current account policy remains the only operation policy. Preserve grants
+grant. The policy of the grant is the only operation policy of a private call. Preserve grants
 for deliberate repointing; password changes require no grant edit.
 
 3.3.1 must exercise the current per-account IMAP and SMTP catalogs, schema
@@ -924,8 +999,8 @@ plain HTTP servers. Do not delete their coverage at cutover. Move it first:
   use the same factory. The server tests pass the legacy store and routes to the
   private application. After cutover production always passes the closed ones, so
   the legacy code is unreachable there until milestones 7 and 8 reuse or remove it.
-- 3.5.1.1 also makes the installed server fixture enroll and select a client. The
-  production path does not use that selection before cutover.
+- 3.5.1.1 also makes the installed server fixture enroll a client. The production
+  path does not use that enrollment before cutover.
 - 3.5.2.1 changes only tests that observe the switch in production. These are the
   installed command-line tests, the access-log test and the package test that
   compares the installation message. The six installed download tests then expect
@@ -933,13 +1008,14 @@ plain HTTP servers. Do not delete their coverage at cutover. Move it first:
   download coverage. The access-log test expects closed artifact
   routes and still checks that no token reaches the log.
 - 3.7.1 updates the public pages before the milestone 3 stack merges. They cover
-  enrollment selection, grants, the closed downloads and the need for both grants
+  enrollment, clients and grants, the closed downloads and the need for both grants
   for replies and drafts. They include the main README, quickstart, installation
   and deployment pages. 3.5.2.1 updates the client command that a successful
-  installation prints.
+  installation prints. It names `arbiter enroll --name NAME`.
 
 **Work before the cutover.** Reviews of 3.4.1 to 3.6.2.1 recorded defects of the
-private channel and the closed store. No production caller reaches these yet. Two cuts close them before 3.5.2.1 starts:
+private channel and the closed store. No production caller reaches these yet.
+Two cuts close them before 3.5.2.1 starts:
 
 - 3.5.3 makes the closed store consistent: an ordinary result with a similar URL
   passes, and WhatsApp hides and refuses upload and download before it asks the
@@ -957,7 +1033,9 @@ Neither cut changes production access, a limit or a route.
 **Evidence before 3.5.2.1.** Its issued entry depends on 3.5.1.1 and cannot
 change. Its admission record must therefore also show:
 
-- 3.5.3 and 3.5.4 are complete.
+- 3.5.3 to 3.5.7 are complete.
+- The cut in which a grant replaces `config activate` is complete, with the WhatsApp
+  account commands that the owner accepted.
 - The owner accepts explicitly how long a very slow reader can hold a worker, or
   the limit that the owner chose is implemented and verified. Such a limit needs
   its own reviewed amendment.
@@ -971,13 +1049,33 @@ change. Its admission record must therefore also show:
 
 Stop if one of these is missing.
 
-**Client configuration and errors.** 3.5.1.1 reads `arbiter.enrollment` in the
-existing configuration parser. The native errors carry their own exact text, so
+**The active enrollment.** The issued entry of 3.5.1.1 cannot change, but the owner
+rejected one part of it on 2027-01-02, before delivery: a configuration key and an
+override that select an enrollment. That part is void. 3.5.1.1 instead delivers the
+active enrollment that the HLD defines. Its acceptance reads as follows:
+
+- Enrollment records the new enrollment as the active one only after its durable
+  promotion. The file is private, is replaced atomically and holds the selector only.
+  Each configuration directory has its own.
+- Every client constructor uses the active enrollment and the verified native factory.
+  Nothing is inferred from a URL or from a first record.
+- Without an active enrollment, or with a damaged one, a command on the private path
+  fails before it opens a connection and says what to run.
+- No operand or option of an ordinary command, no configuration key and no environment
+  variable names an enrollment. An argument that looks like one is an ordinary operand
+  of the plugin. The enrollment command itself keeps `resume=` and `identity=` until the
+  cut that replaces it also replaces what they do.
+
+The other acceptance items of the entry stay as they are. In the issued entry of
+3.5.2.1, an enrollment selection means the active enrollment.
+
+**Client errors.** The native errors carry their own exact text, so
 the command prints them unchanged and adds no guess about the outcome. Existing
 errors keep their text. A redirect is reported without its target.
 
-Re-estimate 3.5.1.1 and 3.5.2.1 before each starts. If either would exceed the
-cap, move test conversion into an earlier cut. Do not drop tests.
+Re-estimate 3.5.1.1, 3.5.6, 3.5.7 and 3.5.2.1 before each starts. If 3.5.2.1 would exceed the
+cap, move test conversion into an earlier cut. If one of the others would
+exceed its measure, split its production change. Do not drop tests.
 
 Only minimal health and bounded enrollment bootstrap remain anonymous. Missing
 authority or projection fails closed. Fixed controls stay distinct. The first
@@ -990,12 +1088,12 @@ are not deferred to a final release checklist.
 | N02 | Real outer relay observes no access identity, account, operation, body or secret; changed outer cert/URL and TCP passthrough preserve expected inner trust; wrong server fails before client credentials. |
 | N03 | Below Q allow progress. At Q pause. Above Q retain only the single delivery and drain it without loss. Test unpaced 1 MiB each way, slow peers, fragmentation, coalesced upgrades and hard limits. Stall before classification and during first headers. Reject absent or malformed native upgrades with zero ordinary ASGI entries, at most one reply and no leaked lease. Check ordinary HTTP still routes. Fill native and handshake slots, test safe 503, a nonreading peer and immediate abort if blocked. Verify untrusted outer replies cannot trigger a retry or expose body text. With all four crypto workers busy, refuse a new handshake while steps of admitted streams wait and finish. Check their order, expiry, cancellation and shutdown. At cutover, race handshakes against active streams and check no eviction. |
 | N04 | Before body or 100 Continue reserve work. Check declared and chunked limits, absolute timeout, late fragments, cancellation, shutdown and actual release. Pings, fragments and reconnects cannot extend a deadline. Fill all eight workers with slow bodies. Without a live token close even for a denied enrollment, with no body, dispatch or grant signal. Verify health with only workers full. With native slots, handshakes, crypto and operation workers full together, commit local denial and grant removal, check N07 and verify recovery. Host exhaustion need not return a health reply. |
-| N05 | Existing rows, exact receipts, opaque approval revision, denies, grants and original inactivity survive one-way upgrade/restart. Admission uses the existing canonical agent binding after old-row backfill, fresh activation and exact replay; missing/conflicting/corrupt relations fail closed without a second agent-ID copy. Ordinary access and receipt read one denial/cutoff authority; denial blocks both, and active contact refresh changes their shared cutoff without changing historical bytes. Continuous valid requests from one enrollment store contact times that are more than one hour apart and make no concurrent admission stale. Simultaneous requests with an old contact time write once, and all of them succeed while that write commits. Discovery alone counts as contact. A busy writer skips the refresh without failing the request. After a long call, a retried refresh stores the time of the live check. A denied or expired row is never renewed. |
-| N06 | Discovery/count/schema/policy/error/preview/direct paths reveal only granted accounts and use existing policies; account repoint and password renewal preserve grants. A live enrollment without a matching grant gets the generic not-found reply before its body is read. With both IMAP and SMTP configured under one account name, an enrollment that holds only the SMTP grant sees no reply or draft operation, gets no IMAP content or folder and writes no draft. The only exception is the Sent-copy result of a plain preview or send. |
+| N05 | Existing rows, exact receipts, opaque approval revision, denies, and original inactivity survive one-way upgrade/restart. The upgrade from version 3 or 4 denies every earlier enrollment, and a grant with its policy and a name survive every later restart. Admission uses the existing canonical agent binding after old-row backfill, fresh activation and exact replay; missing/conflicting/corrupt relations fail closed without a second agent-ID copy. Ordinary access and receipt read one denial/cutoff authority; denial blocks both, and active contact refresh changes their shared cutoff without changing historical bytes. Continuous valid requests from one enrollment store contact times that are more than one hour apart and make no concurrent admission stale. Simultaneous requests with an old contact time write once, and all of them succeed while that write commits. Discovery alone counts as contact. A busy writer skips the refresh without failing the request. After a long call, a retried refresh stores the time of the live check. A denied or expired row is never renewed. |
+| N06 | Discovery/count/schema/policy/error/preview/direct paths reveal only granted accounts and use the policy of each grant; two clients can have different policies for one account; account repoint and password renewal preserve grants. A live enrollment without a matching grant gets the generic not-found reply before its body is read. With both IMAP and SMTP configured under one account name, an enrollment that holds only the SMTP grant sees no reply or draft operation, gets no IMAP content or folder and writes no draft. The only exception is the Sent-copy result of a plain preview or send. |
 | N07 | Controlled real-socket deny/remove races at queued read, body, final dispatch and cross-connection output. Fixed receipts also race snapshot return, token admission, blocked output and final raw write against deny commit; remove the IMAP grant during an SMTP reply and check that the call is canceled; cover rollback, unrelated enrollment/grant changes, disconnect and actual-owner cleanup. Commit a denial and a grant removal while the same enrollment sends continuous valid requests and while an activation holds the writer. Commit a denial while an activation step waits behind four busy crypto workers. Race the commit against continuous snapshot and receipt reads, and against an owner-issuer change. Send a denial while another local command runs. Check the waiting place, its five-second total limit, a timeout before and during commit that leaves no change and no barrier, and a second waiting command. No post-barrier dispatch or unsent delivery; already handed-off bytes cannot be recalled. Receipt cases run with the first live deny control in 3.2.1.1.2. |
 | N08 | Denial/disconnect with blocked upstream calls retains all eight workers and carrier owners until actual exit; no automatic retry or false promise to recall prior effects. |
 | N09 | Both IMAP raw-message and attachment exports disappear from discovery. A direct authorized export or synthetic plugin/Go request rejects before legacy store entry or filesystem/nonce/descriptor/inline publication; old routes fail, restart cleanup is confined and failure stays closed. |
-| N10 | Every real CLI constructor, including error/tool/artifact paths, uses explicit selected enrollment and verified native factory after atomic client/server cutover; the preceding product prefix keeps its working route while private peers exercise the new factory. No general outer TLS exception, URL identity inference, redirect or uncertain-operation replay. |
+| N10 | Every real CLI constructor, including error/tool/artifact paths, uses the active enrollment and the verified native factory after atomic client/server cutover; the preceding product prefix keeps its working route while private peers exercise the new factory. No general outer TLS exception, URL identity inference, redirect or uncertain-operation replay. |
 | N11 | Existing connect/API/plugin/download idle budgets through real peers: slow connect, no early headers, long active call, ping-only traffic, slow progressing stream and cancellation. The installed client has no downloads in milestone 3, so private peers prove the download budget and installed builds repeat the others. |
 | N12 | Installed supported Python/Go/native OS/CPU prefix actually executes N01/N04/N07/N09/N10 plus focused relay/timeouts; CI required variables are present and tests do not silently skip. |
 
@@ -1008,8 +1106,8 @@ Each case has one first owner. Later cuts extend it and never postpone it.
 | N03 | 3.1.1.2.2 handoff and refusal | 3.1.1.2.3 streaming, 3.1.3.1 client refusal, 3.5.2.1 saturation |
 | N04 | 3.1.4.1.1 admission | 3.1.4.1.2 deadlines, 3.2.2.1 live tokens, 3.6.1.1 full pools |
 | N05 | 3.2.1.1.1 migration | 3.2.1.1.2 shared denial, 3.2.2.1 contact refresh |
-| N06 | 3.3.1 | 3.7.1 installed |
-| N07 | 3.2.1.1.2 receipts and waiting denial | 3.2.2.1 grant removal and contact, 3.6.1.1 body and dispatch, 3.6.2.1 output, 3.5.4 rolled back changes |
+| N06 | 3.3.1 | 3.5.5 policy of the grant, 3.7.1 installed |
+| N07 | 3.2.1.1.2 receipts and waiting denial | 3.2.2.1 grant removal and contact, 3.6.1.1 body and dispatch, 3.6.2.1 output, 3.5.5 change of policy, 3.5.6 replacement of a client, 3.5.4 rolled back changes |
 | N08 | 3.6.1.1 | 3.6.2.1 late results, 3.5.4 closing event loop |
 | N09 | 3.4.1 private | 3.5.3 every plugin, 3.5.2.1 production |
 | N10 | 3.5.1.1 private | 3.5.2.1 production |
@@ -1052,7 +1150,8 @@ native execution is implementation acceptance, not evidence already obtained.
 | --- | --- |
 | R01–R03, R07–R09 | Merged. 3.2.1.1.1, 3.2.1.1.2 and 3.7.1 run regressions. |
 | R10–R12 | 3.1.1.2.1–3.1.4.1.2 transport and admission, 3.5.2.1 cutover, 3.7.1 proxy and platform evidence. |
-| R13–R14 | 3.2.1.1.2–3.6.2.1 grants, admission, denial and output, 3.5.2.1 installed cutover. |
+| R13–R14 | 3.2.1.1.2–3.6.2.1 grants, admission, denial and output, 3.5.5 policy of the grant, 3.5.2.1 installed cutover. |
+| R26 | 3.5.1.1 no identity among the operands, 3.5.6 and 3.5.7 commands, 3.5.6 replacement of a client, 3.5.7 interrupted enrollment. The WhatsApp account commands follow in their own amendment. |
 | R16 | 3.2.1.1.1 preserves the saved cutoff. 3.2.2.1 refreshes it. Completion and rotation are milestone 4. Repair of an inactive enrollment is milestone 5. |
 | R20, legacy cleanup only | 3.5.2.1 removes server-managed legacy artifacts. This cannot be undone. |
 | R04–R06, R15, R17–R19, the rest of R20, R21–R25 | Later milestones in the [roadmap](roadmap.md). This plan does not satisfy them. |
