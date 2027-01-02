@@ -23,7 +23,11 @@ from arbiter_server.services import (
 )
 from arbiter_smtp import SMTPServicePlugin
 from arbiter_smtp.config import SMTPConfig, SMTPServicePolicyConfig
-from server.tests.unit.test_native_http_protocol import ASGIApp, ASGIClient, _client
+from server.tests.unit.conftest import enrolled_app
+from server.tests.unit.test_native_http_protocol import (
+    ASGIClient,
+    enrolled_client,
+)
 from server.tests.unit.test_services import ExamplePlugin
 
 
@@ -125,16 +129,23 @@ def test_shared_constructor_preserves_nested_caller_values(
 def test_http_preserves_caller_text_and_validation_errors(
     tmp_path: Path, resolver_calls: list[bool]
 ) -> None:
-    client = _client(tmp_path)
+    client = enrolled_client(tmp_path)
     text = "Cost is ${price}; ${literal_input_probe:}; ???; ${"
     response = client.post(
-        "/api/v1/operations/echo:repeat", json={"args": {"text": text, "times": "2"}}
+        "/api/v1/operations/echo:repeat",
+        json={"args": {"account": "primary", "text": text, "times": "2"}},
     )
     assert response.status_code == 200
     assert response.json()["result"] == {"text": text * 2}
     invalid = client.post(
         "/api/v1/operations/echo:repeat",
-        json={"args": {"text": "ok", "times": "${literal_input_probe:}"}},
+        json={
+            "args": {
+                "account": "primary",
+                "text": "ok",
+                "times": "${literal_input_probe:}",
+            }
+        },
     )
     assert invalid.status_code == 422
     assert invalid.json()["error"]["code"] == "validation_error"
@@ -165,7 +176,8 @@ def test_smtp_http_submission_preserves_literal_body(
     server = build_server(
         OmegaConf.structured(cfg), service_plugins=[SMTPServicePlugin()]
     )
-    client = ASGIClient(cast(ASGIApp, server.app))
+    root = tmp_path / "server" / "authority"
+    client = ASGIClient(enrolled_app(server.app, root, [("smtp", "primary")]))
     _register_resolvers()
     secret = tmp_path / "synthetic-secret.txt"
     secret.write_text("SYNTHETIC-FILE-SECRET", encoding="utf-8")

@@ -22,6 +22,7 @@ import time
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from arbiter_imap import IMAPServicePlugin
@@ -39,7 +40,7 @@ from arbiter_server.control_tls import ALPN as CONTROL_ALPN
 from arbiter_server.credentials import AccessCandidate, is_accepted
 from arbiter_server.limits import NativeTransportLimitsConfig
 from arbiter_server.live_authority import INACTIVITY
-from arbiter_server.artifacts import ClosedArtifactStore
+from arbiter_server.artifacts import ArtifactStore, ClosedArtifactStore
 from arbiter_server.blocking import BlockingOperationPool
 from arbiter_server.http_work import BlockingStreamingResponse, HTTPWork
 from arbiter_server.main import (
@@ -436,6 +437,31 @@ def test_enrolled_client_uses_only_its_granted_account(
                 },
             )
 
+        def commands(*expected):
+            """Run real commands: arguments, exit code, and a part of each output."""
+            words, code, out, err = zip(*expected)
+            run_http_peer(
+                tmp_path,
+                {
+                    "URL": f"https://127.0.0.1:{port}",
+                    "Directory": str(journey["directory"]),
+                    "Commands": [
+                        json.loads(w) if w[0] == "[" else w.split() for w in words
+                    ],
+                    "Code": code,
+                    "Stdout": out,
+                    "Stderr": err,
+                },
+                "TestPythonNativeCommands",
+                "cli",
+                "ARBITER_TEST_NATIVE_COMMANDS",
+            )
+
+        def call(account):
+            arguments = json.dumps({"account": account, "text": "a command"})
+            return json.dumps(["op", "run", "echo:send", "--args", arguments])
+
+        unknown = "Not found."
         (listed,) = operator("list", "--enrolled")["enrollments"]
         exact = ["--enrollment-id", listed["enrollment_id"]]
         grant = [*exact, "--grant", "echo/primary"]
@@ -453,6 +479,28 @@ def test_enrolled_client_uses_only_its_granted_account(
         client("accounts", "primary,second")
         operator("grant", "remove", *second)
         client("accounts")
+        before = len(carriers)
+        commands(
+            ("info server", 0, '"name":"arbiter"', ""),
+            ("plugins", 0, '"id":"echo"', ""),
+            ("plugins echo", 0, '"id":"echo"', ""),
+            ("plugins echo accounts", 0, '"account":"primary"', ""),
+            ("plugins echo account primary", 0, '"kind":"account"', ""),
+            ("plugins echo account second", 1, "", unknown),
+            ("plugins echo policy primary_policy", 0, '"kind":"policy"', ""),
+            ("plugins other", 1, "", unknown),
+            ("op list", 0, "echo", ""),
+            ("op list echo", 0, "echo:send", ""),
+            ("op desc echo:send", 0, '"id":"echo:send"', ""),
+            ("op desc echo:other", 1, "", unknown),
+            ("op desc echo", 0, "echo:send", ""),
+            (call("primary"), 0, "a command", ""),
+            (call("second"), 1, "", unknown),
+        )
+        # One connection for each request of the 15 commands. ``op desc echo`` needs
+        # two. The five answered ``plugins`` commands also ask whether the server is
+        # a staged one.
+        assert len(carriers) == before + 15 + 1 + 5
         # Three calls run on three connections. All of them lose the access at
         # once, although the upstream still blocks. None is sent again.
         plugin.finish.clear()
@@ -461,7 +509,7 @@ def test_enrolled_client_uses_only_its_granted_account(
             several = pool.submit(client, "several-cut")
             try:
                 # The Go peer is first built, and that can take long.
-                wait_until(lambda: len(plugin.calls) == 5 or several.done(), 120)
+                wait_until(lambda: len(plugin.calls) == 6 or several.done(), 120)
                 assert not several.done(), several.exception()
                 assert operator("grant", "remove", *grant)["result"] == "removed"
                 several.result()
@@ -499,9 +547,17 @@ def test_enrolled_client_uses_only_its_granted_account(
         operator("grant", "add", *grant)
         operator("deny", *exact)
         client("no-access")
+        refused = "identity was verified, but the connection gave no valid HTTP reply"
+        commands(("plugins", 1, "", refused), (call("primary"), 1, "", refused))
     assert plugin.calls == [
         {"account": "primary", "text": text}
-        for text in (SECRET, "a file", "blocked", "blocked", "blocked", "r" * 500_000)
+        for text in (
+            SECRET,
+            "a file",
+            "a command",
+            *["blocked"] * 3,
+            "r" * 500_000,
+        )
     ]
     assert not list(tmp_path.glob("**/artifacts"))
 
@@ -548,7 +604,13 @@ def local_grant(root, access, account="primary", plugin="echo"):
         db.commit()
 
 
-def run_http_peer(tmp_path, fields):
+def run_http_peer(
+    tmp_path,
+    fields,
+    test="TestPythonNativeHTTPPeer",
+    package="identity",
+    variable="ARBITER_TEST_NATIVE_HTTP",
+):
     fixture = tmp_path / "http.json"
     fixture.write_text(json.dumps({"Path": CONTROL_PATH, "Secret": SECRET, **fields}))
     result = subprocess.run(
@@ -558,17 +620,17 @@ def run_http_peer(tmp_path, fields):
             "-count=1",
             "-v",
             "-run",
-            "^TestPythonNativeHTTPPeer$",
-            "./internal/identity",
+            f"^{test}$",
+            f"./internal/{package}",
         ],
         cwd=Path(__file__).parents[3] / "client" / "go-cli",
-        env={**os.environ, "ARBITER_TEST_NATIVE_HTTP": str(fixture)},
+        env={**os.environ, variable: str(fixture)},
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=180,  # This can include the first build.
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "--- PASS: TestPythonNativeHTTPPeer" in result.stdout
+    assert f"--- PASS: {test}" in result.stdout
 
 
 async def answer(stream, requests, delay=0):
@@ -1082,7 +1144,7 @@ def hold_change(monkeypatch, end):
 
 
 @contextmanager
-def private_server(tmp_path, application=None, outer=None, mail=False):
+def private_server(tmp_path, application=None, outer=None, mail=False, **internal):
     """The private application behind a real listener, with live clients.
 
     ``mail`` takes both real mail plugins instead of one that only echoes.
@@ -1102,7 +1164,11 @@ def private_server(tmp_path, application=None, outer=None, mail=False):
         built: Any = build_server(cfg, service_plugins=plugins).app
     else:
         built = _client(
-            tmp_path, native_transport=limits, plugin=plugin, accounts=accounts
+            tmp_path,
+            native_transport=limits,
+            plugin=plugin,
+            accounts=accounts,
+            **internal,
         )._app
     app = cast(Starlette, built)
     *clients, spare = [enroll_access(root) for _ in range(3)]
@@ -1401,6 +1467,78 @@ def test_change_drops_the_rest_of_every_slow_reply(
         again.send(b"".join(send_request("again")))
         status = {"grant": b"HTTP/1.1 404 ", "disconnect": b"HTTP/1.1 200 "}
         assert again.reply()[:13] == status.get(change, b"")
+
+
+def test_full_pool_ends_a_real_connection_without_a_reply(
+    tmp_path, private_windows_test_parent
+):
+    """Not even ``100 Continue`` or a reply that says why, for a header alone."""
+    header = (
+        b"POST /api/v1/operations/echo:send HTTP/1.1\r\nHost: a\r\n"
+        b"Content-Length: 100\r\nExpect: 100-continue\r\n\r\n"
+    )
+    with private_server(tmp_path) as server:
+        client, _ = server.clients
+
+        def peer():
+            return SocketClient(server.port, client, server.opened).connect()
+
+        server.plugin.finish.clear()
+        running = [peer() for _ in range(server.pool._maximum)]
+        for each in running:
+            each.send(b"".join(send_request("running")))
+        wait_until(lambda: len(server.plugin.calls) == len(running))
+        excess = peer()
+        excess.send(header)
+        assert excess.reply() == b""
+        assert len(server.plugin.calls) == len(running)
+        server.plugin.finish.set()
+        for each in running:
+            assert each.reply().startswith(b"HTTP/1.1 200 ")
+        # With free capacity the same header gets an answer.
+        wait_until(lambda: not server.pool._pending)
+        again = peer()
+        again.send(header)
+        again.send(b"x" * 100)
+        assert again.reply().startswith(b"HTTP/1.1 100 ")
+
+
+def test_hang_up_during_a_slow_download_closes_the_file(
+    tmp_path, private_windows_test_parent, monkeypatch
+):
+    """The worker waits with the open file while the client does not read."""
+    store = ArtifactStore(root=tmp_path, base_url="https://127.0.0.1/api/v1/artifacts")
+    descriptor = store.create(
+        plugin="echo",
+        content=b"x" * 600_000,
+        filename=None,
+        content_type="text/plain",
+        source={},
+    )
+    url = urlsplit(descriptor.url)
+    original = Path.open
+    files: list[Any] = []
+
+    def tracked(path: Path, *args: Any, **options: Any) -> Any:
+        handle = original(path, *args, **options)
+        if path.name == "payload":
+            files.append(handle)
+        return handle
+
+    monkeypatch.setattr(Path, "open", tracked)
+    internal = {"artifact_store": store, "private_artifact_routes": True}
+    with private_server(tmp_path, **internal) as server:
+        client = server.clients[0]
+        peer = SocketClient(server.port, client, server.opened).connect()
+        peer.send(f"GET {url.path}?{url.query} HTTP/1.1\r\nHost: a\r\n\r\n".encode())
+        wait_until(lambda: server.carriers)
+        wait_for_slow_reader(server.carriers)
+        assert [file.closed for file in files] == [False]
+        assert len(server.pool._pending) == len(server.leases) == 1
+        peer.raw.close()  # Nothing else ends this request.
+        wait_until(lambda: not server.leases and not server.pool._pending)
+        assert [file.closed for file in files] == [True]
+        assert not server.owner.tokens
 
 
 @pytest.mark.parametrize("outer", [False, True], ids=["plain", "outer-tls"])

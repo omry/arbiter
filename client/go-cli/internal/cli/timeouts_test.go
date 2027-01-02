@@ -120,7 +120,7 @@ func TestOperationTimeoutPrecedenceThroughCLI(t *testing.T) {
 			if tc.override != "" {
 				args = append(args, tc.override)
 			}
-			result := testutil.RunCLI(t, env, args...)
+			result := testutil.RunCLI(t, cli.LegacyMain, env, args...)
 			if tc.pass {
 				if result.Code != 0 || !strings.Contains(result.Stdout, `"ok":true`) {
 					t.Fatalf("expected success: %+v", result)
@@ -142,7 +142,7 @@ func TestDiscoveryUsesGlobalBudget(t *testing.T) {
 	}))
 	env := testutil.NewCLIEnvironment(t)
 	env.WriteClientConfig(fmt.Sprintf("arbiter:\n  url: %s\n  timeout: 60ms\n  plugins:\n    imap:\n      timeout: 300ms\n", server.URL))
-	result := testutil.RunCLI(t, env, "plugins", "imap")
+	result := testutil.RunCLI(t, cli.LegacyMain, env, "plugins", "imap")
 	if result.Code == 0 || !strings.Contains(result.Stderr, "API response timeout") {
 		t.Fatalf("plugin execution timeout leaked into discovery: %+v", result)
 	}
@@ -164,7 +164,7 @@ func TestArtifactSaveIgnoresAPIBudgetAndResetsIdleBudget(t *testing.T) {
 	env := testutil.NewCLIEnvironment(t)
 	env.WriteClientConfig("arbiter:\n  timeout: 20ms\n  download_idle_timeout: 150ms\n")
 	output := env.Home + "/download"
-	result := testutil.RunCLI(t, env, "artifact", "save", server.URL, output, "arbiter.timeout=10ms")
+	result := testutil.RunCLI(t, cli.LegacyMain, env, "artifact", "save", server.URL, output, "arbiter.timeout=10ms")
 	if result.Code != 0 {
 		t.Fatalf("healthy download used API budget: %+v", result)
 	}
@@ -187,7 +187,7 @@ func TestFailedIdleDownloadRemovesPartialOutput(t *testing.T) {
 	}))
 	env := testutil.NewCLIEnvironment(t)
 	output := env.Home + "/download"
-	result := testutil.RunCLI(t, env, "artifact", "save", server.URL, output, "arbiter.download_idle_timeout=60ms")
+	result := testutil.RunCLI(t, cli.LegacyMain, env, "artifact", "save", server.URL, output, "arbiter.download_idle_timeout=60ms")
 	if result.Code == 0 || !strings.Contains(result.Stderr, "download inactivity timeout") {
 		t.Fatalf("expected inactivity timeout: %+v", result)
 	}
@@ -198,7 +198,7 @@ func TestFailedIdleDownloadRemovesPartialOutput(t *testing.T) {
 
 func TestTimeoutOverridesValidateBeforeConnecting(t *testing.T) {
 	for _, key := range []string{"timeout", "connect_timeout", "download_idle_timeout"} {
-		result := testutil.RunCLI(t, nil, "info", "server", "arbiter."+key+"=0s")
+		result := testutil.RunCLI(t, cli.LegacyMain, nil, "info", "server", "arbiter."+key+"=0s")
 		if result.Code == 0 || !strings.Contains(result.Stderr, "arbiter."+key+" must be a positive duration") {
 			t.Fatalf("invalid override reached transport: %+v", result)
 		}
@@ -207,7 +207,7 @@ func TestTimeoutOverridesValidateBeforeConnecting(t *testing.T) {
 
 func TestBootstrapPersistsTimeoutOverrides(t *testing.T) {
 	env := testutil.NewCLIEnvironment(t)
-	result := testutil.RunCLI(t, env, "bootstrap", "client", "arbiter.timeout=5m", "arbiter.connect_timeout=15s", "arbiter.download_idle_timeout=45s")
+	result := testutil.RunCLI(t, cli.LegacyMain, env, "bootstrap", "client", "arbiter.timeout=5m", "arbiter.connect_timeout=15s", "arbiter.download_idle_timeout=45s")
 	if result.Code != 0 {
 		t.Fatalf("bootstrap failed: %+v", result)
 	}

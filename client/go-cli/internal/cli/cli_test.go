@@ -12,7 +12,7 @@ import (
 )
 
 func TestMainPrintsVersion(t *testing.T) {
-	result := testutil.RunCLI(t, nil, "--version")
+	result := testutil.RunCLI(t, cli.LegacyMain, nil, "--version")
 
 	if result.Code != 0 {
 		t.Fatalf("expected exit code 0, got %d", result.Code)
@@ -186,7 +186,7 @@ func TestGoClientHelp(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := testutil.RunCLI(t, nil, tt.args...)
+			result := testutil.RunCLI(t, cli.LegacyMain, nil, tt.args...)
 
 			if result.Code != 0 {
 				t.Fatalf("expected exit code 0, got %d stderr=%q", result.Code, result.Stderr)
@@ -209,7 +209,7 @@ func TestGoClientHelp(t *testing.T) {
 }
 
 func TestGoClientInvalidSubcommandSuggestsHelp(t *testing.T) {
-	result := testutil.RunCLI(t, nil, "info", "aa")
+	result := testutil.RunCLI(t, cli.LegacyMain, nil, "info", "aa")
 
 	if result.Code != 2 {
 		t.Fatalf("expected exit code 2, got %d", result.Code)
@@ -226,7 +226,7 @@ func TestGoClientInvalidSubcommandSuggestsHelp(t *testing.T) {
 }
 
 func TestConfigWithoutSubcommandPrintsHelp(t *testing.T) {
-	result := testutil.RunCLI(t, nil, "config")
+	result := testutil.RunCLI(t, cli.LegacyMain, nil, "config")
 
 	if result.Code != 0 {
 		t.Fatalf("expected exit code 0, got %d stderr=%q", result.Code, result.Stderr)
@@ -251,8 +251,7 @@ func TestVersionMatchesArbiterServerPackage(t *testing.T) {
 func TestBootstrapClientWritesConfig(t *testing.T) {
 	env := testutil.NewCLIEnvironment(t)
 
-	result := testutil.RunCLI(
-		t,
+	result := testutil.RunCLI(t, cli.LegacyMain,
 		env,
 		"--config-dir",
 		"client-conf",
@@ -311,7 +310,7 @@ func TestBootstrapClientRefusesOverwrite(t *testing.T) {
 	env := testutil.NewCLIEnvironment(t)
 	env.WriteClientConfig("arbiter:\n  url: http://old.test\n")
 
-	result := testutil.RunCLI(t, env, "bootstrap", "client")
+	result := testutil.RunCLI(t, cli.LegacyMain, env, "bootstrap", "client")
 
 	if result.Code != 1 {
 		t.Fatalf("expected exit code 1, got %d", result.Code)
@@ -324,7 +323,7 @@ func TestBootstrapClientRefusesOverwrite(t *testing.T) {
 func TestConfigURLPrintsDefaultSource(t *testing.T) {
 	env := testutil.NewCLIEnvironment(t)
 
-	result := testutil.RunCLI(t, env, "config", "url")
+	result := testutil.RunCLI(t, cli.LegacyMain, env, "config", "url")
 
 	if result.Code != 0 {
 		t.Fatalf("expected exit code 0, got %d stderr=%q", result.Code, result.Stderr)
@@ -342,7 +341,7 @@ func TestConfigURLPrintsEnvironmentSource(t *testing.T) {
 	env := testutil.NewCLIEnvironment(t)
 	env.SetEnv(cli.URLEnvVar, "http://env.test")
 
-	result := testutil.RunCLI(t, env, "config", "url")
+	result := testutil.RunCLI(t, cli.LegacyMain, env, "config", "url")
 
 	if result.Code != 0 {
 		t.Fatalf("expected exit code 0, got %d stderr=%q", result.Code, result.Stderr)
@@ -357,7 +356,7 @@ func TestConfigURLPrintsClientConfigSource(t *testing.T) {
 	env := testutil.NewCLIEnvironment(t)
 	configPath := env.WriteClientConfig("arbiter:\n  url: 'http://config.test'\n")
 
-	result := testutil.RunCLI(t, env, "config", "url")
+	result := testutil.RunCLI(t, cli.LegacyMain, env, "config", "url")
 
 	if result.Code != 0 {
 		t.Fatalf("expected exit code 0, got %d stderr=%q", result.Code, result.Stderr)
@@ -407,8 +406,7 @@ func TestConfigURLPrintsOverrideSource(t *testing.T) {
 	env := testutil.NewCLIEnvironment(t)
 	env.SetEnv(cli.URLEnvVar, "http://env.test")
 
-	result := testutil.RunCLI(
-		t,
+	result := testutil.RunCLI(t, cli.LegacyMain,
 		env,
 		"config",
 		"url",

@@ -1,17 +1,23 @@
 """Admission and cancellation tests use real storage locks and ASGI requests."""
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 import threading
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 
 from arbiter_server.artifacts import ArtifactStore
 from arbiter_server.blocking import BlockingOperationPool
+from arbiter_server.errors import OperationError
 from arbiter_server.http_work import HTTPWork
-from server.tests.unit.test_native_http_protocol import _asgi_request, _client
+from server.tests.unit.test_native_http_protocol import (
+    _asgi_request,
+    enrolled_client,
+    refused,
+)
 
 
 async def wait_thread(event):
@@ -21,24 +27,31 @@ async def wait_thread(event):
 async def available(app):
     async def retry():
         while True:
-            response = await _asgi_request(
-                app,
-                "POST",
-                "/api/v1/operations/echo:repeat",
-                json_body={"args": {"text": "ready"}},
-            )
-            if response.status_code != 503:
-                assert response.status_code == 200
-                return
+            with suppress(OperationError):
+                response = await _asgi_request(
+                    app,
+                    "POST",
+                    "/api/v1/operations/echo:repeat",
+                    json_body={"args": {"account": "primary", "text": "ready"}},
+                )
+                # While it is full, the existing API says so and a private one raises.
+                if response.status_code != 503:
+                    assert response.status_code == 200
+                    return
             # Let worker threads finish and return their capacity slots.
             await asyncio.sleep(0.001)
 
     await asyncio.wait_for(retry(), 3)
 
 
+def artifact_target(descriptor):
+    url = urlsplit(descriptor.url)
+    return f"{url.path}?{url.query}"
+
+
 def artifact_fixture(tmp_path):
-    client = _client(tmp_path, max_blocking_workers=1)
-    store = ArtifactStore(root=tmp_path, base_url="/api/v1/artifacts")
+    client = enrolled_client(tmp_path, max_blocking_workers=1)
+    store = client.store
     descriptor = store.create(
         plugin="echo",
         content=b"x" * 150000,
@@ -46,7 +59,7 @@ def artifact_fixture(tmp_path):
         content_type="text/plain",
         source={},
     )
-    return client._app, store, descriptor.url
+    return client._app, store, artifact_target(descriptor)
 
 
 @pytest.mark.parametrize("method", ["HEAD", "GET"])
@@ -81,17 +94,7 @@ def test_artifact_lock_contention_keeps_health_responsive(
             await wait_thread(entered)
             health = await asyncio.wait_for(_asgi_request(app, "GET", "/_health_"), 1)
             assert health.status_code == 200 and not release.is_set()
-            busy = await _asgi_request(
-                app,
-                "POST",
-                "/api/v1/operations/echo:repeat",
-                json_body={"args": {"text": "busy"}},
-            )
-            assert busy.status_code == 503
-            assert busy.json()["error"]["retry"] == {
-                "transient": "yes",
-                "replay": "safe",
-            }
+            await refused(app, "POST", "/api/v1/operations/echo:repeat")
         finally:
             release.set()
             response = await request
@@ -159,8 +162,7 @@ def test_slow_artifact_read_is_bounded_and_closes_after_cancellation(
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
-            busy = await _asgi_request(app, "GET", target)
-            assert busy.status_code == 503
+            await refused(app, "GET", target)
             assert not closed.is_set()
         finally:
             release.set()
@@ -226,10 +228,11 @@ def test_http_work_cancellation_waits_for_transport_cleanup_before_reusing_slot(
     asyncio.run(asyncio.wait_for(exercise(), 4))
 
 
-@pytest.mark.parametrize("end", ["disconnect", "cancel"])
-def test_stream_backpressure_retains_capacity_and_closes_file(
-    tmp_path, monkeypatch, end
-):
+def test_stream_backpressure_retains_capacity_and_closes_file(tmp_path, monkeypatch):
+    """The end of its connection cancels a private request.
+
+    test_hang_up_during_a_slow_download_closes_the_file ends a real one.
+    """
     app, _, target = artifact_fixture(tmp_path)
     original = Path.open
     closed = threading.Event()
@@ -257,30 +260,22 @@ def test_stream_backpressure_retains_capacity_and_closes_file(
     monkeypatch.setattr(Path, "open", tracked_open)
 
     async def exercise():
-        sending, disconnected = asyncio.Event(), asyncio.Event()
+        sending = asyncio.Event()
 
         async def slow_send(message):
             if message["type"] == "http.response.body" and message.get("body"):
                 sending.set()
                 await asyncio.Event().wait()
 
-        task = asyncio.create_task(
-            _asgi_request(
-                app, "GET", target, on_send=slow_send, disconnect=disconnected
-            )
-        )
+        task = asyncio.create_task(_asgi_request(app, "GET", target, on_send=slow_send))
         try:
             await asyncio.wait_for(sending.wait(), 2)
             assert read_sizes == [64 * 1024], "worker read ahead of backpressure"
             assert (await _asgi_request(app, "GET", "/_health_")).status_code == 200
-            assert (await _asgi_request(app, "HEAD", target)).status_code == 503
-            if end == "disconnect":
-                disconnected.set()
+            await refused(app, "HEAD", target)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
                 await task
-            else:
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
             await wait_thread(closed)
             await available(app)
         finally:

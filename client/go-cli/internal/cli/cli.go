@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/omry/arbiter/client/go-cli/internal/arbiterhttp"
+	"github.com/omry/arbiter/client/go-cli/internal/identity"
 )
 
 const (
@@ -44,6 +45,7 @@ type ResolvedURL struct {
 type ResolvedClientConfig struct {
 	URL                 string
 	Source              string
+	StateDir            string
 	TLSCAFile           string
 	Timeout             time.Duration
 	ConnectTimeout      time.Duration
@@ -64,12 +66,60 @@ type arbiterClient interface {
 	RunOperation(context.Context, string, map[string]any) (map[string]any, error)
 }
 
-var newArbiterClientWithConfig = func(config ResolvedClientConfig) (arbiterClient, error) {
-	httpClient, err := configuredHTTPClient(config, config.URL, false)
+// clientFactory is the one place that decides how commands reach the server.
+type clientFactory struct {
+	api      func(ResolvedClientConfig) (arbiterClient, error)
+	artifact func(config ResolvedClientConfig, artifactURL string) (*http.Client, error)
+}
+
+// legacyClients use the existing API. They ignore the active enrollment.
+var legacyClients = clientFactory{
+	api: func(config ResolvedClientConfig) (arbiterClient, error) {
+		httpClient, err := configuredHTTPClient(config, config.URL, false)
+		if err != nil {
+			return nil, err
+		}
+		return arbiterhttp.NewClientWithHTTP(config.URL, httpClient), nil
+	},
+	artifact: func(config ResolvedClientConfig, artifactURL string) (*http.Client, error) {
+		return configuredHTTPClient(config, artifactURL, true)
+	},
+}
+
+// nativeClients use only the verified private connection of the one active
+// enrollment. No command uses them yet.
+var nativeClients = clientFactory{
+	api: func(config ResolvedClientConfig) (arbiterClient, error) {
+		active, err := identity.ActiveEnrollment(config.StateDir)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, errNotEnrolled
+		}
+		if err != nil {
+			return nil, errUnusableEnrollment
+		}
+		enrolled, err := identity.LoadNativeIdentity(config.StateDir, active, time.Now())
+		if err != nil {
+			return nil, errUnusableEnrollment
+		}
+		httpClient := arbiterhttp.NewPrivateHTTPClient(func(ctx context.Context) (net.Conn, error) {
+			return enrolled.Dial(ctx, config.URL)
+		})
+		arbiterhttp.ConfigureTimeouts(httpClient, config.ConnectTimeout, config.Timeout, config.DownloadIdleTimeout)
+		return arbiterhttp.NewClientWithHTTP(originOf(config.URL), withPrivateErrors(httpClient)), nil
+	},
+	artifact: func(ResolvedClientConfig, string) (*http.Client, error) {
+		return nil, errNativeArtifact
+	},
+}
+
+// originOf drops a path of the server URL. It only leads a proxy to the private
+// connection, and the server itself does not know it.
+func originOf(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, err
+		return rawURL // The connection reports it.
 	}
-	return arbiterhttp.NewClientWithHTTP(config.URL, httpClient), nil
+	return (&url.URL{Scheme: parsed.Scheme, Host: parsed.Host}).String()
 }
 
 func configuredHTTPClient(config ResolvedClientConfig, targetURL string, download bool) (*http.Client, error) {
@@ -101,7 +151,7 @@ func artifactHTTPClient(
 	if err != nil {
 		return nil, err
 	}
-	return configuredHTTPClient(config, artifactURL, true)
+	return options.clients.artifact(config, artifactURL)
 }
 
 func allowLocalSelfSignedTLS(rawURL string) bool {
@@ -121,6 +171,7 @@ type globalOptions struct {
 	ConfigDir  string
 	ConfigName string
 	Overrides  []string
+	clients    clientFactory
 }
 
 type outputFormat string
@@ -131,6 +182,18 @@ const (
 )
 
 func Main(
+	args []string,
+	stdout io.Writer,
+	stderr io.Writer,
+	lookupEnv EnvLookup,
+	homeDir HomeDirFunc,
+) int {
+	return mainWith(legacyClients, args, stdout, stderr, lookupEnv, homeDir)
+}
+
+// mainWith lets a test name its clients. No option or variable reaches it.
+func mainWith(
+	clients clientFactory,
 	args []string,
 	stdout io.Writer,
 	stderr io.Writer,
@@ -148,6 +211,7 @@ func Main(
 		printClientError(stderr, err, "usage")
 		return 2
 	}
+	options.clients = clients
 	if len(remaining) == 0 {
 		printUsageError(stderr, "expected a command", "arbiter")
 		return 2
@@ -471,7 +535,7 @@ func runInfo(
 		return 1
 	}
 	payload = withServerURL(payload, options, lookupEnv, homeDir)
-	printStagedDeploymentWarning(stderr, payload, options, lookupEnv, homeDir)
+	printStagedDeploymentWarning(stderr, payload, nil, options, lookupEnv, homeDir)
 	if format == outputYAML {
 		printYAML(stdout, payload)
 		return 0
@@ -505,12 +569,17 @@ func runPlugins(
 		)
 		return 2
 	}
-	payload, err := pluginsPayload(positionals, options, lookupEnv, homeDir)
+	client, err := newInitializedArbiterClient(options, lookupEnv, homeDir)
 	if err != nil {
 		printClientError(stderr, err, "tool")
 		return 1
 	}
-	printStagedDeploymentWarning(stderr, payload, options, lookupEnv, homeDir)
+	payload, err := pluginsPayload(positionals, client)
+	if err != nil {
+		printClientError(stderr, err, "tool")
+		return 1
+	}
+	printStagedDeploymentWarning(stderr, payload, client, options, lookupEnv, homeDir)
 	if format == outputYAML {
 		printYAML(stdout, payload)
 		return 0
@@ -692,6 +761,9 @@ func ResolveClientConfig(
 		return ResolvedClientConfig{}, err
 	}
 	resolved := defaultResolvedClientConfig()
+	if resolved.StateDir, err = clientStateDir(configOptions, homeDir); err != nil {
+		return ResolvedClientConfig{}, err
+	}
 	resolved.TLSCAFile = config.TLSCAFile
 	resolved.PluginTimeouts = config.PluginTimeouts
 	if config.Timeout > 0 {
@@ -728,6 +800,20 @@ func urlOverride(args []string) (string, bool) {
 }
 
 func clientConfigPath(options globalOptions, homeDir HomeDirFunc) (string, error) {
+	configDir, err := clientStateDir(options, homeDir)
+	if err != nil {
+		return "", err
+	}
+	configName := options.ConfigName
+	if configName == "" {
+		configName = DefaultClientConfigName
+	}
+	return filepath.Join(configDir, normalizeConfigName(configName)), nil
+}
+
+// clientStateDir is the directory of --config-dir. It alone decides which saved
+// identity the client uses. The name of the configuration file can lead elsewhere.
+func clientStateDir(options globalOptions, homeDir HomeDirFunc) (string, error) {
 	home, err := homeDir()
 	if err != nil {
 		return "", err
@@ -745,11 +831,7 @@ func clientConfigPath(options globalOptions, homeDir HomeDirFunc) (string, error
 	if info, err := os.Stat(configDir); err == nil && !info.IsDir() {
 		return "", fmt.Errorf("client config directory is not a directory: %s", configDir)
 	}
-	configName := options.ConfigName
-	if configName == "" {
-		configName = DefaultClientConfigName
-	}
-	return filepath.Join(configDir, normalizeConfigName(configName)), nil
+	return configDir, nil
 }
 
 func defaultGlobalOptions() globalOptions {
@@ -1582,7 +1664,7 @@ func newInitializedArbiterClient(
 	if len(operationID) > 0 && operationID[0] != "" {
 		resolved.Timeout = resolved.operationTimeout(operationID[0])
 	}
-	return newArbiterClientWithConfig(resolved)
+	return options.clients.api(resolved)
 }
 
 func nativeInfoPayload(
@@ -1653,16 +1735,7 @@ func nativePluginPayload(
 	return payload, nil
 }
 
-func pluginsPayload(
-	args []string,
-	options globalOptions,
-	lookupEnv EnvLookup,
-	homeDir HomeDirFunc,
-) (any, error) {
-	client, err := newInitializedArbiterClient(options, lookupEnv, homeDir)
-	if err != nil {
-		return nil, err
-	}
+func pluginsPayload(args []string, client arbiterClient) (any, error) {
 	ctx := context.Background()
 	switch {
 	case len(args) == 0:
@@ -1726,9 +1799,12 @@ func withServerURL(payload any, options globalOptions, lookupEnv EnvLookup, home
 	return payload
 }
 
+// printStagedDeploymentWarning asks with the client of the command, if the
+// payload itself does not say what the server is. Info asked already.
 func printStagedDeploymentWarning(
 	stderr io.Writer,
 	payload any,
+	client arbiterClient,
 	options globalOptions,
 	lookupEnv EnvLookup,
 	homeDir HomeDirFunc,
@@ -1739,9 +1815,7 @@ func printStagedDeploymentWarning(
 		}
 		return
 	}
-
-	client, err := newInitializedArbiterClient(options, lookupEnv, homeDir)
-	if err != nil {
+	if client == nil {
 		return
 	}
 	info, err := client.Info(context.Background())
@@ -2101,7 +2175,7 @@ func printExtendedHelp(w io.Writer) {
 	fmt.Fprintln(w, "  artifact         safely read, process, or explicitly save artifacts")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "setup:")
-	fmt.Fprintln(w, "  enrol        request pairing with an initialized Arbiter server")
+	fmt.Fprintln(w, "  enrol        enroll this client directory at an Arbiter server")
 	fmt.Fprintln(w, "  bootstrap client create the Arbiter client config")
 	fmt.Fprintln(w, "  config url   print the resolved URL and source")
 	fmt.Fprintln(w)

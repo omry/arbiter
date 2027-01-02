@@ -41,6 +41,8 @@ from arbiter_server.services import (
     ServiceRuntimeContext,
 )
 
+from server.tests.unit.conftest import enrolled_app
+
 ASGIMessage = dict[str, Any]
 ASGIApp = Callable[
     [
@@ -54,12 +56,14 @@ ASGIApp = Callable[
 
 @dataclass(frozen=True)
 class RepeatInput:
+    account: str = field(metadata={"description": "Account of the caller."})
     text: str = field(metadata={"description": "Text to repeat."})
     times: int = field(default=1, metadata={"description": "Repeat count."})
 
 
 @dataclass(frozen=True)
 class ConstructorValidatedInput:
+    account: str
     text: str
 
     def __post_init__(self) -> None:
@@ -68,6 +72,7 @@ class ConstructorValidatedInput:
 
 @dataclass(frozen=True)
 class ArtifactInput:
+    account: str = field(metadata={"description": "Account of the caller."})
     content: str = field(metadata={"description": "Artifact content."})
     filename: str = field(
         default="message.txt",
@@ -163,8 +168,9 @@ class ASGIResponse:
 
 
 class ASGIClient:
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, store: Any = None) -> None:
         self._app = app
+        self.store = store  # The one that a private test gave its server.
 
     def get(self, target: str) -> ASGIResponse:
         return asyncio.run(
@@ -185,6 +191,22 @@ class ASGIClient:
         )
 
 
+async def refused(app: ASGIApp, method: str, target: str, **options: Any) -> Any:
+    """A full pool ends a private connection without a reply or a body read."""
+    options.setdefault("on_receive", lambda: pytest.fail("read the body"))
+
+    async def silent(scope: Any, receive: Any, _send: Any) -> None:
+        async def send(message: Any) -> None:
+            pytest.fail(f"sent a reply: {message}")
+
+        await app(scope, receive, send)
+
+    with pytest.raises(OperationError) as busy:
+        await _asgi_request(silent, method, target, **options)
+    assert busy.value.code == "resource_exhausted"
+    return busy.value
+
+
 def test_blocking_plugin_keeps_health_responsive_on_the_same_event_loop(tmp_path):
     entered = threading.Event()
     release = threading.Event()
@@ -195,7 +217,7 @@ def test_blocking_plugin_keeps_health_responsive_on_the_same_event_loop(tmp_path
             assert release.wait(timeout=5)
             return super().invoke_operation(operation, arguments, context)
 
-    client = _client(tmp_path, plugin=BlockingPlugin())
+    client = enrolled_client(tmp_path, plugin=BlockingPlugin())
 
     async def exercise():
         operation = asyncio.create_task(
@@ -203,7 +225,7 @@ def test_blocking_plugin_keeps_health_responsive_on_the_same_event_loop(tmp_path
                 client._app,
                 "POST",
                 "/api/v1/operations/echo:repeat",
-                json_body={"args": {"text": "held"}},
+                json_body={"args": {"account": "primary", "text": "held"}},
             )
         )
         try:
@@ -237,7 +259,6 @@ async def _asgi_request(
     extra_headers: Sequence[tuple[bytes, bytes]] = (),
     on_receive: Callable[[], None] | None = None,
     on_send: Callable[[ASGIMessage], Awaitable[None]] | None = None,
-    disconnect: asyncio.Event | None = None,
     before_receive: Callable[[], Awaitable[None]] | None = None,
 ) -> ASGIResponse:
     parsed = urlparse(target)
@@ -259,7 +280,7 @@ async def _asgi_request(
         if on_receive is not None:
             on_receive()
         if received >= len(chunks):
-            await (disconnect or response_finished).wait()
+            await response_finished.wait()
             return {"type": "http.disconnect"}
         chunk = chunks[received]
         received += 1
@@ -324,6 +345,7 @@ def _client(
     max_blocking_workers: int | None = None,
     native_transport: Any = None,
     accounts: tuple[str, ...] = ("primary",),
+    enrolled: bool = False,
     **internal: Any,
 ) -> ASGIClient:
     cfg = AppConfig()
@@ -365,12 +387,32 @@ def _client(
     }
     cfg.arbiter.storage.plugin_data_dir = str(tmp_path)
     cfg.arbiter.storage.server_data_dir = str(tmp_path / "server")
+    if enrolled:  # Private tests give both. The product gives neither.
+        internal.setdefault("private_artifact_routes", True)
+        if "artifact_store" not in internal:
+            limits = cfg.arbiter.limits
+            internal["artifact_store"] = ArtifactStore(
+                root=tmp_path,
+                base_url="https://127.0.0.1:8075/api/v1/artifacts",
+                max_artifact_bytes=limits.max_artifact_bytes,
+                max_artifact_storage_bytes=limits.max_artifact_storage_bytes,
+                max_artifact_count=limits.max_artifact_count,
+            )
     server = build_server(
         OmegaConf.structured(cfg),
         service_plugins=[cast(ServicePlugin, plugin or FakePlugin())],
         **internal,
     )
-    return ASGIClient(cast(ASGIApp, server.app))
+    app: Any = server.app
+    if enrolled:
+        grants = [("echo", account) for account in accounts]
+        app = enrolled_app(app, tmp_path / "server" / "authority", grants)
+    return ASGIClient(cast(ASGIApp, app), internal.get("artifact_store"))
+
+
+def enrolled_client(tmp_path: Path, **options: Any) -> ASGIClient:
+    """The same server, called by one enrolled client with every account."""
+    return _client(tmp_path, enrolled=True, **options)
 
 
 def test_default_worker_capacity_rejects_ninth_operation_without_invoking_it(tmp_path):
@@ -389,7 +431,7 @@ def test_default_worker_capacity_rejects_ninth_operation_without_invoking_it(tmp
             assert release.wait(timeout=5)
             return super().invoke_operation(operation, arguments, context)
 
-    client = _client(tmp_path, plugin=BlockingPlugin())
+    client = enrolled_client(tmp_path, plugin=BlockingPlugin())
 
     async def exercise():
         operations = [
@@ -398,26 +440,17 @@ def test_default_worker_capacity_rejects_ninth_operation_without_invoking_it(tmp
                     client._app,
                     "POST",
                     "/api/v1/operations/echo:repeat",
-                    json_body={"args": {"text": "held"}},
+                    json_body={"args": {"account": "primary", "text": "held"}},
                 )
             )
             for _ in range(8)
         ]
         try:
             assert await asyncio.to_thread(all_entered.wait, 2)
-            busy = await _asgi_request(
-                client._app,
-                "POST",
-                "/api/v1/operations/echo:make_artifact",
-                json_body={"args": {"content": "must not execute"}},
+            busy = await refused(
+                client._app, "POST", "/api/v1/operations/echo:make_artifact"
             )
-            assert busy.status_code == 503
-            assert busy.json()["error"] == {
-                "code": "resource_exhausted",
-                "message": "Server operation capacity is full; try again later.",
-                "details": {"max_blocking_workers": 8},
-                "retry": {"transient": "yes", "replay": "safe"},
-            }
+            assert busy.details == {"max_blocking_workers": 8}
             assert entered == 8
             assert (
                 await _asgi_request(client._app, "GET", "/_health_")
@@ -446,7 +479,7 @@ def test_cancelled_request_keeps_capacity_until_its_underlying_work_finishes(tmp
                 assert release.wait(timeout=5)
             return super().invoke_operation(operation, arguments, context)
 
-    client = _client(tmp_path, plugin=BlockingPlugin(), max_blocking_workers=1)
+    client = enrolled_client(tmp_path, plugin=BlockingPlugin(), max_blocking_workers=1)
 
     async def exercise():
         operation = asyncio.create_task(
@@ -454,7 +487,7 @@ def test_cancelled_request_keeps_capacity_until_its_underlying_work_finishes(tmp
                 client._app,
                 "POST",
                 "/api/v1/operations/echo:repeat",
-                json_body={"args": {"text": "held"}},
+                json_body={"args": {"account": "primary", "text": "held"}},
             )
         )
         try:
@@ -462,14 +495,8 @@ def test_cancelled_request_keeps_capacity_until_its_underlying_work_finishes(tmp
             operation.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await operation
-            busy = await _asgi_request(
-                client._app,
-                "POST",
-                "/api/v1/operations/echo:repeat",
-                json_body={"args": {"text": "next"}},
-            )
-            assert busy.status_code == 503
-            assert busy.json()["error"]["details"]["max_blocking_workers"] == 1
+            busy = await refused(client._app, "POST", "/api/v1/operations/echo:repeat")
+            assert busy.details == {"max_blocking_workers": 1}
             assert calls == 1
         finally:
             release.set()
@@ -478,14 +505,13 @@ def test_cancelled_request_keeps_capacity_until_its_underlying_work_finishes(tmp
 
         async def retry_until_available():
             while True:
-                response = await _asgi_request(
-                    client._app,
-                    "POST",
-                    "/api/v1/operations/echo:repeat",
-                    json_body={"args": {"text": "next"}},
-                )
-                if response.status_code != 503:
-                    return response
+                with suppress(OperationError):
+                    return await _asgi_request(
+                        client._app,
+                        "POST",
+                        "/api/v1/operations/echo:repeat",
+                        json_body={"args": {"account": "primary", "text": "next"}},
+                    )
                 # Let the worker thread finish and return its capacity slot.
                 await asyncio.sleep(0.001)
 
@@ -514,15 +540,17 @@ def test_worker_failure_releases_capacity_and_preserves_the_error_envelope(tmp_p
                 )
             return super().invoke_operation(operation, arguments, context)
 
-    client = _client(tmp_path, plugin=FailOncePlugin(), max_blocking_workers=1)
+    client = enrolled_client(tmp_path, plugin=FailOncePlugin(), max_blocking_workers=1)
     failed = client.post(
-        "/api/v1/operations/echo:repeat", json={"args": {"text": "first"}}
+        "/api/v1/operations/echo:repeat",
+        json={"args": {"account": "primary", "text": "first"}},
     )
     assert failed.status_code == 503
     assert failed.json()["error"]["domain_code"] == "temporary_failure"
     assert failed.json()["error"]["retry"] == {"transient": "yes", "replay": "safe"}
     passed = client.post(
-        "/api/v1/operations/echo:repeat", json={"args": {"text": "next"}}
+        "/api/v1/operations/echo:repeat",
+        json={"args": {"account": "primary", "text": "next"}},
     )
     assert passed.status_code == 200
     assert calls == 2
@@ -539,7 +567,7 @@ def test_server_shutdown_does_not_block_the_loop_on_running_worker(tmp_path):
             assert release.wait(timeout=5)
             return super().invoke_operation(operation, arguments, context)
 
-    client = _client(tmp_path, plugin=BlockingPlugin())
+    client = enrolled_client(tmp_path, plugin=BlockingPlugin())
 
     async def exercise():
         operation = None
@@ -550,7 +578,7 @@ def test_server_shutdown_does_not_block_the_loop_on_running_worker(tmp_path):
                         client._app,
                         "POST",
                         "/api/v1/operations/echo:repeat",
-                        json_body={"args": {"text": "held"}},
+                        json_body={"args": {"account": "primary", "text": "held"}},
                     )
                 )
                 assert await asyncio.to_thread(entered.wait, 2)
@@ -600,7 +628,7 @@ def test_discovery_never_serializes_unknown_private_fields(
         if container == "mapping"
         else [value] if container == "list" else value
     )
-    client = _client(tmp_path, private_value=private_value)
+    client = enrolled_client(tmp_path, private_value=private_value)
 
     for path in (
         "/api/v1/plugins/echo/accounts",
@@ -623,7 +651,7 @@ def test_discovery_does_not_evaluate_private_resolvers(tmp_path):
 
     OmegaConf.register_new_resolver("dbb_private", resolve, replace=True)
     try:
-        client = _client(tmp_path, private_value="${dbb_private:}")
+        client = enrolled_client(tmp_path, private_value="${dbb_private:}")
         assert client.get("/api/v1/plugins/echo/accounts/primary").status_code == 200
         assert (
             client.get("/api/v1/plugins/echo/policies/primary_policy").status_code
@@ -643,7 +671,7 @@ def test_discovery_keeps_only_explicit_plugin_projections(tmp_path, monkeypatch)
             return {"repeat": "allow"}
 
     monkeypatch.setenv("DBB_TEST_ACCESS", "dbb-private-credential-value")
-    client = _client(
+    client = enrolled_client(
         tmp_path, private_value="${oc.env:DBB_TEST_ACCESS}", plugin=PublicPlugin()
     )
     account = client.get("/api/v1/plugins/echo/accounts/primary").json()
@@ -658,7 +686,7 @@ def test_discovery_rejects_raw_config_as_a_public_projection(tmp_path):
         def public_account_config(self, config: object) -> object:
             return config
 
-    response = _client(tmp_path, plugin=UnsafePlugin()).get(
+    response = enrolled_client(tmp_path, plugin=UnsafePlugin()).get(
         "/api/v1/plugins/echo/accounts/primary"
     )
     assert response.status_code == 500
@@ -700,7 +728,7 @@ def test_discovery_rejects_nested_raw_config_projections(
         if detail == "account"
         else "/api/v1/plugins/echo/policies/primary_policy"
     )
-    response = _client(tmp_path, plugin=UnsafePlugin()).get(path)
+    response = enrolled_client(tmp_path, plugin=UnsafePlugin()).get(path)
     assert response.status_code == 500
     assert response.json()["error"]["code"] == "internal_error"
     assert secret.encode() not in response.content
@@ -719,7 +747,7 @@ def test_discovery_rejects_nested_omegaconf_without_resolving_it(tmp_path):
 
     OmegaConf.register_new_resolver("dbb_nested", resolve, replace=True)
     try:
-        response = _client(tmp_path, plugin=UnsafePlugin()).get(
+        response = enrolled_client(tmp_path, plugin=UnsafePlugin()).get(
             "/api/v1/plugins/echo/accounts/primary"
         )
         assert response.status_code == 500
@@ -733,7 +761,7 @@ def test_discovery_rejects_nested_omegaconf_without_resolving_it(tmp_path):
 def test_native_http_protocol_exposes_health_info_and_progressive_discovery(
     tmp_path,
 ) -> None:
-    client = _client(tmp_path)
+    client = enrolled_client(tmp_path)
 
     assert client.get("/_health_").json() == {"status": "ok"}
 
@@ -809,7 +837,7 @@ def test_native_http_protocol_exposes_health_info_and_progressive_discovery(
     details = client.get("/api/v1/operations/echo:repeat").json()
     assert details["id"] == "echo:repeat"
     assert details["plugin"] == "echo"
-    assert details["input_schema"]["required"] == ["text"]
+    assert details["input_schema"]["required"] == ["account", "text"]
     assert details["artifact_policy"] == {
         "inline_max_bytes": 5120,
         "max_artifact_bytes": 50 * 1024 * 1024,
@@ -830,12 +858,16 @@ def test_operation_body_limit_rejects_oversize_before_json_parsing_or_plugin(
             calls.append(operation)
             return super().invoke_operation(operation, arguments, context)
 
-    client = _client(tmp_path, plugin=RecordingPlugin(), max_request_body_bytes=64)
+    client = enrolled_client(
+        tmp_path, plugin=RecordingPlugin(), max_request_body_bytes=64
+    )
     parse_calls = []
     original_loads = json.loads
 
     def record_loads(*args, **kwargs):
-        parse_calls.append(True)
+        # The server also reads its own state, which has no such text.
+        if "x" * 100 in str(args[0]):
+            parse_calls.append(True)
         return original_loads(*args, **kwargs)
 
     monkeypatch.setattr(json, "loads", record_loads)
@@ -870,10 +902,10 @@ def test_operation_body_limit_rejects_oversize_before_json_parsing_or_plugin(
 def test_operation_body_limit_counts_encoded_bytes_and_accepts_boundary(
     tmp_path, delta, expected_status
 ):
-    body = json.dumps({"args": {"text": "caf\u00e9"}}, ensure_ascii=False).encode(
-        "utf-8"
-    )
-    client = _client(tmp_path, max_request_body_bytes=len(body) + delta)
+    body = json.dumps(
+        {"args": {"account": "primary", "text": "caf\u00e9"}}, ensure_ascii=False
+    ).encode("utf-8")
+    client = enrolled_client(tmp_path, max_request_body_bytes=len(body) + delta)
     response = asyncio.run(
         _asgi_request(
             client._app,
@@ -888,7 +920,7 @@ def test_operation_body_limit_counts_encoded_bytes_and_accepts_boundary(
 
 
 def test_operation_body_limit_does_not_read_past_oversized_chunk(tmp_path):
-    client = _client(tmp_path, max_request_body_bytes=64)
+    client = enrolled_client(tmp_path, max_request_body_bytes=64)
     reads = []
     response = asyncio.run(
         _asgi_request(
@@ -907,7 +939,7 @@ def test_operation_body_limit_does_not_read_past_oversized_chunk(tmp_path):
 def test_operation_body_limit_rejects_oversized_length_without_reading(
     tmp_path, declared_length
 ):
-    client = _client(tmp_path, max_request_body_bytes=64)
+    client = enrolled_client(tmp_path, max_request_body_bytes=64)
     reads = []
     response = asyncio.run(
         _asgi_request(
@@ -925,7 +957,7 @@ def test_operation_body_limit_rejects_oversized_length_without_reading(
 
 @pytest.mark.parametrize("declared_length", ["-1", "abc", "1.5", "\u0661", ""])
 def test_operation_body_limit_rejects_invalid_content_length(tmp_path, declared_length):
-    client = _client(tmp_path, max_request_body_bytes=64)
+    client = enrolled_client(tmp_path, max_request_body_bytes=64)
     response = asyncio.run(
         _asgi_request(
             client._app,
@@ -939,9 +971,10 @@ def test_operation_body_limit_rejects_invalid_content_length(tmp_path, declared_
 
 
 def test_operation_body_limit_default_is_one_mib(tmp_path):
-    client = _client(tmp_path)
+    client = enrolled_client(tmp_path)
     response = client.post(
-        "/api/v1/operations/echo:repeat", json={"args": {"text": "x" * (1024 * 1024)}}
+        "/api/v1/operations/echo:repeat",
+        json={"args": {"account": "primary", "text": "x" * (1024 * 1024)}},
     )
     assert response.status_code == 413
     assert response.json()["error"]["details"]["max_request_body_bytes"] == 1024 * 1024
@@ -960,11 +993,11 @@ def test_server_rejects_unbounded_request_body_configuration(limit):
 def test_native_http_protocol_invokes_operations_and_returns_error_envelopes(
     tmp_path,
 ) -> None:
-    client = _client(tmp_path)
+    client = enrolled_client(tmp_path)
 
     response = client.post(
         "/api/v1/operations/echo:repeat",
-        json={"args": {"text": "ha", "times": 3}},
+        json={"args": {"account": "primary", "text": "ha", "times": 3}},
     )
     assert response.status_code == 200
     assert response.json() == {
@@ -973,7 +1006,13 @@ def test_native_http_protocol_invokes_operations_and_returns_error_envelopes(
         "warnings": [],
     }
 
-    error = client.post("/api/v1/operations/echo:repeat", json={"args": {}})
+    # Without an account, nothing tells whether the operation exists.
+    unnamed = client.post("/api/v1/operations/echo:repeat", json={"args": {}})
+    assert unnamed.status_code == 404
+
+    error = client.post(
+        "/api/v1/operations/echo:repeat", json={"args": {"account": "primary"}}
+    )
     assert error.status_code == 422
     assert error.json()["error"]["code"] == "validation_error"
 
@@ -1014,8 +1053,9 @@ def test_native_http_preserves_plugin_classification(
         raise error
 
     monkeypatch.setattr(FakePlugin, "invoke_operation", fail)
-    response = _client(tmp_path).post(
-        "/api/v1/operations/echo:repeat", json={"args": {"text": "hello"}}
+    response = enrolled_client(tmp_path).post(
+        "/api/v1/operations/echo:repeat",
+        json={"args": {"account": "primary", "text": "hello"}},
     )
     assert response.status_code == status
     assert response.json() == error.to_dict()
@@ -1036,8 +1076,9 @@ def test_native_http_sanitizes_dataclass_constructor_validation(
         )
 
     monkeypatch.setattr(FakePlugin, "describe_operations", describe_operations)
-    response = _client(tmp_path).post(
-        "/api/v1/operations/echo:repeat", json={"args": {"text": secret}}
+    response = enrolled_client(tmp_path).post(
+        "/api/v1/operations/echo:repeat",
+        json={"args": {"account": "primary", "text": secret}},
     )
     assert response.status_code == 422
     assert response.json()["error"]["message"] == "Invalid operation arguments."
@@ -1051,20 +1092,26 @@ def test_native_http_sanitizes_dataclass_constructor_validation(
         max_operation_preview_limit=8,
     )
     with pytest.raises(OperationValidationError, match=secret):
-        catalog.invoke_operation("echo:repeat", {"text": secret})
+        catalog.invoke_operation("echo:repeat", {"account": "primary", "text": secret})
 
 
 @pytest.mark.parametrize(
     "arguments,fields",
     [
-        ({"text": "hello", "extra": "private-value-7c9e"}, ["extra"]),
-        ({"text": "hello", "times": "private-value-7c9e"}, ["times"]),
+        (
+            {"account": "primary", "text": "hello", "extra": "private-value-7c9e"},
+            ["extra"],
+        ),
+        (
+            {"account": "primary", "text": "hello", "times": "private-value-7c9e"},
+            ["times"],
+        ),
     ],
 )
 def test_native_http_validation_identifies_fields_without_values(
     tmp_path, arguments, fields
 ):
-    response = _client(tmp_path).post(
+    response = enrolled_client(tmp_path).post(
         "/api/v1/operations/echo:repeat", json={"args": arguments}
     )
     assert response.status_code == 422
@@ -1088,8 +1135,9 @@ def test_native_http_renders_typed_error_surrogates_and_unicode(tmp_path, monkey
         raise error
 
     monkeypatch.setattr(FakePlugin, "invoke_operation", fail)
-    response = _client(tmp_path).post(
-        "/api/v1/operations/echo:repeat", json={"args": {"text": "hello"}}
+    response = enrolled_client(tmp_path).post(
+        "/api/v1/operations/echo:repeat",
+        json={"args": {"account": "primary", "text": "hello"}},
     )
 
     assert response.status_code == 500
@@ -1114,8 +1162,9 @@ def test_unexpected_plugin_errors_do_not_escape_to_response_or_logs(
     monkeypatch.setattr(FakePlugin, "invoke_operation", fail)
     caplog.set_level(logging.ERROR, logger="arbiter_server.services")
 
-    response = _client(tmp_path).post(
-        "/api/v1/operations/echo:repeat", json={"args": {"text": "hello"}}
+    response = enrolled_client(tmp_path).post(
+        "/api/v1/operations/echo:repeat",
+        json={"args": {"account": "primary", "text": "hello"}},
     )
 
     assert response.status_code == 500
@@ -1147,11 +1196,12 @@ def test_unexpected_plugin_errors_do_not_escape_to_response_or_logs(
 def test_core_artifact_limit_is_enforced_and_published(
     tmp_path, limit, content, status
 ):
-    client = _client(tmp_path, max_artifact_bytes=limit)
+    client = enrolled_client(tmp_path, max_artifact_bytes=limit)
     details = client.get("/api/v1/operations/echo:make_artifact").json()
     assert details["artifact_policy"]["max_artifact_bytes"] == limit
     response = client.post(
-        "/api/v1/operations/echo:make_artifact", json={"args": {"content": content}}
+        "/api/v1/operations/echo:make_artifact",
+        json={"args": {"account": "primary", "content": content}},
     )
     assert response.status_code == status
     if status == 403:
@@ -1182,14 +1232,15 @@ def test_request_body_limit_does_not_limit_artifact_download_bytes(tmp_path):
             )
             return {"artifact": artifact.to_dict()}
 
-    client = _client(
+    client = enrolled_client(
         tmp_path,
         plugin=ProducingPlugin(),
         max_request_body_bytes=64,
         max_artifact_bytes=1024,
     )
     response = client.post(
-        "/api/v1/operations/echo:make_artifact", json={"args": {"content": "seed"}}
+        "/api/v1/operations/echo:make_artifact",
+        json={"args": {"account": "primary", "content": "seed"}},
     )
     assert response.status_code == 200
     content_url = response.json()["artifacts"][0]["content_url"]
@@ -1198,9 +1249,10 @@ def test_request_body_limit_does_not_limit_artifact_download_bytes(tmp_path):
 
 @pytest.mark.parametrize("content", ["x" * 2048, "x"])
 def test_artifact_that_exceeds_empty_store_capacity_is_nontransient(tmp_path, content):
-    client = _client(tmp_path, max_artifact_storage_bytes=256)
+    client = enrolled_client(tmp_path, max_artifact_storage_bytes=256)
     response = client.post(
-        "/api/v1/operations/echo:make_artifact", json={"args": {"content": content}}
+        "/api/v1/operations/echo:make_artifact",
+        json={"args": {"account": "primary", "content": content}},
     )
     assert response.status_code == 403
     assert response.json() == {
@@ -1215,18 +1267,20 @@ def test_artifact_that_exceeds_empty_store_capacity_is_nontransient(tmp_path, co
 
 
 def test_artifact_count_is_published_and_full_store_remains_downloadable(tmp_path):
-    client = _client(tmp_path, max_artifact_count=1)
+    client = enrolled_client(tmp_path, max_artifact_count=1)
     details = client.get("/api/v1/operations/echo:make_artifact").json()
     assert details["artifact_policy"]["max_artifact_count"] == 1
     first = client.post(
-        "/api/v1/operations/echo:make_artifact", json={"args": {"content": "first"}}
+        "/api/v1/operations/echo:make_artifact",
+        json={"args": {"account": "primary", "content": "first"}},
     )
     assert first.status_code == 200
     content_url = first.json()["artifacts"][0]["content_url"]
     assert client.get(content_url).content == b"first"
     # Downloading consumes the token, but retained files still occupy a slot.
     second = client.post(
-        "/api/v1/operations/echo:make_artifact", json={"args": {"content": "second"}}
+        "/api/v1/operations/echo:make_artifact",
+        json={"args": {"account": "primary", "content": "second"}},
     )
     assert second.status_code == 503
     assert second.json() == {
@@ -1255,17 +1309,17 @@ def test_server_rejects_unbounded_artifact_count(limit):
 
 def test_total_artifact_quota_is_published_and_returns_retryable_error(tmp_path):
     cap = 13000
-    client = _client(tmp_path, max_artifact_storage_bytes=cap)
+    client = enrolled_client(tmp_path, max_artifact_storage_bytes=cap)
     details = client.get("/api/v1/operations/echo:make_artifact").json()
     assert details["artifact_policy"]["max_artifact_storage_bytes"] == cap
     first = client.post(
         "/api/v1/operations/echo:make_artifact",
-        json={"args": {"content": "x" * 10000}},
+        json={"args": {"account": "primary", "content": "x" * 10000}},
     )
     assert first.status_code == 200
     second = client.post(
         "/api/v1/operations/echo:make_artifact",
-        json={"args": {"content": "y" * 10000}},
+        json={"args": {"account": "primary", "content": "y" * 10000}},
     )
     assert second.status_code == 503
     assert second.json() == {
@@ -1305,11 +1359,11 @@ def test_server_rejects_unbounded_artifact_configuration(limit):
 def test_artifact_url_returns_the_file(
     tmp_path,
 ) -> None:
-    client = _client(tmp_path)
+    client = enrolled_client(tmp_path)
 
     operation = client.post(
         "/api/v1/operations/echo:make_artifact",
-        json={"args": {"content": "hello artifact"}},
+        json={"args": {"account": "primary", "content": "hello artifact"}},
     ).json()
     artifact_url = operation["result"]["artifact"]["url"]
     parsed = urlparse(artifact_url)
@@ -1359,9 +1413,10 @@ def test_generic_delivery_keeps_small_artifacts_out_of_operation_results(
                 source={"operation": "echo:make_artifact"},
             )
 
-    client = _client(tmp_path, plugin=DeliveringPlugin())
+    client = enrolled_client(tmp_path, plugin=DeliveringPlugin())
     response = client.post(
-        "/api/v1/operations/echo:make_artifact", json={"args": {"content": "seed"}}
+        "/api/v1/operations/echo:make_artifact",
+        json={"args": {"account": "primary", "content": "seed"}},
     )
     assert response.status_code == 200
     operation = response.json()
@@ -1384,10 +1439,10 @@ def test_generic_delivery_keeps_small_artifacts_out_of_operation_results(
 def test_native_http_protocol_keeps_legacy_artifact_access_at_lowered_quota(
     tmp_path, cap_delta
 ) -> None:
-    client = _client(tmp_path)
+    client = enrolled_client(tmp_path)
     operation = client.post(
         "/api/v1/operations/echo:make_artifact",
-        json={"args": {"content": "legacy artifact"}},
+        json={"args": {"account": "primary", "content": "legacy artifact"}},
     ).json()
     artifact_url = operation["result"]["artifact"]["url"]
     parsed = urlparse(artifact_url)
@@ -1401,7 +1456,7 @@ def test_native_http_protocol_keeps_legacy_artifact_access_at_lowered_quota(
         path.stat().st_size for path in tmp_path.glob("*/artifacts/*/*")
     )
     cap = retained_before + cap_delta
-    capped = _client(tmp_path, max_artifact_storage_bytes=cap)
+    capped = enrolled_client(tmp_path, max_artifact_storage_bytes=cap)
 
     for _ in range(3):
         head = capped.head(f"{parsed.path}?{parsed.query}")
@@ -1413,7 +1468,7 @@ def test_native_http_protocol_keeps_legacy_artifact_access_at_lowered_quota(
 
     rejected = capped.post(
         "/api/v1/operations/echo:make_artifact",
-        json={"args": {"content": "new artifact"}},
+        json={"args": {"account": "primary", "content": "new artifact"}},
     )
     # The cap is below a new artifact's reserved metadata allocation.
     assert rejected.status_code == 403
@@ -1431,12 +1486,18 @@ def test_native_http_protocol_keeps_legacy_artifact_access_at_lowered_quota(
 def test_native_http_protocol_escapes_artifact_content_disposition_filename(
     tmp_path,
 ) -> None:
-    client = _client(tmp_path)
+    client = enrolled_client(tmp_path)
     filename = 'weird "name"\\ \r\nsnowman ☃.txt'
 
     operation = client.post(
         "/api/v1/operations/echo:make_artifact",
-        json={"args": {"content": "hello artifact", "filename": filename}},
+        json={
+            "args": {
+                "account": "primary",
+                "content": "hello artifact",
+                "filename": filename,
+            }
+        },
     ).json()
     content = client.get(operation["artifacts"][0]["content_url"])
 
@@ -2078,7 +2139,7 @@ def test_private_head_reply_has_no_body():
 
 
 def test_production_serves_no_private_requests(tmp_path):
-    protocol = cast(Any, _client(tmp_path)._app).state.native_websocket_protocol
+    protocol = cast(Any, enrolled_client(tmp_path)._app).state.native_websocket_protocol
 
     async def exercise():
         state = SimpleNamespace(connections=set(), tasks=set())
@@ -2101,15 +2162,26 @@ class ForgingPlugin(FakePlugin):
         return self.result
 
 
+def stored(root):
+    """Every file of the plugins. The enrollment of the caller is elsewhere."""
+    return {
+        path: path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+        and path.relative_to(root).parts[0] not in {"server", "operator.json"}
+    }
+
+
 @pytest.fixture
 def closed(tmp_path, monkeypatch):
     """A server with closed files, over the storage of one that served them."""
-    old = _client(tmp_path)
+    old = enrolled_client(tmp_path)
     made = old.post(
-        "/api/v1/operations/echo:make_artifact", json={"args": {"content": "secret"}}
+        "/api/v1/operations/echo:make_artifact",
+        json={"args": {"account": "primary", "content": "secret"}},
     ).json()["result"]["artifact"]
     assert old.get(made["url"]).status_code == 200
-    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    before = stored(tmp_path)
 
     def forbidden(*_args, **_kwargs):
         raise AssertionError("a closed server used the artifact store")
@@ -2117,15 +2189,14 @@ def closed(tmp_path, monkeypatch):
     for name in ("__init__", "_storage_lock", "create", "inspect", "open_once"):
         monkeypatch.setattr(ArtifactStore, name, forbidden)
     yield (
-        lambda plugin=None: _client(
+        lambda plugin=None: enrolled_client(
             tmp_path,
             plugin=plugin,
             artifact_store=ClosedArtifactStore(max_artifact_bytes=9),
         ),
         made,
     )
-    after = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
-    assert after == before
+    assert stored(tmp_path) == before
 
 
 def test_closed_files_have_no_route_and_no_way_to_be_made(closed):
@@ -2137,7 +2208,8 @@ def test_closed_files_have_no_route_and_no_way_to_be_made(closed):
             assert client.get(target).status_code == 404
             assert client.head(target).status_code == 404
     reply = client.post(
-        "/api/v1/operations/echo:make_artifact", json={"args": {"content": "new"}}
+        "/api/v1/operations/echo:make_artifact",
+        json={"args": {"account": "primary", "content": "new"}},
     )
     assert reply.status_code == 403
     assert reply.json()["error"] == {
@@ -2153,7 +2225,8 @@ def test_closed_files_have_no_route_and_no_way_to_be_made(closed):
     assert policy["available"] is False and policy["max_artifact_bytes"] == 9
     # Everything else works as before.
     repeated = client.post(
-        "/api/v1/operations/echo:repeat", json={"args": {"text": "a", "times": 2}}
+        "/api/v1/operations/echo:repeat",
+        json={"args": {"account": "primary", "text": "a", "times": 2}},
     )
     assert repeated.json() == {
         "result": {"text": "aa"},
@@ -2183,7 +2256,8 @@ def test_closed_server_finds_a_file_reference_at_any_place(closed, place):
     path = made["url"][made["url"].index("/api/") :]
     plugin.result = place({**made, "url": path})
     reply = build(plugin).post(
-        "/api/v1/operations/echo:repeat", json={"args": {"text": "a"}}
+        "/api/v1/operations/echo:repeat",
+        json={"args": {"account": "primary", "text": "a"}},
     )
     assert reply.status_code == 403
     error = reply.json()["error"]
@@ -2206,7 +2280,8 @@ def test_closed_server_refuses_a_descriptor_that_a_plugin_returns(
         "second": {"artifact": {"id": "x"}, "artifacts": ["x", descriptor]},
     }[place]
     reply = build(plugin).post(
-        "/api/v1/operations/echo:repeat", json={"args": {"text": "a"}}
+        "/api/v1/operations/echo:repeat",
+        json={"args": {"account": "primary", "text": "a"}},
     )
     assert reply.status_code == 403
     error = reply.json()["error"]
@@ -2233,14 +2308,16 @@ def test_closed_server_returns_ordinary_results_with_these_names(closed, result)
     plugin = ForgingPlugin()
     plugin.result = result
     reply = build(plugin).post(
-        "/api/v1/operations/echo:repeat", json={"args": {"text": "a"}}
+        "/api/v1/operations/echo:repeat",
+        json={"args": {"account": "primary", "text": "a"}},
     )
     assert reply.json() == {"result": result, "artifacts": [], "warnings": []}
 
 
-def test_ordinary_server_says_nothing_new_about_files(tmp_path):
+@pytest.mark.parametrize("client", [_client, enrolled_client])
+def test_ordinary_server_says_nothing_new_about_files(tmp_path, client):
     policy = (
-        _client(tmp_path)
+        client(tmp_path)
         .get("/api/v1/operations/echo:make_artifact")
         .json()["artifact_policy"]
     )
