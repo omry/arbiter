@@ -1,8 +1,9 @@
 # Authentication and mutual enrollment: high-level design
 
-Draft self-hosted amendment, 2026-12-25. B3 follows the revised
+Draft self-hosted amendment, 2026-12-25, and the amendment of client access of
+2027-01-02 (R04, R07, R13, R14, R26). B3 follows the revised
 [requirements](requirements.md), SHA-256
-`fbbf33e9ad75a0ed449a2b4e60581b9ac083b5dd5cb0182c604ad6cf8cac1d81`.
+`847e37367badbb7eed3075c1f6e955f5c5f184c026d06b0671cdd4556256e593`.
 Earlier reviews do not cover this change.
 
 This document selects components, responsibilities, state transitions and failure
@@ -10,9 +11,9 @@ boundaries. It is not a wire specification, sliced implementation plan, implemen
 security fix or release approval. Mythos must review these exact bytes before
 a durable design stamp (D108). Review verdicts live in separate evidence, not in this
 document's mutable status text. The earlier synthesis and H1–H5 contracts are
-context; choices retained below become this HLD's design decisions. The new
-public command contract below is a proposal until affected review and explicit
-owner acceptance. Earlier approval does not approve previously unspecified
+context; choices retained below become this HLD's design decisions. The
+public commands of milestones 4 to 11 below are a proposal until affected review
+and explicit owner acceptance. The owner accepted those of milestone 3. Earlier approval does not approve previously unspecified
 interfaces. Product implementation is not authorized by this revision.
 
 ## Current source and remaining scope
@@ -31,7 +32,7 @@ document where they conflict.
 
 | Existing primitive | Remaining architectural responsibility |
 | --- | --- |
-| `authority.py`, enrollment transactions and OS local control | Extend the same authority with live grants, denial and lifecycle state. Do not add another policy engine or an independently authoritative cache. |
+| `authority.py`, enrollment transactions and OS local control | Extend the same authority with live grants, denial and lifecycle state. A grant names the policy. Do not add another policy engine or an independently authoritative cache. |
 | `generations.py` | Reuse its private selector, instance lock and crash reconciliation. It currently publishes the initial authority DB; complete configuration/secret generations and restore/undo are still work. |
 | `recovery.py` | Preserve the existing external signer/decryptor file and public-origin registration. Their existence does not implement recovery commands, backup or restore. |
 | Pairing carrier, fixed `ControlTLS`, native limits and actual-worker pools | Reuse bounded ownership and exporter-capable controls. Ordinary streaming TLS/HTTP and live denial are not implemented yet. |
@@ -59,40 +60,141 @@ message fields, database migrations and platform publication adapters belong to
 the implementation plan. The public contract must be accepted before that detail
 is called ready.
 
-Client commands name a saved record with `key=value`, as `enrol` already does:
-`enrollment=SELECTOR` and `identity=SELECTOR`. Files and server administration
-use `--flag VALUE`.
+The owner directed the access commands below on 2027-01-02. They replace an earlier
+proposal with `enrollment=SELECTOR`, `--enrollment-id` and a mandatory
+`--state-dir`, which the owner had not accepted and then rejected. The owner accepted
+the new commands on the same day, and with them unique names, the immediate effect
+of another policy and limits that count for each grant.
 
-### Selection and authenticated operations — milestone 3
-
-Keep existing `info`, `plugins`, `op` and artifact request/response shapes.
-Add `arbiter.enrollment: SELECTOR` to client configuration and the explicit
-`enrollment=SELECTOR` override. The override wins over configuration; there is no
-environment-derived, first-record or URL-derived identity selection. Empty or
-malformed selection fails before dialing with enrollment/configuration guidance.
-An override applies to that invocation; it does not rewrite the saved selection.
+### Clients, grants and daily use — milestone 3
 
 ```text
-arbiter info enrollment=SELECTOR
-arbiter op OPERATION existing-arguments enrollment=SELECTOR
-arbiter-server enrollment list --state-dir STATE --enrolled
-arbiter-server enrollment grant add --state-dir STATE --enrollment-id ID --grant PLUGIN/ACCOUNT
-arbiter-server enrollment grant remove --state-dir STATE --enrollment-id ID --grant PLUGIN/ACCOUNT
-arbiter-server enrollment deny --state-dir STATE --enrollment-id ID
+arbiter-server setup --recovery-file FILE
+
+arbiter-server clients open
+arbiter enroll --name NAME
+arbiter-server clients approve NAME
+arbiter-server clients reject NAME
+
+arbiter-server clients list
+arbiter-server clients grant NAME PLUGIN/ACCOUNT --policy POLICY
+arbiter-server clients revoke NAME PLUGIN/ACCOUNT
+arbiter-server clients block NAME
 ```
 
-`SELECTOR` is the existing canonical client enrollment selector; `ID` is the
-server's durable enrollment UUID. They are not interchangeable. Existing
-`enrollment list` continues to list pending requests; `--enrolled` explicitly
-selects enrolled records. Each such row shows both identifiers, the agent ID,
-the denied state, the cutoff, the last contact, the access-certificate end date
-and the grants, but no key material. Grant add/remove operates on one exact
-account and is set-like on retry. Every add, also a repeated one, requires that the account is
-configured now. Remove also accepts a grant whose account is not configured now, so that a later
-account with the same name does not get it. Denial is idempotent and affects every account
-and connection for that enrollment. These commands use the existing local
-OS-authenticated control boundary, not a new public administrator API. They never
-repair credentials, erase denials or create an operation allowlist.
+**Terms.** A client is one installation of `arbiter` with its own key. Enrollment is
+the one-time process in which client and server learn to know each other. A grant is
+a client, an account and a policy. These are the only terms that the owner needs.
+Enrollment IDs, agent IDs and request selectors stay internal. `--json` output can
+contain them, but no key material.
+
+**Identity of the client.** One client configuration directory has one active
+enrollment. `arbiter enroll` takes the server URL from the client configuration and
+makes the new enrollment the active one only after its durable promotion. Every
+later command uses it. No command line option, configuration key or environment
+variable selects an enrollment, so nothing about identity stands between the
+operands of a plugin. A second identity on the same computer has its own directory,
+chosen with the existing `--config-dir` before the command. Without an active
+enrollment a command fails before it opens a connection, and says to run
+`arbiter enroll`. If an earlier enrollment was interrupted and the server has committed
+it, `arbiter enroll` first completes that one, with its saved server trust and without
+a new approval, and says so. If its name and server are the requested ones, this was
+all. Otherwise the new enrollment starts after it. The client drops the earlier one only
+if its verified server answers that it does not have this enrollment or has blocked it.
+After any other answer, or none, the client keeps the saved record, names the server
+and asks whether to go on with the new enrollment. Without a terminal it stops. The
+active enrollment changes only
+after the durable promotion of another one. Earlier records stay saved and unused.
+
+**Names.** The client proposes its name, so a name is no proof. The secret ties the
+decision of the owner to one exact request, and the client proves that it has the keys
+of that request. A name has ASCII letters, digits, `.`, `_` and `-`, and starts
+with a letter or a digit. It is unique, without regard to case, among the enrolled
+clients that are not blocked.
+
+The client shows a short request ID beside its secret, the start of its public
+selector. `approve` and `reject` always show the ID of the request that they are about
+to decide. If several pending requests have the name, they list the IDs and ask for
+one in a prompt. The server refuses a new request whose short ID equals the one of an
+open request, so an ID names one request. They never accept an ID in the place of NAME
+and never guess. `reject` works for every request that is not complete, also after its
+approval. If the enrollment was completed first, it says so and changes nothing.
+
+Every command first finds the one durable record behind a name, and then asks and acts
+on that record only. If the name belongs to another record by then, the command
+changes nothing and says so. After a lost reply, `clients list` shows the result.
+
+**Replacement.** If a request has the name of an enrolled client, `approve` shows that
+client with each account and policy that would move, and asks whether the request
+replaces it. Anything but an explicit yes changes nothing and leaves the request
+pending. The client can enroll again under another name. A yes is stored with this exact
+request, this exact enrolled client and the grants that were shown. It moves nothing
+yet. The activation commit then moves these grants and blocks the old client, in the
+same transaction and through the live denial path. It does this only if the same client
+still has the name, is not blocked and has exactly these grants. Otherwise the commit
+fails and changes nothing, and the owner decides again.
+A request that is rejected, expires or is lost leaves the old client as it was.
+
+**Grants.** A fresh approval gives no access, and `grant` works only for an enrolled
+client. `grant` first checks the account and the policy in the configuration that the
+server read at its start. The check contacts no upstream service. It holds neither the
+writer nor the place of a running local command, so it never holds up `block` or
+`revoke`. The commit checks the client again. A failed check changes
+nothing. The same command with another policy replaces the policy and ends the
+requests that use the old one. This change has the same precedence as a removal.
+`revoke` also works for an account that is not
+configured any more. Every change is set-like on retry.
+
+The server uses an account while an enrolled client has a usable grant for it. After
+the last one, no new call starts, and the server drops the account when its running
+calls have ended. At every start the server checks each grant in the same way. A grant
+with a missing or wrong account or policy is not usable, the other grants work, and
+`clients list` shows the reason. No call runs without the policy of its grant. An
+edited account or policy applies at the next start, as configuration does today.
+
+`config activate` and `config deactivate` go away, and so does the `policy` field of
+an account. WhatsApp accounts are now connected, given another token and disconnected
+with options of `config activate`. Each of these tasks gets its own command, which the
+owner accepts before it is built. The cutover waits for them.
+
+**Policies.** The server gives the policy of the grant to the plugin with each call,
+together with the proved caller. A plugin never looks up a policy for an account. An
+operation that uses a second plugin, such as an SMTP reply that reads IMAP mail, uses
+one grant for each, and each plugin applies the policy of its own grant. The request
+depends on both, so the loss or change of either one ends it. A limit that a policy
+counts, such as messages per minute, counts for each grant. Saved state that protects
+a retry, such as the SMTP idempotency record, belongs to the client and the account, and
+a policy change does not reset it.
+
+A Sent copy that the owner configures for an SMTP account is part of that account. The
+server opens the mailbox of that copy only to append the submitted message to the
+configured folder. `grant` checks it. It gives nobody a grant for the IMAP account, and
+discovery does not show it. The result of a send says only whether the copy was saved
+and, if not, a general reason. The mailbox and the folder are for the owner only.
+
+**List.** `clients list` shows pending requests, approved requests that are not
+complete, enrolled clients and blocked clients. For each client it shows the name, the
+last contact, the end of its access and each grant with its policy and, if it is not
+usable, the reason. A client that was enrolled before this change has no name and no
+policy. The upgrade blocks it, so it enrolls again like any other blocked client.
+
+**Blocking.** `block` shows the client and its grants and asks for confirmation,
+because nothing reverses it. Anything but an explicit yes changes nothing, and without
+a terminal there is no yes. It ends
+every connection of the client and removes its grants in the same transaction.
+
+**Administration.** The commands use the existing local OS-authenticated control
+boundary, not a new public administrator API. They find the state of the server from
+its configuration. `--state-dir` stays only for an owner who has moved it.
+
+**Until the cutover** the existing API has no client, so it keeps the policy of the
+account and `config activate`. A grant is then checked and stored, but it never makes
+an account reachable through that API. At the cutover that API closes first. From then
+on an activation entry loads nothing, and a `policy` field of an account has no effect
+on a call. The server keeps reading both for one purpose: for each account that was
+active and has no grant, `clients list` and the start of the server show the command
+that grants it, with its former policy as the suggestion. The server never creates a
+client or a grant by itself.
 
 The ordinary carrier is `/api/v1/native/api`, with TLS 1.3,
 `arbiter-native-v1` ALPN and one HTTP/1.1 request per connection. Existing inner
@@ -103,7 +205,7 @@ health and bounded enrollment bootstrap remain anonymous. Artifact-producing
 operations fail through the closed adapter until milestone 7 supplies the real
 encrypted dependency; there is no plaintext/ownerless substitute.
 
-Changing `url` changes location, never selected identity or remembered trust.
+Changing `url` changes location, never the active identity or remembered trust.
 Verify the selected durable server before sending credentials or capabilities.
 Grant removal stops affected admission and further delivery across connections;
 already delivered bytes and committed upstream effects cannot be undone. Retain
@@ -126,12 +228,12 @@ private keys remain in protected client state and the operator file stays on the
 operator's machine:
 
 ```text
-arbiter enrol repair enrollment=SELECTOR
-arbiter enrol recover-request enrollment=SELECTOR --output REQUEST
+arbiter enroll repair
+arbiter enroll recover-request --output REQUEST
 arbiter-server recovery authorize --recovery-file OPERATOR --request REQUEST --output AUTHORIZATION
-arbiter enrol recover enrollment=SELECTOR --authorization AUTHORIZATION
-arbiter identity replace-request identity=SELECTOR --output PORTABLE_REQUEST
-arbiter enrol recover-request enrollment=SELECTOR --portable-request PORTABLE_REQUEST --output REQUEST
+arbiter enroll recover --authorization AUTHORIZATION
+arbiter identity replace-request --output PORTABLE_REQUEST
+arbiter enroll recover-request --portable-request PORTABLE_REQUEST --output REQUEST
 ```
 
 `repair` uses the existing owner-approved pairing journey for the existing
@@ -157,10 +259,10 @@ cut is ready.
 Server replacement also prepares before applying:
 
 ```text
-arbiter-server authority replace-request --state-dir STATE --reason planned --output REQUEST
-arbiter-server authority replace-request --state-dir STATE --reason compromised --output REQUEST
+arbiter-server authority replace-request --reason planned --output REQUEST
+arbiter-server authority replace-request --reason compromised --output REQUEST
 arbiter-server recovery authorize --recovery-file OPERATOR --request REQUEST --output AUTHORIZATION
-arbiter-server authority replace --state-dir STATE --request REQUEST [--authorization AUTHORIZATION]
+arbiter-server authority replace --request REQUEST [--authorization AUTHORIZATION]
 ```
 
 Planned replacement requires old endorsement and new-key possession.
@@ -186,7 +288,7 @@ arbiter artifact with-temp URL --allow-plaintext-temp -- ARGV...
 arbiter artifact save-decrypted URL PATH
 ```
 
-Each command uses the configured enrollment or its explicit override.
+Each command uses the active enrollment.
 `with-stdin` requires an explicit `--stream true` or `--stream false`; omission,
 an invalid value or combining stream/path options fails before consuming GET.
 No default is selected. With `true`, the client decrypts incoming data directly
@@ -213,13 +315,13 @@ partial delivery is explicit at invocation time, not an agent-chosen default.
 ### Backup, restore, undo and migration — milestones 9–11
 
 ```text
-arbiter-server backup export --state-dir STATE --output BUNDLE
-arbiter-server backup restore --state-dir STATE --recovery-file OPERATOR --input BUNDLE
-arbiter-server backup undo --state-dir STATE
-arbiter-server backup undo-discard --state-dir STATE
-arbiter-server maintenance begin --state-dir STATE
-arbiter-server maintenance end --state-dir STATE
-arbiter-server handoff --state-dir STATE --url DESTINATION
+arbiter-server backup export --output BUNDLE
+arbiter-server backup restore --recovery-file OPERATOR --input BUNDLE
+arbiter-server backup undo
+arbiter-server backup undo-discard
+arbiter-server maintenance begin
+arbiter-server maintenance end
+arbiter-server handoff --url DESTINATION
 ```
 
 Export uses the running server's authenticated local boundary. One job captures
@@ -263,7 +365,7 @@ copies; no epoch, fencing service or permanent retirement is introduced.
 
 ### Acceptance and remaining decisions
 
-Already settled: product outcomes R01–R25, trust roles, fixed grace/inactivity,
+Already settled: product outcomes R01–R26, trust roles, fixed grace/inactivity,
 four artifact choices, rollback warnings and cooperative migration. The command
 spellings and grouping above incorporate the focused interface decisions. The
 complete architecture and its visible behavior still require affected review
@@ -278,7 +380,7 @@ engineering tasks, not a new requirements interview or implementation readiness.
 
 ## Shared architecture and trust
 
-One trusted operator owns the server, upstream passwords and account policies.
+One trusted operator owns the server, upstream passwords and policy definitions.
 Lightweight agents may read their own private credentials. They cannot read the
 operator recovery file. Prompt injection can misuse an agent's allowed authority;
 this design does not solve that risk. Future isolation uses a sandboxed agent and
@@ -292,7 +394,7 @@ flowchart LR
     A[Native Go client] --> W[Untrusted WSS carrier / optional proxy]
     W --> T[Inner TLS endpoint at Arbiter]
     T --> Z[Identity and live grant checks]
-    Z --> P[Existing ASGI API and account policy]
+    Z --> P[Existing ASGI API and the policy of the grant]
     C --> S[Private application state]
     Z --> S
     P --> F[Encrypted artifact store]
@@ -402,13 +504,13 @@ registration. Access keys are newly generated per server. Portable identity cann
 replace an existing access key, clear denial or automatically enroll. The owner
 can register additional owner-issued agents without changing the trust model.
 
-Grants map enrollment to configured `(plugin, account)` names. They filter all
-discovery and direct calls before the existing account-policy flow. There is no
-client operation allowlist or additional policy intersection. An operation that
+Grants map an enrollment and a configured `(plugin, account)` name to one policy
+name. They filter all discovery and direct calls, and the plugin then applies that
+policy. It is the only policy of the call: an account has none, and there is no
+client operation allowlist or policy intersection. An operation that
 uses a second plugin's account, such as an SMTP reply that reads IMAP mail, needs
-the grant for both. A Sent copy that the owner configures for an SMTP account is
-part of that account. A plain preview or send therefore needs only the SMTP grant
-and may report the copy result. Repointing an account deliberately carries its grants; use a new name for separation. Password
+the grant for both. A plain preview or send needs only the SMTP grant, also with a
+configured Sent copy, and may report the copy result. Repointing an account deliberately carries its grants; use a new name for separation. Password
 renewal needs no regrant. New grants need no re-enrollment. Removal is scoped to
 that account; enrollment denial affects all its connections and transfers.
 
@@ -424,7 +526,7 @@ that account; enrollment denial affects all its connections and transfers.
 | After grace | Current old key cannot use ordinary APIs; only the fixed pending completion can proceed. |
 | Old/candidate certificate expires | Ordinary verification remains strict. The restricted completion verifier may relax time only for the exact pending record; reissue a valid cert for the same candidate key. |
 | 180 days without authenticated contact | Disable normal access and unattended completion; owner-approved pairing repair is required. Incomplete control exchanges never refresh this clock. |
-| Denial or owner repair | Overrides all stale pending/completion state and sessions without changing grants or clearing denial. |
+| Blocking or owner repair | Overrides all stale pending/completion state and sessions. Blocking removes the grants of the client. Repair changes no grant and clears no blocking. |
 
 Current, predecessor and pending-candidate files are one durable client-state
 transaction. Keep only one predecessor, discard on expiry, superseding recovery
@@ -486,7 +588,8 @@ plaintext password transmission is introduced. (R07–R09)
    configured twenty uncommitted records without a queue. Each record has its own
    immutable ten-minute creation deadline; reopening resets neither.
 3. Local/SSH administration selects the exact request, reads PSK through protected
-   input, approves immutable keys/grants and stores PSK only in bounded memory.
+   input, approves the immutable keys, and a confirmed replacement,
+   and stores PSK only in bounded memory.
    Bind protocol, roles, selector, request digest and proposed keys in the Noise
    prologue and a non-empty first authenticated payload. A substituted request
    cannot authenticate against the actual client's key context.
@@ -498,12 +601,13 @@ plaintext password transmission is introduced. (R07–R09)
    confirms server identity/public trust and role-tagged transcript; server/client
    prove possession of their exact proposed signing keys.
 5. Server returns a prepared result containing the reserved stable IDs, certificates,
-   server/recovery public trust and grant summary inside Noise encryption. Client
+   server/recovery public trust inside Noise encryption. No grant exists yet. Client
    flushes its complete provisional trust/keys/result to private durable storage,
    then signs an explicit ready proof over the exact prepared result.
 6. Conditional SQLite commit rechecks approval/revision, expiry, attempts, denial
-   and account existence; it activates identity/access/grants and records the
-   bounded completion result together. A signed leaf alone never authorizes before
+   and the name; it activates identity and access and records the
+   bounded completion result together, and a confirmed replacement with them. A
+   signed leaf alone never authorizes before
    this commit. Server returns a receipt, client durably promotes enrollment.
 
 Pending/approved/exchanging/prepared records remain uncommitted and count toward
@@ -693,7 +797,9 @@ and current enrollment/account grant, including after an operation returns.
 Nonce verification, live authority and durable consume-before-open happen under
 the admission/store coordination; HEAD does not consume, a failed GET stays
 consumed. Do not reopen capabilities after reconnect or restore repair. Bind each
-artifact to the originating account to allow scoped grant revocation.
+artifact to the grant that allowed it. The artifact is no longer available if that
+grant is removed or gets another policy, or if an edited definition of its policy takes
+effect. A new grant does not bring it back.
 
 The authenticated API supplies a descriptor: server/creator/recipient IDs and key
 version, artifact ID, expected plaintext length/SHA-256, ciphertext length/hash,
@@ -883,6 +989,7 @@ be represented as completing these requirements.
 | R15–R17 | B2 lifecycle/B3 restricted completion; expiry, fixed grace, inactivity, fallback and key transitions. |
 | R18–R20 | B4 age/origin/four modes, key retention, physical reservations and scoped legacy cleanup. |
 | R21–R22 | B5 coherent snapshot, actual configured secrets, authenticated encrypted export and external job. |
+| R26 | The access commands above; each new command needs the owner first. |
 | R23–R25 | B5 offline activation/undo, warning-based stale restore and cooperative migration/handoff. |
 
 ### Finite engineering investigations before slice readiness

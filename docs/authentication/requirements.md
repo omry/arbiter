@@ -65,6 +65,15 @@ and clustering/redundancy remain out of scope. No speculative provider framework
 is required; future providers must preserve the required ownership, recovery,
 portability and transport independence. (D1, D4, D20, D27–D32, D59, D73, D95)
 
+**R26 — one plain command interface.** An owner with one client and an owner with
+many use the same commands in the same way. Each task has exactly one command, and
+each command does one thing. Use the words of the owner: client, account, policy.
+Do not show internal identifiers, state directories or milestone terms in normal
+use, and do not ask for a value that the program already has. How a client connects
+and who it is stays separate from the operands of a plugin: no identity option may
+look like an account, a file or an operation argument. The owner accepts every
+command, as a concrete example, before it is built. (Owner direction, 2027-01-02)
+
 Acceptance: a private installation can complete initial and later client setup
 without an external identity account or public infrastructure. The operator is
 not promised protection from themselves or prompt-injection-proof client custody.
@@ -77,7 +86,9 @@ to accept the initial CLI delivery.
 enrollment, key versions and account grants distinct. Names, URLs, fingerprints
 and certificate serials are not durable identity. Register owner public trust
 before accepting an ownership assertion; a name or requester-provided root is
-not proof. Fresh proof of the relevant private key is required. AMI permits the
+not proof. Fresh proof of the relevant private key is required. Administration may
+find a client by its name, but it always acts on the one durable identity behind
+that name, and never guesses between two. AMI permits the
 owner-backed server to certify owner-approved client identities without a manual
 CSR handoff. A client may generate provisional keys but may not create its own
 owner-approved durable identity. (D3, D10, D13, D17, D23–D26, D33–D34, D103)
@@ -113,8 +124,12 @@ stolen portable identity alone cannot authorize replacement or clear a denial.
 **R07 — owner-initiated mutual trust.** The owner starts enrollment at the client,
 which generates provisional keys and a copyable secret. The operator opens a
 bounded server enrollment window and approves the exact pending request through
-trusted local/SSH administration, supplying the client secret and selecting
-account grants. Normally closed enrollment explains how to request opening,
+trusted local/SSH administration, supplying the client secret. Approval says who
+the client is. It gives no access: an approved client without a grant sees
+nothing. If a request has the name of an enrolled client, the owner can confirm that it
+replaces this client. The approval itself still moves nothing. When the new client
+completes its enrollment, the same commit moves the grants that the owner has seen to
+it and blocks the old one. Normally closed enrollment explains how to request opening,
 without a remote unauthenticated open action. Unverified host/name labels remain
 untrusted display data. The client receives the result directly; no owner return
 bundle or second fingerprint-copy step is required. (D5–D9, D12–D16, D33–D38)
@@ -136,8 +151,8 @@ of these bounds; approval does not require a persistent operator connection.
 (D69–D71 as revised by D77; approved post-review attempt-accounting correction)
 
 **R09 — durable, single completion.** Client trust/keys must survive before
-server commitment becomes effective. Commit identity, credential, grants and
-completion state coherently; a retry or lost reply must not create a second
+server commitment becomes effective. Commit identity, credential and completion
+state coherently, and a confirmed replacement with them; a retry or lost reply must not create a second
 identity, grant or activation. Recover committed results after restart through
 authenticated, idempotent reconciliation. Incomplete requests and provisional
 resources must expire/clean up without leaking unbounded junk. Secret loss may
@@ -147,7 +162,8 @@ Pairing secrets stay out of logs, backups, arguments, environment and shell hist
 (D36, D38, D69–D71, D76–D77; reviewed security constraints)
 
 Acceptance: normal enrollment needs one client-to-operator secret handoff and
-one exact owner approval, without a second manual trust transfer. Wrong-secret
+one exact owner approval, without a second manual trust transfer. Access then
+needs one grant for each account. Wrong-secret
 or anonymous traffic cannot spend that request's five attempts. Replays,
 parallel requests, deadline boundaries, abandoned requests, crash and lost final
 reply preserve one bounded authorization result and clean incomplete state.
@@ -209,17 +225,28 @@ ends access but does not record a denial.
 
 ## Account access and revocation
 
-**R13 — grants precede existing policies.** Only minimal health and bounded
+**R13 — a grant is a client, an account and a policy.** Only minimal health and bounded
 enrollment bootstrap are anonymous. Ordinary discovery/catalog/schema and direct
 lookup require authentication and hide ungranted account names, descriptions,
-settings and guidance. Verify the client and its configured plugin/account
-grant, then use that account's existing configured policy and upstream flow.
-Do not add a second client policy, operation allowlist or policy intersection.
+settings and guidance. Verify the client and its grant for the configured
+plugin/account, then apply the policy that this grant names, in the existing
+upstream flow. Several clients can have a grant for one account, each with its own
+policy. The policy of the grant is the only one: an account has none of its own,
+and there is no operation allowlist or policy intersection. So one place always
+says what a client may do. A policy is a named, reusable definition.
+
+A grant is also the only way to put an account into use. No client can use an account
+without a grant. There is no separate activation. Before a grant takes effect, the
+server checks the account and the policy. A grant whose account or policy is missing
+or wrong gives no access, and there is no default policy.
+
 The owner can change grants after enrollment. Grants follow configured account
 names, including deliberately repointed accounts; use a new name for a separate
 boundary. Password renewal needs no regranting. (D7, D9, D54–D55, D57–D59, D102)
 
-**R14 — live denial and no uncertain replay.** Removal/revocation rejects new
+**R14 — live denial and no uncertain replay.** Revoking a grant takes one account
+from a client. Blocking a client takes all of its access and is final: it can come
+back only through a new enrollment with a new approval. Either one rejects new
 access for the affected account grant or enrollment and terminates the affected
 client requests/download delivery across
 connections. Synchronize work admission with denial so a race cannot start new
@@ -229,7 +256,9 @@ actually exits. Rotation, reconnect, restore repair and migration do not replay
 uncertain mutations or consuming artifact GETs. (D56, D93–D98)
 
 Acceptance: direct invocation cannot bypass hidden discovery or account grants.
-Policy behavior remains the current account-policy flow. Grant changes affect
+Two clients with different policies for one account each get exactly their own. A
+new policy for an existing grant takes effect at once: requests that use the old
+one end as after a removal. Grant changes affect
 existing connections and prevent further delivery, while already completed mail
 effects are reported accurately rather than promised undone.
 
