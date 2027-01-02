@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/omry/arbiter/client/go-cli/internal/cli"
 	"github.com/omry/arbiter/client/go-cli/internal/testutil"
 )
 
@@ -24,7 +25,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestArtifactGetRequiresExplicitDestination(t *testing.T) {
-	result := testutil.RunCLI(t, nil, "artifact", "get", "http://127.0.0.1:9/artifact")
+	result := testutil.RunCLI(t, cli.LegacyMain, nil, "artifact", "get", "http://127.0.0.1:9/artifact")
 
 	if result.Code != 2 {
 		t.Fatalf("expected exit code 2, got %d", result.Code)
@@ -94,7 +95,7 @@ func TestArtifactHelp(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := testutil.RunCLI(t, nil, tt.args...)
+			result := testutil.RunCLI(t, cli.LegacyMain, nil, tt.args...)
 
 			if result.Code != 0 {
 				t.Fatalf("expected exit code 0, got %d stderr=%q", result.Code, result.Stderr)
@@ -142,7 +143,7 @@ func TestArtifactConflictingFormatsRejectBeforeSideEffects(t *testing.T) {
 					args = append(args, artifactHelperCommand("stdin-len")...)
 				}
 
-				result := testutil.RunCLI(t, nil, args...)
+				result := testutil.RunCLI(t, cli.LegacyMain, nil, args...)
 				if result.Code != 2 || result.Stdout != "" {
 					t.Fatalf("conflicting formats were not rejected: %#v", result)
 				}
@@ -166,7 +167,7 @@ func TestArtifactConflictingFormatsRejectBeforeSideEffects(t *testing.T) {
 }
 
 func TestArtifactPipeAliasIsNotAccepted(t *testing.T) {
-	result := testutil.RunCLI(t, nil, "artifact", "pipe", "--help")
+	result := testutil.RunCLI(t, cli.LegacyMain, nil, "artifact", "pipe", "--help")
 
 	if result.Code != 2 {
 		t.Fatalf("expected exit code 2, got %d", result.Code)
@@ -195,7 +196,7 @@ func TestArtifactGetRejectsNonTextArtifactBeforeGet(t *testing.T) {
 		}
 	}))
 
-	result := testutil.RunCLI(t, nil, "artifact", "get", server.URL+"/artifact", "--stdout")
+	result := testutil.RunCLI(t, cli.LegacyMain, nil, "artifact", "get", server.URL+"/artifact", "--stdout")
 
 	if result.Code != 1 {
 		t.Fatalf("expected exit code 1, got %d", result.Code)
@@ -228,8 +229,7 @@ func TestArtifactWithTempRunsCommandWithPrivateTempPath(t *testing.T) {
 	}))
 	command := artifactHelperCommand("print-path", "{}")
 
-	result := testutil.RunCLI(
-		t,
+	result := testutil.RunCLI(t, cli.LegacyMain,
 		nil,
 		"artifact",
 		"with-temp",
@@ -280,8 +280,7 @@ func TestArtifactWithTempUsesCommonMimeExtension(t *testing.T) {
 	}))
 	command := artifactHelperCommand("print-path", "{}")
 
-	result := testutil.RunCLI(
-		t,
+	result := testutil.RunCLI(t, cli.LegacyMain,
 		nil,
 		"artifact",
 		"with-temp",
@@ -322,7 +321,7 @@ func TestArtifactGetWritesSmallTextToStdout(t *testing.T) {
 		}
 	}))
 
-	result := testutil.RunCLI(t, nil, "artifact", "get", server.URL+"/artifact", "--stdout")
+	result := testutil.RunCLI(t, cli.LegacyMain, nil, "artifact", "get", server.URL+"/artifact", "--stdout")
 
 	if result.Code != 0 {
 		t.Fatalf("expected exit code 0, got %d stderr=%q", result.Code, result.Stderr)
@@ -351,7 +350,7 @@ func TestArtifactGetAcceptsSelfSignedHTTPSArtifactURL(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	result := testutil.RunCLI(t, nil, "artifact", "get", server.URL+"/artifact", "--stdout")
+	result := testutil.RunCLI(t, cli.LegacyMain, nil, "artifact", "get", server.URL+"/artifact", "--stdout")
 
 	if result.Code != 0 {
 		t.Fatalf("expected exit code 0, got %d stderr=%q", result.Code, result.Stderr)
@@ -375,7 +374,7 @@ func TestArtifactGetUsesConfiguredTLSCAFile(t *testing.T) {
 	env := testutil.NewCLIEnvironment(t)
 	env.WriteClientConfig(fmt.Sprintf("arbiter:\n  tls_ca_file: %q\n", caPath))
 
-	result := testutil.RunCLI(t, env, "artifact", "get", server.URL+"/artifact", "--stdout")
+	result := testutil.RunCLI(t, cli.LegacyMain, env, "artifact", "get", server.URL+"/artifact", "--stdout")
 
 	if result.Code != 1 {
 		t.Fatalf("expected exit code 1, got %d", result.Code)
@@ -404,8 +403,7 @@ func TestArtifactSaveSavesBinaryArtifactToExplicitOutputFile(t *testing.T) {
 	}))
 	outputPath := filepath.Join(t.TempDir(), "attachment.pdf")
 
-	result := testutil.RunCLI(
-		t,
+	result := testutil.RunCLI(t, cli.LegacyMain,
 		nil,
 		"artifact",
 		"save",
@@ -432,8 +430,7 @@ func TestArtifactSaveSavesBinaryArtifactToExplicitOutputFile(t *testing.T) {
 }
 
 func TestArtifactGetRejectsOutputOption(t *testing.T) {
-	result := testutil.RunCLI(
-		t,
+	result := testutil.RunCLI(t, cli.LegacyMain,
 		nil,
 		"artifact",
 		"get",
@@ -469,8 +466,7 @@ func TestArtifactWithStdinStreamsBinaryToCommand(t *testing.T) {
 	}))
 	command := artifactHelperCommand("stdin-len")
 
-	result := testutil.RunCLI(
-		t,
+	result := testutil.RunCLI(t, cli.LegacyMain,
 		nil,
 		"artifact",
 		"with-stdin",
@@ -506,8 +502,7 @@ func TestArtifactChildStreamsPreserveStructuredSuccessAndFailure(t *testing.T) {
 						_, _ = w.Write([]byte("artifact input\n"))
 					}))
 					command := artifactHelperCommand(childMode)
-					result := testutil.RunCLI(
-						t,
+					result := testutil.RunCLI(t, cli.LegacyMain,
 						nil,
 						"artifact",
 						"with-stdin",
@@ -564,8 +559,7 @@ func TestArtifactChildStreamsPreserveUnformattedSuccessAndFailure(t *testing.T) 
 				_, _ = w.Write([]byte("artifact input\n"))
 			}))
 			command := artifactHelperCommand(test.childMode)
-			result := testutil.RunCLI(
-				t,
+			result := testutil.RunCLI(t, cli.LegacyMain,
 				nil,
 				"artifact",
 				"with-stdin",
@@ -589,8 +583,7 @@ func TestArtifactChildDataAfterDoubleDashIsPreserved(t *testing.T) {
 		_, _ = w.Write([]byte("artifact input\n"))
 	}))
 	command := artifactHelperCommand("print-args")
-	result := testutil.RunCLI(
-		t,
+	result := testutil.RunCLI(t, cli.LegacyMain,
 		nil,
 		"artifact",
 		"with-stdin",
@@ -618,8 +611,7 @@ func TestArtifactWithStdinRejectsNonTextChildStdout(t *testing.T) {
 	}))
 	command := artifactHelperCommand("binary-stdout")
 
-	result := testutil.RunCLI(
-		t,
+	result := testutil.RunCLI(t, cli.LegacyMain,
 		nil,
 		"artifact",
 		"with-stdin",
@@ -650,8 +642,7 @@ func TestArtifactStructuredErrorSuppressesRejectedChildStreams(t *testing.T) {
 				_, _ = w.Write([]byte("artifact input\n"))
 			}))
 			command := artifactHelperCommand("binary-with-diagnostic")
-			result := testutil.RunCLI(
-				t,
+			result := testutil.RunCLI(t, cli.LegacyMain,
 				nil,
 				"artifact",
 				"with-stdin",
@@ -689,8 +680,7 @@ func TestArtifactWithStdinRejectsOversizedChildStdout(t *testing.T) {
 	}))
 	command := artifactHelperCommand("text-stdout")
 
-	result := testutil.RunCLI(
-		t,
+	result := testutil.RunCLI(t, cli.LegacyMain,
 		nil,
 		"artifact",
 		"with-stdin",
@@ -729,7 +719,7 @@ func TestArtifactWithStdinTerminatesCommandWhenChildStdoutCapIsReached(t *testin
 			args = append(args, "--")
 			args = append(args, command...)
 			start := time.Now()
-			result := testutil.RunCLI(t, nil, args...)
+			result := testutil.RunCLI(t, cli.LegacyMain, nil, args...)
 			if result.Code != 1 || result.Stdout != "" {
 				t.Fatalf("expected failure with no stdout: %#v", result)
 			}
@@ -754,8 +744,7 @@ func TestArtifactWithStdinTerminatesCommandWhenChildStdoutCapIsReached(t *testin
 func TestArtifactWithTempRequiresPathPlaceholder(t *testing.T) {
 	command := artifactHelperCommand("stdin-len")
 
-	result := testutil.RunCLI(
-		t,
+	result := testutil.RunCLI(t, cli.LegacyMain,
 		nil,
 		"artifact",
 		"with-temp",
@@ -846,8 +835,7 @@ func TestArtifactGetRejectsOversizedTextBeforeGet(t *testing.T) {
 		}
 	}))
 
-	result := testutil.RunCLI(
-		t,
+	result := testutil.RunCLI(t, cli.LegacyMain,
 		nil,
 		"artifact",
 		"get",

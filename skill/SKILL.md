@@ -29,6 +29,9 @@ port. If the user explicitly requests a different target, replace `<url>`
 in `arbiter.url=<url>` with that URL and insert it after `arbiter` in each
 command. This overrides both settings.
 
+If a command says that this client is not enrolled, tell the user. Never enroll
+without a request from the user.
+
 ## Inspect the server
 
 ```bash

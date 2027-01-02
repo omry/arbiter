@@ -181,7 +181,7 @@ func assertStructuredClientConfigError(t *testing.T, result cliResult, format st
 func runTestCLIWithHome(home string, args ...string) cliResult {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
-	code := Main(
+	code := LegacyMain(
 		args,
 		&stdout,
 		&stderr,

@@ -3,16 +3,28 @@
 import asyncio
 from contextlib import contextmanager
 import threading
+import time
+from typing import Any
 
 import pytest
 
 from arbiter_server.artifacts import ArtifactStore
 from server.tests.unit.test_artifact_http_admission import (
+    artifact_target,
     available,
     live_server,
     wait_thread,
 )
-from server.tests.unit.test_native_http_protocol import _asgi_request, _client
+from server.tests.unit.test_native_http_protocol import (
+    _asgi_request,
+    enrolled_client,
+    refused,
+)
+
+
+# What Uvicorn sends when the application gives no reply. The private connection
+# just ends there.
+NO_REPLY = b" 500 Internal Server Error"
 
 
 def socket_headers(connection):
@@ -45,10 +57,25 @@ def wire_request(port, method, path, body=None, *, chunked=False):
         connection.close()
 
 
+def served(app, port, *request, **options):
+    """The worker of the last request can end just after its reply."""
+    deadline = time.monotonic() + 3
+    while True:
+        refused_before = len(app.refusals)
+        reply = wire_request(port, *request, **options)
+        if reply[0] != 500:
+            return reply
+        assert len(app.refusals) == refused_before + 1, "the server failed"
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
 @pytest.mark.parametrize("declared", [None, "1"])
 @pytest.mark.parametrize("finish", ["complete", "cancel"])
 def test_body_admission_precedes_reads_and_recovers(tmp_path, declared, finish):
-    app = _client(tmp_path, max_blocking_workers=2, max_request_body_bytes=128)._app
+    app = enrolled_client(
+        tmp_path, max_blocking_workers=2, max_request_body_bytes=128
+    )._app
 
     async def exercise():
         release = asyncio.Event()
@@ -71,26 +98,21 @@ def test_body_admission_precedes_reads_and_recovers(tmp_path, declared, finish):
                     app,
                     "POST",
                     "/api/v1/operations/echo:repeat",
-                    body_chunks=[b'{"args":{"text":"held', b'"}}'],
+                    body_chunks=[
+                        b'{"args": {"account": "primary", "text":"held',
+                        b'"}}',
+                    ],
                     extra_headers=headers,
                     before_receive=gate(index),
                 )
             )
             for index in range(2)
         ]
-        rejected_reads = []
         try:
             for event in entered:
                 await asyncio.wait_for(event.wait(), 2)
-            busy = await _asgi_request(
-                app,
-                "POST",
-                "/api/v1/operations/echo:repeat",
-                body_chunks=[b"never read"],
-                on_receive=lambda: rejected_reads.append(True),
-            )
-            assert busy.status_code == 503 and rejected_reads == []
-            assert busy.json()["error"]["details"] == {"max_blocking_workers": 2}
+            busy = await refused(app, "POST", "/api/v1/operations/echo:repeat")
+            assert busy.details == {"max_blocking_workers": 2}
             assert (await _asgi_request(app, "GET", "/_health_")).status_code == 200
             assert reads == [2, 2]
             if finish == "cancel":
@@ -118,11 +140,13 @@ def test_body_admission_precedes_reads_and_recovers(tmp_path, declared, finish):
         (b"[]", 400),
         (b'{"args":[]}', 400),
         (b"x" * 65, 413),
-        (b'{"args":{"text":"ok"}}', 200),
+        (b'{"args": {"account": "primary", "text":"ok"}}', 200),
     ],
 )
 def test_body_errors_and_success_return_admission_capacity(tmp_path, body, status):
-    app = _client(tmp_path, max_blocking_workers=1, max_request_body_bytes=64)._app
+    app = enrolled_client(
+        tmp_path, max_blocking_workers=1, max_request_body_bytes=64
+    )._app
 
     async def exercise():
         response = await _asgi_request(
@@ -139,7 +163,7 @@ def test_json_parsing_uses_admitted_worker_and_keeps_health_responsive(
 ):
     from arbiter_server import main
 
-    app = _client(tmp_path, max_blocking_workers=1)._app
+    app = enrolled_client(tmp_path, max_blocking_workers=1)._app
     parse = main._parse_operation_arguments
     entered, release = threading.Event(), threading.Event()
     loop_thread = threading.get_ident()
@@ -158,17 +182,13 @@ def test_json_parsing_uses_admitted_worker_and_keeps_health_responsive(
                 app,
                 "POST",
                 "/api/v1/operations/echo:repeat",
-                json_body={"args": {"text": "parse"}},
+                json_body={"args": {"account": "primary", "text": "parse"}},
             )
         )
         try:
             await wait_thread(entered)
             assert (await _asgi_request(app, "GET", "/_health_")).status_code == 200
-            assert (
-                await _asgi_request(
-                    app, "POST", "/api/v1/operations/echo:repeat", json_body={}
-                )
-            ).status_code == 503
+            await refused(app, "POST", "/api/v1/operations/echo:repeat")
         finally:
             release.set()
             assert (await task).status_code == 200
@@ -188,11 +208,10 @@ def test_json_parsing_uses_admitted_worker_and_keeps_health_responsive(
 @pytest.mark.usefixtures("private_windows_test_parent")
 def test_real_socket_slow_body_admission_health_and_recovery(tmp_path, chunked, finish):
     import socket
-    import time
 
-    app = _client(tmp_path, max_blocking_workers=2)._app
+    app: Any = enrolled_client(tmp_path, max_blocking_workers=2)._app
     target = "/api/v1/operations/echo:repeat"
-    body = b'{"args":{"text":"socket"}}'
+    body = b'{"args": {"account": "primary", "text":"socket"}}'
     prefix = body[:12]
     with live_server(app) as port:
         held = []
@@ -224,7 +243,8 @@ def test_real_socket_slow_body_admission_health_and_recovery(tmp_path, chunked, 
                     b"Content-Length: 100\r\nExpect: 100-continue\r\n\r\n"
                 )
                 headers = socket_headers(excess)
-                assert b" 503 " in headers and b" 100 " not in headers
+                assert NO_REPLY in headers and b" 100 " not in headers
+                assert len(app.refusals) == 1
             assert wire_request(port, "GET", "/_health_")[0] == 200
             for connection in held:
                 if finish == "complete":
@@ -236,14 +256,8 @@ def test_real_socket_slow_body_admission_health_and_recovery(tmp_path, chunked, 
                     )
                     assert b" 200 " in socket_headers(connection)
                 connection.close()
-            deadline = time.monotonic() + 3
-            while True:
-                status, result = wire_request(port, "POST", target, body)
-                if status != 503:
-                    assert status == 200 and b"socket" in result
-                    break
-                assert time.monotonic() < deadline
-                time.sleep(0.01)
+            status, result = served(app, port, "POST", target, body)
+            assert status == 200 and b"socket" in result
         finally:
             for connection in held:
                 connection.close()
@@ -255,24 +269,32 @@ def test_real_socket_slow_body_admission_health_and_recovery(tmp_path, chunked, 
 def test_real_socket_body_limit_boundaries_and_recovery(
     tmp_path, chunked, size, status
 ):
-    app = _client(tmp_path, max_blocking_workers=1, max_request_body_bytes=64)._app
-    body = b'{"args":{"text":"ok"}}'.ljust(size, b" ")
+    app = enrolled_client(
+        tmp_path, max_blocking_workers=1, max_request_body_bytes=64
+    )._app
+    body = b'{"args": {"account": "primary", "text":"ok"}}'.ljust(size, b" ")
     with live_server(app) as port:
         assert (
-            wire_request(
-                port, "POST", "/api/v1/operations/echo:repeat", body, chunked=chunked
+            served(
+                app,
+                port,
+                "POST",
+                "/api/v1/operations/echo:repeat",
+                body,
+                chunked=chunked,
             )[0]
             == status
         )
         assert (
-            wire_request(port, "POST", "/api/v1/operations/echo:repeat", b"{")[0] == 400
+            served(app, port, "POST", "/api/v1/operations/echo:repeat", b"{")[0] == 400
         )
         assert (
-            wire_request(
+            served(
+                app,
                 port,
                 "POST",
                 "/api/v1/operations/echo:repeat",
-                b'{"args":{"text":"recovered"}}',
+                b'{"args": {"account": "primary", "text":"recovered"}}',
             )[0]
             == 200
         )
@@ -285,7 +307,9 @@ def test_real_socket_oversized_declared_body_is_rejected_before_continue(
 ):
     import socket
 
-    app = _client(tmp_path, max_blocking_workers=1, max_request_body_bytes=64)._app
+    app: Any = enrolled_client(
+        tmp_path, max_blocking_workers=1, max_request_body_bytes=64
+    )._app
     with live_server(app) as port:
         held = (
             socket.create_connection(("127.0.0.1", port), timeout=2) if busy else None
@@ -303,7 +327,9 @@ def test_real_socket_oversized_declared_body_is_rejected_before_continue(
                     b"Content-Length: 65\r\nExpect: 100-continue\r\n\r\n"
                 )
                 headers = socket_headers(connection)
-                assert b" 413 " in headers and b" 100 " not in headers
+                refusal = NO_REPLY if busy else b" 413 "
+                assert refusal in headers and b" 100 " not in headers
+                assert len(app.refusals) == (1 if busy else 0)
             assert wire_request(port, "GET", "/_health_")[0] == 200
         finally:
             if held is not None:
@@ -313,9 +339,8 @@ def test_real_socket_oversized_declared_body_is_rejected_before_continue(
 def test_body_reader_and_cancelled_artifact_lock_wait_share_capacity(
     tmp_path, monkeypatch
 ):
-    client = _client(tmp_path, max_blocking_workers=2)
-    app = client._app
-    store = ArtifactStore(root=tmp_path, base_url="/api/v1/artifacts")
+    client = enrolled_client(tmp_path, max_blocking_workers=2)
+    app, store = client._app, client.store
     descriptor = store.create(
         plugin="echo",
         content=b"combined",
@@ -362,22 +387,16 @@ def test_body_reader_and_cancelled_artifact_lock_wait_share_capacity(
                 before_receive=slow_receive,
             )
         )
-        artifact = asyncio.create_task(_asgi_request(app, "GET", descriptor.url))
+        artifact = asyncio.create_task(
+            _asgi_request(app, "GET", artifact_target(descriptor))
+        )
         try:
             await reader_entered.wait()
             await wait_thread(storage_entered)
             artifact.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await artifact
-            rejected_reads = []
-            excess = await _asgi_request(
-                app,
-                "POST",
-                "/api/v1/operations/echo:repeat",
-                body_chunks=[b"{}"],
-                on_receive=lambda: rejected_reads.append(True),
-            )
-            assert excess.status_code == 503 and rejected_reads == []
+            await refused(app, "POST", "/api/v1/operations/echo:repeat")
             assert (await _asgi_request(app, "GET", "/_health_")).status_code == 200
             reader.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -405,11 +424,11 @@ def test_body_reader_and_cancelled_artifact_lock_wait_share_capacity(
         assert not holder.is_alive()
 
 
-@pytest.mark.parametrize("declared,status", [("65", 413), ("invalid", 400)])
-def test_invalid_declared_length_is_rejected_while_capacity_is_full(
-    tmp_path, declared, status
-):
-    app = _client(tmp_path, max_blocking_workers=1, max_request_body_bytes=64)._app
+@pytest.mark.parametrize("declared", ["65", "invalid"])
+def test_invalid_declared_length_is_rejected_while_capacity_is_full(tmp_path, declared):
+    app = enrolled_client(
+        tmp_path, max_blocking_workers=1, max_request_body_bytes=64
+    )._app
 
     async def exercise():
         entered = asyncio.Event()
@@ -429,27 +448,12 @@ def test_invalid_declared_length_is_rejected_while_capacity_is_full(
         )
         try:
             await asyncio.wait_for(entered.wait(), 2)
-            rejected_reads = []
-            response = await _asgi_request(
-                app,
-                "POST",
-                "/api/v1/operations/echo:repeat",
-                body_chunks=[b"never read"],
-                extra_headers=[(b"content-length", declared.encode())],
-                on_receive=lambda: rejected_reads.append(True),
+            # Nothing is said about the length either, as long as no worker is free.
+            length = [(b"content-length", declared.encode())]
+            await refused(
+                app, "POST", "/api/v1/operations/echo:repeat", extra_headers=length
             )
-            assert response.status_code == status
-            assert response.json()["error"]["code"] == "validation_error"
-            assert rejected_reads == []
-            if status == 413:
-                assert response.json()["error"]["details"] == {
-                    "max_request_body_bytes": 64
-                }
-            assert (
-                await _asgi_request(
-                    app, "POST", "/api/v1/operations/echo:repeat", json_body={}
-                )
-            ).status_code == 503
+            await refused(app, "POST", "/api/v1/operations/echo:repeat")
         finally:
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)

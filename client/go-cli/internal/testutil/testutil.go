@@ -3,6 +3,7 @@ package testutil
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -59,7 +60,10 @@ func (e *CLIEnvironment) WriteClientConfig(content string) string {
 	return configPath
 }
 
-func RunCLI(t *testing.T, env *CLIEnvironment, args ...string) CLIResult {
+// CLIMain is cli.Main, or a test version of it that names its clients.
+type CLIMain func([]string, io.Writer, io.Writer, cli.EnvLookup, cli.HomeDirFunc) int
+
+func RunCLI(t *testing.T, main CLIMain, env *CLIEnvironment, args ...string) CLIResult {
 	t.Helper()
 	if env == nil {
 		env = NewCLIEnvironment(t)
@@ -67,7 +71,7 @@ func RunCLI(t *testing.T, env *CLIEnvironment, args ...string) CLIResult {
 
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
-	code := cli.Main(args, &stdout, &stderr, env.LookupEnv, env.HomeDir)
+	code := main(args, &stdout, &stderr, env.LookupEnv, env.HomeDir)
 	return CLIResult{
 		Code:   code,
 		Stdout: stdout.String(),

@@ -82,7 +82,7 @@ func TestArtifactHTTPClientUsesConfiguredTLSCAFile(t *testing.T) {
 	}
 
 	httpClient, err := artifactHTTPClient(
-		defaultGlobalOptions(),
+		globalOptions{ConfigDir: DefaultConfigDir, ConfigName: DefaultClientConfigName, clients: legacyClients},
 		func(string) (string, bool) { return "", false },
 		func() (string, error) { return home, nil },
 		"https://example.com/artifact",
@@ -144,7 +144,7 @@ func TestGlobalOverridesPreserveArtifactChildArguments(t *testing.T) {
 
 func TestArtifactHTTPClientVerifiesRemoteHTTPSByDefault(t *testing.T) {
 	httpClient, err := artifactHTTPClient(
-		defaultGlobalOptions(),
+		globalOptions{ConfigDir: DefaultConfigDir, ConfigName: DefaultClientConfigName, clients: legacyClients},
 		func(string) (string, bool) { return "", false },
 		func() (string, error) { return t.TempDir(), nil },
 		"https://arbiter.example.test/artifact",

@@ -11,11 +11,15 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import json
 from pathlib import Path
 
 import pytest
 
+from arbiter_server import local_control
+from arbiter_server.local_control import enrollment_request
 from server.tests.unit.conftest import private_windows_test_parent, tmp_path
 
 
@@ -39,8 +43,70 @@ class RunningArbiterServer:
     process: subprocess.Popen[str]
     stdout_path: Path
     stderr_path: Path
+    grants: tuple[str, ...] = ()
     stdout: str = ""
     stderr: str = ""
+
+    def enroll(self, command: Path) -> None:
+        """Enroll the client as a person does.
+
+        The product ignores the enrollment until its API needs one.
+        """
+        directory = self.config_dir.parent / "client"
+        root = self.config_dir.parent / "server" / "authority"
+        directory.mkdir(mode=0o700)
+        # The recovery file needs a private directory, like the one of the test.
+        recovery = self.config_dir.parents[1] / f"{self.config_dir.parent.name}.json"
+        local_control.request(root, "init", recovery, False)
+        enrollment_request(root, "open", {})
+        with socket.socket() as listener, ThreadPoolExecutor(1) as pool:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(30)
+
+            def approve() -> None:
+                connection, _ = listener.accept()
+                with connection, connection.makefile("rwb") as stream:
+                    connection.settimeout(20)
+                    shown = json.loads(stream.readline(1025))
+                    (pending,) = enrollment_request(
+                        root, "list", {"selector": shown["selector"]}
+                    )["requests"]
+                    exact = ("selector", "revision", "request_digest")
+                    enrollment_request(
+                        root,
+                        "approve",
+                        {
+                            **{field: pending[field] for field in exact},
+                            "psk": shown["secret"],
+                            "grants": list(self.grants),
+                        },
+                    )
+                    stream.write(b"true\n")
+                    stream.flush()
+
+            owner = pool.submit(approve)
+            person = {
+                "command": str(command),
+                "directory": str(directory),
+                "url": self.url,
+                "control": listener.getsockname()[1],
+                "recover": False,
+                "identity": "",
+            }
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name("enrollment_terminal_driver.py")),
+                ],
+                input=json.dumps(person) + "\n",
+                text=True,
+                capture_output=True,
+                timeout=65,
+                creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+            )
+            owner.result(timeout=35)
+            assert result.returncode == 0, "the client did not enroll"
 
     def run_client(
         self,
@@ -49,6 +115,8 @@ class RunningArbiterServer:
         env: Mapping[str, str] | None = None,
         timeout: float = 10,
     ) -> subprocess.CompletedProcess[str]:
+        if not (self.config_dir.parent / "client" / "enrolled" / "active").exists():
+            self.enroll(command)
         client_env = os.environ.copy()
         client_env["ARBITER_URL"] = self.url
         if env is not None:
@@ -120,6 +188,7 @@ class LocalArbiterServerFactory:
                 overrides=overrides,
                 attempt=attempt,
             )
+            server.grants = tuple(f"{a.plugin}/{a.account}" for a in plugin_accounts)
             try:
                 self._wait_until_ready(server)
             except ArbiterServerStartError as exc:
