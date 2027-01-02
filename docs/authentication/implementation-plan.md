@@ -1,7 +1,7 @@
 ---
 plan_key: arbiter-authentication
 slice_convention: hierarchical-v1
-slice_inventory: {"executable": false, "path": "slices.json", "sha256": "c9088119346c5d02a08ecf8356447403824e73a8d2e9a5f292262639a8ccd32c"}
+slice_inventory: {"executable": false, "path": "slices.json", "sha256": "36bffde8a32d14f6c54f18bd4e548bcd1b741f74c4c99762ecc97851abc36bb6"}
 ---
 
 # Authentication: milestone 3 implementation design
@@ -40,11 +40,13 @@ authorization, security approval or readiness.
 ## Order, accountability and foundation gate
 
 [Overview](overview.md) renders the [ordered inventory](slices.json). It holds
-99 records: the 82 issued records and 17 new milestone 3 children. Issued IDs,
+101 records: the 82 issued records and 19 new milestone 3 children. Issued IDs,
 parents, roles, display and intent are unchanged. Inventory state records
-planning only. It never records delivery progress.
+planning only. It never records delivery progress. A later reviewed amendment can
+add a file to a planned child, as it did for 3.5.1.1.
 
-- The 13 pending milestone 3 entries are replaced by the 17 children below.
+- The 13 pending milestone 3 entries are replaced by 17 of the children below.
+  3.5.3 and 3.5.4 were added later under 3.5.
 - The 38 issued milestone 4–11 leaves are removed. No campaign owned them.
   A later design uses fresh child IDs under the retained milestone parents.
 - The 38 unissued milestone 4–11 children from the earlier draft are dropped.
@@ -72,9 +74,11 @@ independently and fixes accounting in the existing consumer.
 A linked takeover must name all 13 pending original IDs in owning order. Keep
 the original chain, findings, attempts, reservations and receipts. The proposal
 selects the first 14 rows below, through 3.6.2.1, so that the selection ends
-with complete denial behavior. Carry 2 of 36 work items, 1 of 46
-reconciliations and 5 of 10 convergence attempts. The remaining three rows need
-separate selection because they need the cutover decision described below.
+with the main denial behavior. Carry 2 of 36 work items, 1 of 46
+reconciliations and 5 of 10 convergence attempts. The remaining rows need
+separate selection. 3.5.1.1, 3.5.3 and 3.5.4 change no production access, so they
+can precede the cutover decision described below. 3.5.2.1 and 3.7.1 need that
+decision.
 Nothing here resets a budget, transfers a review or restarts work. Require
 owner approval of the plan, one named delivery owner, a fresh runtime and
 successful locked admission before work.
@@ -105,10 +109,12 @@ current discovery schemas, the fixed receipt barrier and both IMAP exports.
 | 3.6.1 | 3.6.1.1 | Cross-connection denial | 180–285 | 345–495 | 525–780 |
 | 3.6.2 | 3.6.2.1 | Final write barrier | 150–250 | 315–450 | 465–700 |
 | 3.5.1 | 3.5.1.1 | Explicit enrollment in CLI | 150–235 | 435–675 | 585–910 |
+| 3.5 | 3.5.3 | Closed files for every plugin | 60–130 | 160–270 | 220–400 |
+| 3.5 | 3.5.4 | Permission and shutdown edges | 130–220 | 290–450 | 420–670 |
 | 3.5.2 | 3.5.2.1 | Atomic cutover | 210–310 | 445–650 | 655–960 |
 | 3.7 | 3.7.1 | Installed end-to-end evidence and public pages | 130–230 | 365–580 | 495–810 |
 
-The 17 proposed PRs total **9,235–14,110** authored changed lines.
+The 19 proposed PRs total **9,875–15,180** authored changed lines.
 Re-estimate 3.1.1.2.1–3, 3.1.3.1, 3.1.4.1.1–2, 3.2.1.1.1–2, 3.2.2.1, 3.3.1,
 3.5.1.1, 3.6.1.1 and cutover against the actual predecessor before selection.
 Include client diagnostics and combined capacity tests. Keep the authorization test with the
@@ -717,7 +723,7 @@ independently authorizes a request.
 | Dispatched | At the already executing worker's plugin-entry boundary, bridge to the loop for the final exact enrollment/account/revision check. That successful handoff is the dispatch linearization point. The worker's next action calls the existing plugin; no queue, task spawning, await or alternative-account selection follows it. |
 | Output | Before every response chunk and final ciphertext write, recheck the token after any wait/backpressure. |
 | Canceled/waiter ended | Stop body/output and abort carrier; retain real worker, bridge, token and carrier ownership until actual work ends. |
-| Actual worker finished | Existing pool `on_finished` callback retires worker ownership on the loop; release carrier only after all crypto/stream owners also finish. |
+| Actual worker finished | Existing pool `on_finished` callback retires worker ownership from the worker thread, before the result is published. The coordinator lock guards the removal of the token. Release the carrier only after all crypto/stream owners also finish. |
 
 A deny/remove writer first places an affected-token barrier on admission, final
 dispatch and output. It then performs the conditional SQLite transaction in the
@@ -862,10 +868,12 @@ does not switch the product to an unavailable server route. After cutover there
 is no anonymous fallback or bypass flag.
 
 **Owner decision before cutover.** 3.5.2.1 needs the owner's explicit decision
-on development releases, because cutover has three visible effects:
+on development releases, because cutover has four visible effects:
 
 - Both IMAP artifact exports stop working until milestones 7 and 8 deliver
-  encrypted replacements.
+  encrypted replacements. Upload and download of WhatsApp media stop too, and no
+  milestone owns their replacement yet.
+- The cleanup removes the stored legacy files. Nothing restores them.
 - An enrollment whose saved cutoff has already passed cannot use ordinary
   access. Existing-enrollment repair arrives with milestone 5. Until then the
   operator must enroll that client as a new agent and grant it again. Nothing
@@ -930,6 +938,44 @@ plain HTTP servers. Do not delete their coverage at cutover. Move it first:
   and deployment pages. 3.5.2.1 updates the client command that a successful
   installation prints.
 
+**Work before the cutover.** Reviews of 3.4.1 to 3.6.2.1 recorded defects of the
+private channel and the closed store. No production caller reaches these yet. Two cuts close them before 3.5.2.1 starts:
+
+- 3.5.3 makes the closed store consistent: an ordinary result with a similar URL
+  passes, and WhatsApp hides and refuses upload and download before it asks the
+  provider.
+- 3.5.4 closes the edges of permission and shutdown: a grant removed during the
+  check before the body, a change that is rolled back while output waits for a
+  crypto worker, and a worker that meets the closing event loop. The operation
+  workers and their bridge to the event loop also serve the existing HTTP routes.
+  Fixed receipts use the same pool code through the separate crypto pool. Their
+  behavior must not change, except that a worker can no longer be lost during
+  shutdown.
+
+Neither cut changes production access, a limit or a route.
+
+**Evidence before 3.5.2.1.** Its issued entry depends on 3.5.1.1 and cannot
+change. Its admission record must therefore also show:
+
+- 3.5.3 and 3.5.4 are complete.
+- The owner accepts explicitly how long a very slow reader can hold a worker, or
+  the limit that the owner chose is implemented and verified. Such a limit needs
+  its own reviewed amendment.
+- 3.7.1 gets the four public WhatsApp pages through a reviewed amendment before it
+  starts. They still promise upload and download.
+- The owner decided how the stored legacy files are removed. A separate reviewed
+  amendment then adds a cut before 3.5.2.1 that implements the decision and
+  verifies it on test stores. 3.5.2.1 only calls it. The reviews of 3.4.1 found
+  defects in the present cleanup code, so nothing may call that. The decision also
+  says which other servers that use the same directory must stop first.
+
+Stop if one of these is missing.
+
+**Client configuration and errors.** 3.5.1.1 reads `arbiter.enrollment` in the
+existing configuration parser. The native errors carry their own exact text, so
+the command prints them unchanged and adds no guess about the outcome. Existing
+errors keep their text. A redirect is reported without its target.
+
 Re-estimate 3.5.1.1 and 3.5.2.1 before each starts. If either would exceed the
 cap, move test conversion into an earlier cut. Do not drop tests.
 
@@ -963,9 +1009,9 @@ Each case has one first owner. Later cuts extend it and never postpone it.
 | N04 | 3.1.4.1.1 admission | 3.1.4.1.2 deadlines, 3.2.2.1 live tokens, 3.6.1.1 full pools |
 | N05 | 3.2.1.1.1 migration | 3.2.1.1.2 shared denial, 3.2.2.1 contact refresh |
 | N06 | 3.3.1 | 3.7.1 installed |
-| N07 | 3.2.1.1.2 receipts and waiting denial | 3.2.2.1 grant removal and contact, 3.6.1.1 body and dispatch, 3.6.2.1 output |
-| N08 | 3.6.1.1 | 3.6.2.1 late results |
-| N09 | 3.4.1 private | 3.5.2.1 production |
+| N07 | 3.2.1.1.2 receipts and waiting denial | 3.2.2.1 grant removal and contact, 3.6.1.1 body and dispatch, 3.6.2.1 output, 3.5.4 rolled back changes |
+| N08 | 3.6.1.1 | 3.6.2.1 late results, 3.5.4 closing event loop |
+| N09 | 3.4.1 private | 3.5.3 every plugin, 3.5.2.1 production |
 | N10 | 3.5.1.1 private | 3.5.2.1 production |
 | N11 | 3.1.3.1 client budgets, including download | 3.1.4.1.2 server deadlines, 3.7.1 installed budgets except download |
 | N12 | 3.7.1 | None |

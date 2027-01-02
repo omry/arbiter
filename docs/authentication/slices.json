@@ -4299,9 +4299,11 @@
           "client/go-cli/internal/cli/cli_test.go",
           "client/go-cli/internal/cli/enrollment.go",
           "client/go-cli/internal/cli/enrollment_test.go",
+          "client/go-cli/internal/cli/errors.go",
           "client/go-cli/internal/cli/errors_test.go",
           "client/go-cli/internal/cli/native_artifact_test.go",
           "client/go-cli/internal/cli/native_commands_test.go",
+          "client/go-cli/internal/cli/timeouts.go",
           "client/go-cli/internal/cli/timeouts_test.go",
           "client/go-cli/internal/identity/authentication_peer_test.go",
           "client/go-cli/internal/testutil/testutil.go",
@@ -4339,6 +4341,103 @@
         "tests": [
           375,
           580
+        ]
+      }
+    },
+    {
+      "id": "arbiter-authentication/3.5.3",
+      "parent": "arbiter-authentication/3.5",
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[arbiter-authentication/3.5.3] Closed files for every plugin",
+        "responsibility": "Make a closed artifact store consistent for every plugin before production can use it. Production still serves the legacy store. The removal of stored legacy files is not part of this cut. Scope excludes later behavior and all product authority beyond the approved HLD. Each cut owns its relevant negative/platform/failure tests, help and package fragment.",
+        "paths": [
+          "docs/authentication-cli.md",
+          "plugins/whatsapp/news/+closed-files.bugfix.md",
+          "plugins/whatsapp/src/arbiter_whatsapp/__init__.py",
+          "plugins/whatsapp/src/arbiter_whatsapp/media.py",
+          "plugins/whatsapp/tests/unit/test_media.py",
+          "plugins/whatsapp/tests/unit/test_upload.py",
+          "server/news/+auth-3-4.feature.md",
+          "server/src/arbiter_server/artifacts.py",
+          "server/src/arbiter_server/main.py",
+          "server/tests/unit/test_artifact_http_admission.py",
+          "server/tests/unit/test_artifacts.py",
+          "server/tests/unit/test_discovery_projections.py",
+          "server/tests/unit/test_main.py",
+          "server/tests/unit/test_native_http_protocol.py"
+        ],
+        "acceptance": [
+          "With the closed store, one rule decides in every place whether a result carries an artifact of this server: a local address, an address of the configured server, or the explicit delivery marker, also beside a foreign URL. A local address has neither a scheme nor a host, and its path is below the artifact route. So a file URL or a malformed HTTPS URL with such a path is an ordinary value. The rule compares the path of the URL. A malformed or foreign URL never causes a refusal or a failure after the plugin ran. Private tests give the store and the routes explicitly, and cover a closed HEAD and an open HEAD and GET with one worker.",
+          "With the closed store, WhatsApp upload_media and download_media are not in discovery and are refused before any provider request. get_media and delete_media keep working. With the legacy store all four work as before.",
+          "Production still passes neither internal argument and calls no removal of legacy files. A test proves it. Repair the release note and the guide, which say that the private connection stores no file while the legacy store is open."
+        ],
+        "dependencies": [
+          "arbiter-authentication/3.5.1.1"
+        ]
+      },
+      "display": {
+        "summary": "Closed files for every plugin",
+        "production": [
+          50,
+          110
+        ],
+        "tests": [
+          140,
+          240
+        ]
+      }
+    },
+    {
+      "id": "arbiter-authentication/3.5.4",
+      "parent": "arbiter-authentication/3.5",
+      "state": "planned",
+      "role": "implementation",
+      "intent": {
+        "title": "[arbiter-authentication/3.5.4] Permission and shutdown edges before real clients",
+        "responsibility": "Close the recorded edges of admission, output and shutdown on the ordinary channel before real clients use it. Keep every limit, route and outcome that earlier cuts accepted. Scope excludes later behavior and all product authority beyond the approved HLD. Each cut owns its relevant negative/platform/failure tests, help and package fragment.",
+        "paths": [
+          "docs/authentication-cli.md",
+          "server/news/+auth-3-5-4.feature.md",
+          "server/pyproject.toml",
+          "server/src/arbiter_server/blocking.py",
+          "server/src/arbiter_server/http_work.py",
+          "server/src/arbiter_server/live_authority.py",
+          "server/src/arbiter_server/main.py",
+          "server/src/arbiter_server/native_http.py",
+          "server/src/arbiter_server/native_stream.py",
+          "server/src/arbiter_server/pairing.py",
+          "server/tests/integration/test_authentication_peer.py",
+          "server/tests/unit/test_blocking_pool.py",
+          "server/tests/unit/test_enrollment_live.py",
+          "server/tests/unit/test_main.py",
+          "server/tests/unit/test_native_http_protocol.py",
+          "server/tests/unit/test_native_stream.py",
+          "server/tests/unit/test_pairing.py"
+        ],
+        "acceptance": [
+          "A request whose last grant for its operation is removed during the check before the body gets the generic not-found reply, without 100 Continue and without reading the body. The last check is on the event loop, directly before the first action on the body, with no wait in between. A removal that does not concern the operation changes nothing. The guide tells this apart from a removal after the body has started.",
+          "Check the output token on the event loop when a waiting output step gets its crypto worker and before the encryption starts, when an output step has waited for input, and before the close notification. A change that is pending at one of these points ends the reply, also if it is rolled back. The worker slot and the lease are returned. Handshakes, fixed receipts and plain reads keep their behavior.",
+          "A worker that hands a step to the event loop while the server stops always ends, and returns its bridge, token, slot and the instance. A step that already runs still finishes its cleanup first. The same process can open the instance again. The existing HTTP operation route uses the same code, so a shutdown test covers it too.",
+          "A request that meets the stopping server is logged as busy, not as a server error. An invalid request line, also with bytes outside ASCII, is the client's error. A failure of the server itself in the body path is logged as an error. A refusal that an application raises after its complete reply does not cut the end of that reply. A revocation continues with the remaining tokens if one of them fails.",
+          "Guard the set of bridges with a lock. Log an unexpected failure of a completion callback without its text.",
+          "Require h11 0.16 or newer. Test a valid and an invalid request_receive_timeout at server build.",
+          "Each new check has a test that fails without it. For the output checks, the change is rolled back before the next write can see it. One of them uses real sockets and a slow reader, and depends on the check after carrier.send has waited. Repair or drop the existing encryption case, which passes without its check."
+        ],
+        "dependencies": [
+          "arbiter-authentication/3.5.3"
+        ]
+      },
+      "display": {
+        "summary": "Permission and shutdown edges before real clients",
+        "production": [
+          110,
+          190
+        ],
+        "tests": [
+          260,
+          400
         ]
       }
     },
